@@ -10,7 +10,10 @@ use egui::{
 
 use engine_scene::viewport::studio::{FileFocus, StudioPatch};
 
-use crate::project_files::{OpenTabKind, PendingFileDialog, ProjectItemKind, VisibleTreeRow};
+use crate::project_files::{
+    BehaviorPlace, OpenTabKind, PendingFileDialog, ProjectItemKind, VisibleTreeRow,
+};
+use crate::script_workspace::BehaviorTemplateKind;
 use crate::script_workspace::WorkspaceSurface;
 use crate::state::{StudioModal, StudioState};
 use crate::theme::{
@@ -27,7 +30,6 @@ fn icon_for_item(kind: ProjectItemKind) -> StudioIcon {
         ProjectItemKind::Sprite => StudioIcon::Image,
         ProjectItemKind::Sound => StudioIcon::Sound,
         ProjectItemKind::Prefab => StudioIcon::Prefab,
-        ProjectItemKind::EditableLibrary => StudioIcon::Book,
         ProjectItemKind::InstalledLibrary => StudioIcon::Lock,
     }
 }
@@ -214,6 +216,25 @@ fn move_input_id() -> Id {
     Id::unique("patina_files_move_input")
 }
 
+/// The new behavior card's name box.
+fn new_behavior_input_id() -> Id {
+    Id::unique("patina_files_new_behavior_input")
+}
+
+/// The new behavior card's library name box.
+fn library_input_id() -> Id {
+    Id::unique("patina_files_new_library_input")
+}
+
+/// The new behavior card, starting from the Talking character template.
+fn new_behavior(place: BehaviorPlace) -> FileIntent {
+    FileIntent::Dialog(PendingFileDialog::NewBehavior {
+        name: String::new(),
+        template: BehaviorTemplateKind::TalkingCharacter.slug().to_owned(),
+        place,
+    })
+}
+
 /// Opens a Rename or Move card. Its box starts as a fresh session's first card's does: egui
 /// keeps one box state per id, undo history included, so without this Ctrl+Z in it could bring
 /// back text typed in an earlier card, for the same or another file or in a project opened
@@ -223,6 +244,12 @@ fn open_file_dialog(ctx: &egui::Context, studio: &mut StudioState, dialog: Pendi
         PendingFileDialog::Rename { .. } => Some(rename_input_id()),
         PendingFileDialog::Move { .. } => Some(move_input_id()),
         PendingFileDialog::ConfirmTrash { .. } => None,
+        PendingFileDialog::NewBehavior { .. } => {
+            ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(library_input_id()));
+            // The first thing to do is name it.
+            ctx.memory_mut(|m| m.request_focus(new_behavior_input_id()));
+            Some(new_behavior_input_id())
+        }
     };
     if let Some(id) = input {
         ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
@@ -266,8 +293,14 @@ pub fn draw_files_panel_contents(
                 reveal |= tree_keys(ctx, studio, &rows, &mut action);
             }
         }
-        if let Some(dialog) = studio.files.pending_file_dialog.clone() {
-            draw_file_confirmation(ui, studio, dialog);
+        match studio.files.pending_file_dialog.clone() {
+            Some(PendingFileDialog::NewBehavior {
+                name,
+                template,
+                place,
+            }) => draw_new_behavior(ui, studio, name, template, place),
+            Some(dialog) => draw_file_confirmation(ui, studio, dialog),
+            None => {}
         }
         let mut names = std::collections::BTreeSet::new();
         let mut duplicates = std::collections::BTreeSet::new();
@@ -311,6 +344,9 @@ pub fn draw_files_panel_contents(
                         if r.clicked() {
                             studio.files.set_selected_expanded(&rows, !expanded);
                         }
+                        if let Some(place) = folder_place(studio, &row.target_path) {
+                            r.context_menu(|ui| folder_menu(ui, place, &mut action));
+                        }
                     } else {
                         if r.double_clicked()
                             || (r.clicked() && !r.clicked_by(egui::PointerButton::Primary))
@@ -335,7 +371,6 @@ enum FileIntent {
     Place(String),
     Dialog(PendingFileDialog),
     Trash(String),
-    CreateScript,
     Undo,
     Command(crate::CommandAction),
 }
@@ -361,17 +396,6 @@ impl FileIntent {
                     },
                 );
             }
-            Self::CreateScript => {
-                let Some(path) = next_script(studio) else {
-                    studio.last_error_banner = Some(
-                        "No free behavior number. Rename an existing script and try again.".into(),
-                    );
-                    return;
-                };
-                if let Err(error) = studio.create_project_script(&path) {
-                    studio.last_error_banner = Some(error.to_string());
-                }
-            }
             Self::Undo => {
                 if let Err(error) = studio.undo_file_operation() {
                     studio.log(crate::state::LogLevel::Warn, error.to_string());
@@ -382,15 +406,33 @@ impl FileIntent {
     }
 }
 
-fn next_script(studio: &StudioState) -> Option<String> {
-    // The number becomes part of the project path.
-    let mut index = u64::try_from(studio.scripts.drafts.documents.len()).ok()?;
-    loop {
-        index = index.checked_add(1)?;
-        let path = format!("behaviors/behavior_{index}.pscript");
-        if !studio.files.entries.contains_key(&path) {
-            return Some(path);
-        }
+/// Where a new behavior made from the folder `folder`'s menu goes: the project's scripts, or
+/// the library the folder is.
+fn folder_place(studio: &StudioState, folder: &str) -> Option<BehaviorPlace> {
+    if folder == "Scripts" {
+        return Some(BehaviorPlace::Scripts);
+    }
+    if folder == "Libraries" {
+        return Some(BehaviorPlace::NewLibrary(String::new()));
+    }
+    // The folder itself, wherever it is: a library's own folder, or one inside it or Scripts.
+    let dir = studio.files.folder_dir(folder)?;
+    Some(if studio.files.libraries().contains(&dir) {
+        BehaviorPlace::Library(dir)
+    } else {
+        BehaviorPlace::Folder(dir)
+    })
+}
+
+fn folder_menu(ui: &mut Ui, place: BehaviorPlace, action: &mut Option<FileIntent>) {
+    ui.set_min_width(178.);
+    let new_library = matches!(place, BehaviorPlace::NewLibrary(_));
+    if !new_library && ui.button("New behavior here…").clicked() {
+        *action = Some(new_behavior(place));
+        ui.close();
+    } else if ui.button("New library…").clicked() {
+        *action = Some(new_behavior(BehaviorPlace::NewLibrary(String::new())));
+        ui.close();
     }
 }
 
@@ -483,17 +525,35 @@ fn file_toolbar(ui: &mut Ui, studio: &StudioState, action: &mut Option<FileInten
                     *action = Some(FileIntent::Undo);
                 }
             }
-            let create = ui.button(RichText::new("+ Script").size(13.).color(p.accent_text));
+            let create = ui
+                .menu_button(
+                    RichText::new("+ New").size(13.).color(p.accent_text),
+                    |ui| {
+                        ui.set_min_width(200.);
+                        if ui
+                            .button("New behavior…")
+                            .on_hover_text("A Patina Script for characters and objects, started from a template")
+                            .clicked()
+                        {
+                            *action = Some(new_behavior(BehaviorPlace::Scripts));
+                            ui.close();
+                        }
+                        if ui
+                            .button("New library…")
+                            .on_hover_text("A folder of behaviors in libraries/, with its first behavior")
+                            .clicked()
+                        {
+                            *action = Some(new_behavior(BehaviorPlace::NewLibrary(String::new())));
+                            ui.close();
+                        }
+                    },
+                )
+                .response;
             create.widget_info(|| {
-                WidgetInfo::labeled(Role::Button, true, "Create new Patina Script in project")
+                WidgetInfo::labeled(Role::Button, true, "Create a behavior or library")
             });
             paint_focus_ring(ui, &create, studio.theme);
-            if create
-                .on_hover_text("Create a Patina Script from a template")
-                .clicked()
-            {
-                *action = Some(FileIntent::CreateScript);
-            }
+            create.on_hover_text("New behavior or library");
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 // Keep this count in the fixed-height heading. Inserting a
                 // row on the first edit moves every file and can start a
@@ -794,6 +854,7 @@ fn draw_file_confirmation(ui: &mut Ui, studio: &mut StudioState, mut dialog: Pen
                 PendingFileDialog::Rename { old_rel, .. } => (old_rel, "Rename"),
                 PendingFileDialog::Move { old_rel, .. } => (old_rel, "Move"),
                 PendingFileDialog::ConfirmTrash { rel_path, .. } => (rel_path, "Move to Trash"),
+                PendingFileDialog::NewBehavior { .. } => return,
             };
             let destructive = matches!(dialog, PendingFileDialog::ConfirmTrash { .. });
             let title = if destructive {
@@ -838,7 +899,7 @@ fn draw_file_confirmation(ui: &mut Ui, studio: &mut StudioState, mut dialog: Pen
                             );
                         });
                 }
-                PendingFileDialog::ConfirmTrash { .. } => {}
+                PendingFileDialog::ConfirmTrash { .. } | PendingFileDialog::NewBehavior { .. } => {}
             }
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().button_padding.x = 6.;
@@ -862,12 +923,169 @@ fn draw_file_confirmation(ui: &mut Ui, studio: &mut StudioState, mut dialog: Pen
                 PendingFileDialog::ConfirmTrash { rel_path, .. } => {
                     studio.trash_project_file(rel_path).is_ok()
                 }
+                PendingFileDialog::NewBehavior { .. } => false,
             };
     if completed {
         studio.files.pending_file_dialog = None;
         studio.files.request_tree_focus = true;
     } else {
         studio.files.pending_file_dialog = Some(dialog);
+    }
+}
+
+/// The **+ New** card: a behavior's name, where it goes and what it starts from, made with the
+/// same command as MCP's `project_file_edit` `create`.
+fn draw_new_behavior(
+    ui: &mut Ui,
+    studio: &mut StudioState,
+    mut name: String,
+    mut template: String,
+    mut place: BehaviorPlace,
+) {
+    let p = palette_for(studio.theme);
+    let mut confirm = false;
+    let mut cancel = false;
+    let libraries = studio.files.libraries();
+    let chosen = BehaviorTemplateKind::from_slug(&template)
+        .unwrap_or(BehaviorTemplateKind::TalkingCharacter);
+    let shown = engine_scene::file_ops::new_behavior_path(&studio.files, &name, &place);
+    Frame::NONE
+        .fill(p.bg_raised)
+        .corner_radius(5.)
+        .inner_margin(Margin::symmetric(7, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let new_library = matches!(place, BehaviorPlace::NewLibrary(_));
+            ui.label(
+                semibold(
+                    if new_library {
+                        "New library"
+                    } else {
+                        "New behavior"
+                    },
+                    14.,
+                )
+                .color(p.text_primary),
+            );
+            if let BehaviorPlace::NewLibrary(library) = &mut place {
+                ui.label(
+                    RichText::new(
+                        "A library is a folder of behaviors you can reuse. It starts with one.",
+                    )
+                    .size(12.5)
+                    .color(p.text_secondary),
+                );
+                confirm |= edit_file_target(
+                    ui,
+                    library_input_id(),
+                    library,
+                    "Library name, for example Village",
+                );
+            }
+            confirm |= edit_file_target(
+                ui,
+                new_behavior_input_id(),
+                &mut name,
+                if new_library {
+                    "First behavior, for example Shopkeeper"
+                } else {
+                    "Behavior name, for example Shopkeeper"
+                },
+            );
+            let width = ui.available_width();
+            let where_label = |place: &BehaviorPlace| match place {
+                BehaviorPlace::Scripts => "Project scripts".to_owned(),
+                BehaviorPlace::Library(folder) => {
+                    format!("Library {}", folder.rsplit('/').next().unwrap_or(folder))
+                }
+                BehaviorPlace::Folder(dir) => format!("Folder {dir}"),
+                BehaviorPlace::NewLibrary(_) => "A new library".to_owned(),
+            };
+            egui::ComboBox::from_id_salt("patina_files_new_behavior_place")
+                .width(width)
+                .selected_text(format!("In: {}", where_label(&place)))
+                .show_ui(ui, |ui| {
+                    let mut choices = vec![BehaviorPlace::Scripts];
+                    if let BehaviorPlace::Folder(_) = &place {
+                        choices.push(place.clone());
+                    }
+                    choices.extend(libraries.iter().cloned().map(BehaviorPlace::Library));
+                    choices.push(BehaviorPlace::NewLibrary(String::new()));
+                    for choice in choices {
+                        let selected = std::mem::discriminant(&choice)
+                            == std::mem::discriminant(&place)
+                            && (!matches!(choice, BehaviorPlace::Library(_)) || choice == place);
+                        let label = where_label(&choice);
+                        if ui.selectable_label(selected, label).clicked() && !selected {
+                            place = choice;
+                        }
+                    }
+                });
+            egui::ComboBox::from_id_salt("patina_files_new_behavior_template")
+                .width(width)
+                .selected_text(format!("Start from: {}", chosen.label()))
+                .show_ui(ui, |ui| {
+                    for kind in BehaviorTemplateKind::ALL {
+                        if ui
+                            .selectable_label(kind == chosen, kind.label())
+                            .on_hover_text(kind.summary())
+                            .clicked()
+                        {
+                            kind.slug().clone_into(&mut template);
+                        }
+                    }
+                });
+            ui.label(
+                RichText::new(chosen.summary())
+                    .size(12.)
+                    .color(p.text_secondary),
+            );
+            match &shown {
+                Ok(path) => ui.label(
+                    RichText::new(format!("Creates {path}"))
+                        .size(12.)
+                        .color(p.text_tertiary),
+                ),
+                Err(error) => {
+                    let words = match error {
+                        engine_scene::SceneSdkError::Io(words) => words.clone(),
+                        other => other.to_string(),
+                    };
+                    ui.label(RichText::new(words).size(12.).color(p.text_secondary))
+                }
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().button_padding.x = 6.;
+                confirm |= ui
+                    .add_enabled(
+                        shown.is_ok(),
+                        egui::Button::new(RichText::new("Create").size(13.).color(p.accent_text)),
+                    )
+                    .clicked();
+                cancel = ui.button(RichText::new("Cancel").size(13.)).clicked();
+            });
+        });
+    // From what the boxes hold now: a key typed with Enter in one frame counts.
+    let chosen = BehaviorTemplateKind::from_slug(&template).unwrap_or(chosen);
+    let created = confirm
+        && match engine_scene::file_ops::new_behavior_path(&studio.files, &name, &place)
+            .and_then(|path| studio.create_project_script_from(&path, chosen))
+        {
+            Ok(_) => true,
+            Err(error) => {
+                report(studio, &error);
+                false
+            }
+        };
+    if cancel || created {
+        studio.files.pending_file_dialog = None;
+        studio.files.request_tree_focus = cancel;
+    } else {
+        studio.files.pending_file_dialog = Some(PendingFileDialog::NewBehavior {
+            name,
+            template,
+            place,
+        });
     }
 }
 
@@ -898,6 +1116,12 @@ fn row_description(row: &VisibleTreeRow, duplicate: bool) -> String {
     }
     if let Some(version) = &row.library_version {
         parts.push(format!("Pinned v{version} read-only"));
+    }
+    if row.kind == ProjectItemKind::InstalledLibrary {
+        parts.push(
+            "Comes with Patina and cannot be changed. Open it to copy a behavior into the project"
+                .into(),
+        );
     }
     if let Some(open) = row.folder_expanded {
         parts.push(if open { "Expanded" } else { "Collapsed" }.into());
@@ -972,7 +1196,7 @@ fn draw_tree_row(
             ProjectItemKind::Script | ProjectItemKind::Sprite => p.info,
             ProjectItemKind::MapScene | ProjectItemKind::Sound => p.accent_text,
             ProjectItemKind::Prefab => p.success,
-            ProjectItemKind::EditableLibrary | ProjectItemKind::InstalledLibrary => p.text_tertiary,
+            ProjectItemKind::InstalledLibrary => p.text_tertiary,
         }
     };
     let center = rect.center().y;
@@ -1032,8 +1256,8 @@ fn draw_tree_row(
         marker(row.child_count.to_string(), p.text_tertiary);
     } else if let Some(version) = &row.library_version {
         marker(format!("v{version}"), p.text_secondary);
-    } else if row.kind == ProjectItemKind::EditableLibrary {
-        marker("Project".to_owned(), p.text_secondary);
+    } else if row.kind == ProjectItemKind::InstalledLibrary {
+        marker("Built-in".to_owned(), p.text_secondary);
     }
 
     // The explorer publishes custom script folders as independent groups.
@@ -1179,11 +1403,6 @@ fn file_symbol(p: &egui::Painter, center: Pos2, kind: ProjectItemKind, color: Co
             line(&[(-6., -3.5), (0., 0.), (6., -3.5)]);
             line(&[(0., 0.), (0., 7.)]);
         }
-        ProjectItemKind::EditableLibrary => {
-            outline(-6., -6., 12., 12.);
-            line(&[(-3., -6.), (-3., 6.)]);
-            line(&[(-1., -2.), (4., -2.)]);
-        }
         ProjectItemKind::InstalledLibrary => {
             outline(-5., -1., 10., 8.);
             line(&[
@@ -1275,20 +1494,73 @@ mod browser_tests {
         assert_eq!(studio.files.selected_row_key, before);
     }
 
+    /// A folder's **New behavior here…** puts the behavior in that very folder: the project's
+    /// scripts, a library, or a folder inside either.
     #[test]
-    fn script_action_reserves_the_next_free_name_and_keeps_the_old_entry() {
+    fn a_folder_menu_creates_in_that_folder() {
         let mut studio = StudioState::new_with_sample();
-        let existing = next_script(&studio).unwrap();
-        studio.files.register_script_entry(&existing, true);
-        let created = next_script(&studio).unwrap();
-        assert_ne!(created, existing);
-        let ctx = egui::Context::default();
-        FileIntent::CreateScript.run(&ctx, &mut studio);
-        assert!(studio.files.entries.contains_key(&created));
-        assert!(studio.files.entries[&existing].is_missing);
-        FileIntent::Undo.run(&ctx, &mut studio);
-        assert!(!studio.files.entries.contains_key(&created));
-        assert!(studio.files.entries[&existing].is_missing);
+        for path in [
+            "behaviors/ai/brain.pscript",
+            "libraries/village/greeter.pscript",
+            "libraries/village/npc/a.pscript",
+        ] {
+            studio.files.register_script_entry(path, false);
+        }
+        let place = |folder: &str| folder_place(&studio, folder);
+        assert_eq!(place("Scripts"), Some(BehaviorPlace::Scripts));
+        assert_eq!(
+            place("Scripts/ai"),
+            Some(BehaviorPlace::Folder("behaviors/ai".into()))
+        );
+        assert_eq!(
+            place("Libraries/village"),
+            Some(BehaviorPlace::Library("libraries/village".into()))
+        );
+        assert_eq!(
+            place("Libraries/village/npc"),
+            Some(BehaviorPlace::Folder("libraries/village/npc".into()))
+        );
+        assert_eq!(
+            place("Libraries"),
+            Some(BehaviorPlace::NewLibrary(String::new()))
+        );
+    }
+
+    /// What a person types in the new behavior card goes to a project path, beside the
+    /// libraries the project has, and a name with no letter or number is refused.
+    #[test]
+    fn new_behavior_names_become_paths_in_their_place() {
+        use engine_scene::file_ops::new_behavior_path as path;
+        let mut studio = StudioState::new_with_sample();
+        let files = &studio.files;
+        assert_eq!(
+            path(files, "Market Greeter", &BehaviorPlace::Scripts).unwrap(),
+            "behaviors/market_greeter.pscript"
+        );
+        assert_eq!(
+            path(
+                files,
+                "Shop",
+                &BehaviorPlace::NewLibrary("Village Folk".into())
+            )
+            .unwrap(),
+            "libraries/village_folk/shop.pscript"
+        );
+        assert!(path(files, " -- ", &BehaviorPlace::Scripts).is_err());
+        assert!(path(files, "Shop", &BehaviorPlace::NewLibrary("?".into())).is_err());
+        studio
+            .files
+            .register_script_entry("Libraries/Town/gate.pscript", false);
+        assert_eq!(studio.files.libraries(), ["Libraries/Town"]);
+        assert_eq!(
+            path(
+                &studio.files,
+                "Bell",
+                &BehaviorPlace::NewLibrary("Harbor".into())
+            )
+            .unwrap(),
+            "Libraries/harbor/bell.pscript"
+        );
     }
 }
 
@@ -2497,6 +2769,8 @@ pub fn draw_asset_preview_tab_canvas(
                             .size(13.5)
                             .color(p.text_secondary),
                         );
+                    } else if kind == ProjectItemKind::InstalledLibrary {
+                        built_in_behaviors(ui, studio);
                     } else {
                         ui.label(
                             semibold(
@@ -2533,27 +2807,85 @@ pub fn draw_asset_preview_tab_canvas(
                             );
                             ui.add_space(6.0);
                         }
-                        if kind == ProjectItemKind::InstalledLibrary {
-                            ui.label(
-                                RichText::new(
-                                    "Pinned installed library (read-only). Create an editable project copy to customize its `.pscript` definitions.",
-                                )
-                                .size(13.0)
-                                .color(p.text_secondary),
-                            );
-                            ui.add_space(8.0);
-                            if ui.button("Make an editable copy in Scripts").clicked() {
-                                studio.make_editable_library_copy();
-                            }
-                        }
                     }
 
                     ui.add_space(12.0);
-                    if ui.button("<- Return to Map").clicked() {
+                    if ui.button("Return to Map").clicked() {
                         studio.activate_open_tab(0);
                     }
                 });
         });
+}
+
+/// The built-in library's page: what it holds, why it cannot change, and a copy of any of its
+/// behaviors for the project.
+fn built_in_behaviors(ui: &mut Ui, studio: &mut StudioState) {
+    let p = palette_for(studio.theme);
+    ui.label(semibold("Built-in behaviors", 17.0).color(p.text_primary));
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(
+            "These behaviors come with Patina. They are locked so that updating Patina never \
+             changes your game. Copy one into your project to change it. The copy is yours: \
+             open it from Scripts, edit it, and attach it in the Inspector.",
+        )
+        .size(13.0)
+        .color(p.text_secondary),
+    );
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("For your own reusable set, choose + New > New library… in Files.")
+            .size(13.0)
+            .color(p.text_secondary),
+    );
+    ui.add_space(8.0);
+    let mut copy = None;
+    ScrollArea::vertical()
+        .id_salt("patina_built_in_behaviors")
+        .max_height((ui.available_height() - 48.0).max(120.0))
+        .show(ui, |ui| {
+            for kind in BehaviorTemplateKind::ALL {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width((ui.available_width() - 150.0).max(120.0));
+                        ui.label(semibold(kind.label(), 14.0).color(p.text_primary));
+                        ui.label(
+                            RichText::new(kind.summary())
+                                .size(12.5)
+                                .color(p.text_secondary),
+                        );
+                    });
+                    let button = ui.button("Copy to project");
+                    button.widget_info(|| {
+                        WidgetInfo::labeled(
+                            Role::Button,
+                            true,
+                            format!("Copy {} to project", kind.label()),
+                        )
+                    });
+                    if button.clicked() {
+                        copy = Some(kind);
+                    }
+                });
+            }
+        });
+    if let Some(kind) = copy
+        && let Err(error) = studio.copy_built_in_behavior(kind)
+    {
+        report(studio, &error);
+    }
+}
+
+/// Shows why a create was refused, unless the refusal already said so.
+fn report(studio: &mut StudioState, error: &engine_scene::SceneSdkError) {
+    if studio.last_error_banner.is_none() {
+        let words = match error {
+            engine_scene::SceneSdkError::Io(words) => words.clone(),
+            other => other.to_string(),
+        };
+        studio.last_error_banner = Some(words);
+    }
 }
 
 #[cfg(test)]

@@ -8727,7 +8727,8 @@ end
         if engine_scene::project::include_sample_assets(project_dir) {
             self.files.entries = built_in.entries;
         } else {
-            self.files.entries.clear();
+            self.files.entries = built_in.entries;
+            self.files.drop_sample_entries();
         }
         // Built as the MCP host builds them (ADR-0014 Phase 2): the starter prefabs resolve in
         // every project, and Place offers them only where the project includes the samples.
@@ -9091,13 +9092,64 @@ end
     /// when open on disk and recording a reversible `FileUndoRecord::Created` action. The same
     /// operation as MCP's `project_file_edit` `create` ([`engine_scene::file_ops`]).
     pub fn create_project_script(&mut self, rel_path: &str) -> Result<String, SceneSdkError> {
+        self.create_project_script_from(rel_path, BehaviorTemplateKind::TalkingCharacter)
+    }
+
+    /// [`Self::create_project_script`] starting from `template`: Files' **+ New** behavior, and
+    /// MCP's `project_file_edit` `create` with `template`.
+    pub fn create_project_script_from(
+        &mut self,
+        rel_path: &str,
+        template: BehaviorTemplateKind,
+    ) -> Result<String, SceneSdkError> {
         #[cfg(not(target_family = "wasm"))]
         let _generation = self.active_project_read()?;
-        let src = BehaviorTemplateKind::TalkingCharacter.template_source();
+        let src = template.template_source();
         let norm = engine_scene::file_ops::create_script(self, rel_path, src)?;
         self.last_error_banner = None;
         self.log(LogLevel::Info, format!("Created script `{norm}`."));
         Ok(norm)
+    }
+
+    /// The built-in library's **Copy to project**: a new script from `template` in
+    /// `behaviors/`, under the template's own name or the first free one after it, opened.
+    pub fn copy_built_in_behavior(
+        &mut self,
+        template: BehaviorTemplateKind,
+    ) -> Result<String, SceneSdkError> {
+        let stem = template
+            .default_asset_path()
+            .trim_end_matches(".pscript")
+            .to_owned();
+        let free = |studio: &Self, path: &str| {
+            let listed = studio.files.entries.contains_key(path)
+                || studio.scripts.drafts.documents.contains_key(path);
+            #[cfg(not(target_family = "wasm"))]
+            let listed = listed
+                || studio
+                    .files
+                    .project_root
+                    .as_ref()
+                    .is_some_and(|root| root.join(path).exists());
+            !listed
+        };
+        let path = (1u32..=999)
+            .map(|n| {
+                if n == 1 {
+                    format!("{stem}.pscript")
+                } else {
+                    format!("{stem}_{n}.pscript")
+                }
+            })
+            .find(|path| free(self, path))
+            .ok_or_else(|| {
+                let words = format!(
+                    "Every name from `{stem}.pscript` to `{stem}_999.pscript` is taken. Rename a copy and try again."
+                );
+                self.last_error_banner = Some(words.clone());
+                SceneSdkError::Io(words)
+            })?;
+        self.create_project_script_from(&path, template)
     }
 
     /// Renames `old_rel` to `new_basename` within its parent directory, updating open tabs,

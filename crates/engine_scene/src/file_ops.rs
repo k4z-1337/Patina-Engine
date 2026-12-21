@@ -29,8 +29,8 @@
 //! One that is not offered is never touched and never blocks the rename (`RECOVERY_*` codes).
 use crate::command_bus::SceneEdit;
 use crate::project_files::{
-    DiskRewrite, FileUndoRecord, MapReferences, PrefabReferences, ProjectExplorerState,
-    ProjectFileEntry, ProjectItemKind, RecoveryReferences, ScriptReferences,
+    BehaviorPlace, DiskRewrite, FileUndoRecord, MapReferences, PrefabReferences,
+    ProjectExplorerState, ProjectFileEntry, ProjectItemKind, RecoveryReferences, ScriptReferences,
 };
 use crate::{
     ComponentRegistry, PrefabDocument, PrefabRegistry, SceneDocument, SceneEntityId, SceneSdkError,
@@ -209,6 +209,72 @@ pub fn new_script_path(rel_path: &str) -> Result<String, SceneSdkError> {
     Ok(norm)
 }
 
+/// Why a built-in library refuses Rename, Move and Trash.
+const BUILT_IN_READ_ONLY: &str = "Built-in behaviors come with Patina and cannot be changed. \
+     Copy one into the project to change it.";
+
+/// A file or folder name for the name a person typed: lower case, with `_` between words.
+fn file_stem_for(name: &str, what: &str) -> Result<String, SceneSdkError> {
+    let name = name.trim();
+    let name = name.strip_suffix(".pscript").unwrap_or(name);
+    let words: Vec<String> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    if words.is_empty() {
+        return Err(SceneSdkError::Io(format!(
+            "Give the {what} a name with at least one letter or number."
+        )));
+    }
+    Ok(words.join("_"))
+}
+
+/// The path a new behavior called `name` gets in `place`.
+pub fn new_behavior_path(
+    files: &ProjectExplorerState,
+    name: &str,
+    place: &BehaviorPlace,
+) -> Result<String, SceneSdkError> {
+    let stem = file_stem_for(name, "behavior")?;
+    Ok(match place {
+        BehaviorPlace::Scripts => format!("behaviors/{stem}.pscript"),
+        BehaviorPlace::Library(folder) | BehaviorPlace::Folder(folder) => {
+            format!("{folder}/{stem}.pscript")
+        }
+        BehaviorPlace::NewLibrary(library) => {
+            let library = file_stem_for(library, "library")?;
+            let reserved = crate::project_files::BUILT_IN_LIBRARY
+                .rsplit('/')
+                .next()
+                .unwrap_or_default();
+            if library == reserved {
+                return Err(SceneSdkError::Io(format!(
+                    "`{reserved}` is where Patina's built-in behaviors are listed. Give the \
+                     library another name."
+                )));
+            }
+            if let Some(existing) = files.libraries().into_iter().find(|l| {
+                l.rsplit('/')
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&library))
+            }) {
+                return Err(SceneSdkError::Io(format!(
+                    "The library `{existing}` already exists. Choose it under In:, or give \
+                     the new library another name."
+                )));
+            }
+            // Beside the libraries the project has, however it spells the folder.
+            let known = files.libraries();
+            let top = known
+                .first()
+                .and_then(|l| l.split_once('/'))
+                .map_or("libraries", |(top, _)| top);
+            format!("{top}/{library}/{stem}.pscript")
+        }
+    })
+}
+
 /// Where renaming `old_rel` to `new_basename` puts it: the same folder, keeping a known
 /// extension (`.scene.json`, `.pscript`, ...) the new name leaves off.
 pub fn rename_target(old_rel: &str, new_basename: &str) -> Result<String, SceneSdkError> {
@@ -263,6 +329,13 @@ pub fn check_create_script<H: ProjectFileHost + ?Sized>(
 ) -> Result<(), SceneSdkError> {
     check_rel(host, norm)?;
     check_script_name(host, norm)?;
+    let built_in = format!("{}/", crate::project_files::BUILT_IN_LIBRARY);
+    if norm
+        .get(..built_in.len())
+        .is_some_and(|top| top.eq_ignore_ascii_case(&built_in))
+    {
+        return Err(refuse(host, BUILT_IN_READ_ONLY.to_owned()));
+    }
     if host.files().entries.contains_key(norm) {
         return Err(refuse(
             host,
@@ -358,10 +431,7 @@ pub fn check_relocate<H: ProjectFileHost + ?Sized>(
         ));
     };
     if old_entry.kind == ProjectItemKind::InstalledLibrary {
-        return Err(refuse(
-            host,
-            "Installed libraries are pinned and read-only.".to_owned(),
-        ));
+        return Err(refuse(host, BUILT_IN_READ_ONLY.to_owned()));
     }
     let case_only = old_norm.eq_ignore_ascii_case(new_norm);
     if !case_only && host.files().entries.contains_key(new_norm) {
@@ -1425,10 +1495,7 @@ pub fn check_trash<H: ProjectFileHost + ?Sized>(
         return Err(refuse(host, format!("Project file `{norm}` not found.")));
     };
     if entry.kind == ProjectItemKind::InstalledLibrary {
-        return Err(refuse(
-            host,
-            "Installed libraries are pinned and read-only.".to_owned(),
-        ));
+        return Err(refuse(host, BUILT_IN_READ_ONLY.to_owned()));
     }
     if entry.kind == ProjectItemKind::MapScene && norm == host.active_map() {
         return Err(refuse(

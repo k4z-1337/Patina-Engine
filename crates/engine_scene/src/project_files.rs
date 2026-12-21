@@ -25,6 +25,33 @@ pub enum LeftRailMode {
     Files,
 }
 
+/// The Files entry of the behaviors that come with Patina. No file is at this path.
+pub const BUILT_IN_LIBRARY: &str = "libraries/built_in";
+
+/// Folder holding a project's libraries. Each folder in it with a script is one.
+const LIBRARIES: &str = "libraries";
+
+/// `rel_path` without its `libraries/` folder, when it is in one, whatever its case.
+fn in_libraries(rel_path: &str) -> Option<&str> {
+    rel_path
+        .split_once('/')
+        .filter(|(top, _)| top.eq_ignore_ascii_case(LIBRARIES))
+        .map(|(_, rest)| rest)
+}
+
+/// Where a new behavior goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BehaviorPlace {
+    /// The project's own scripts, `behaviors/`.
+    Scripts,
+    /// A library the project has, by its folder ([`ProjectExplorerState::libraries`]).
+    Library(String),
+    /// Another folder of scripts, project-relative (`"behaviors/ai"`, `"libraries/village/npc"`).
+    Folder(String),
+    /// A new library, by the name typed for it.
+    NewLibrary(String),
+}
+
 /// Asset category of a file or folder inside the Studio `Files` tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectItemKind {
@@ -40,9 +67,7 @@ pub enum ProjectItemKind {
     Sound,
     /// `*.prefab.json` reusable entity prefab.
     Prefab,
-    /// Editable local `.pscript` library folder/module.
-    EditableLibrary,
-    /// Read-only version-pinned installed package (`1.2.0`).
+    /// Read-only behaviors that come with Patina, to copy into a project.
     InstalledLibrary,
 }
 
@@ -56,8 +81,7 @@ impl ProjectItemKind {
             Self::Sprite => "Sprite",
             Self::Sound => "Sound",
             Self::Prefab => "Prefab",
-            Self::EditableLibrary => "Project library",
-            Self::InstalledLibrary => "Installed library (read-only)",
+            Self::InstalledLibrary => "Built-in library (read-only)",
         }
     }
 }
@@ -163,6 +187,15 @@ pub enum PendingFileDialog {
         old_rel: String,
         /// Editable destination directory.
         target_dir: String,
+    },
+    /// Name a new behavior, and choose where it goes and what it starts from.
+    NewBehavior {
+        /// The name as typed.
+        name: String,
+        /// `BehaviorTemplateKind::slug` of the template it starts from.
+        template: String,
+        /// Where it goes.
+        place: BehaviorPlace,
     },
     /// Confirm moving `rel_path` to recoverable project Trash (showing dependent entities).
     ConfirmTrash {
@@ -490,21 +523,12 @@ impl ProjectExplorerState {
                 is_missing: false,
             },
             ProjectFileEntry {
-                rel_path: "libraries/village_dialogue".to_owned(),
+                rel_path: BUILT_IN_LIBRARY.to_owned(),
                 parent_folder: "Libraries".to_owned(),
-                display_name: "village-behaviors".to_owned(),
-                kind: ProjectItemKind::EditableLibrary,
-                placeable_prefab: None,
-                library_version: None,
-                is_missing: false,
-            },
-            ProjectFileEntry {
-                rel_path: "libraries/patina_dialogue_kit".to_owned(),
-                parent_folder: "Libraries".to_owned(),
-                display_name: "dialogue-kit".to_owned(),
+                display_name: "Built-in behaviors".to_owned(),
                 kind: ProjectItemKind::InstalledLibrary,
                 placeable_prefab: None,
-                library_version: Some("1.0.0".to_owned()),
+                library_version: None,
                 is_missing: false,
             },
         ];
@@ -579,7 +603,14 @@ impl ProjectExplorerState {
             .rsplit_once('/')
             .map(|(dir, _)| dir)
             .unwrap_or("Scripts");
-        let folder = if matches!(
+        let folder = if let Some(rest) = in_libraries(&normalized) {
+            let folder = rest.rsplit_once('/').map_or_else(
+                || "Libraries".to_owned(),
+                |(dir, _)| format!("Libraries/{dir}"),
+            );
+            self.add_library_folder(&folder);
+            folder
+        } else if matches!(
             parent_dir,
             "behaviors" | "Behaviors" | "Scripts" | "scripts"
         ) {
@@ -611,6 +642,87 @@ impl ProjectExplorerState {
                 is_missing,
             },
         );
+    }
+
+    /// Lists the library folder `folder` (`"Libraries/village/npc"`) and every folder above it,
+    /// keeping the libraries right after `Libraries` in tree order, so a folder in a library
+    /// always comes under that library's own row.
+    fn add_library_folder(&mut self, folder: &str) {
+        if folder == "Libraries" || self.folders.iter().any(|f| f == folder) {
+            return;
+        }
+        let mut libraries: Vec<String> = Vec::new();
+        self.folders.retain(|f| {
+            let library = f.starts_with("Libraries/");
+            if library {
+                libraries.push(f.clone());
+            }
+            !library
+        });
+        let mut at = folder;
+        loop {
+            if !libraries.iter().any(|f| f == at) {
+                libraries.push(at.to_owned());
+                self.expanded_folders.insert(at.to_owned());
+            }
+            match at.rsplit_once('/') {
+                Some((up, _)) if up != "Libraries" => at = up,
+                _ => break,
+            }
+        }
+        // Segment by segment, so `village/npc` stays under `village` before `village-2`.
+        libraries.sort_by(|a, b| a.split('/').cmp(b.split('/')));
+        let start = self
+            .folders
+            .iter()
+            .position(|f| f == "Libraries")
+            .map_or(self.folders.len(), |i| i + 1);
+        self.folders.splice(start..start, libraries);
+        self.expanded_folders.insert("Libraries".to_owned());
+    }
+
+    /// The project folder that the Files folder `folder` (`"Scripts/ai"`,
+    /// `"Libraries/village/npc"`) shows, found from a file listed in it or below it.
+    pub fn folder_dir(&self, folder: &str) -> Option<String> {
+        let below = format!("{folder}/");
+        self.entries
+            .values()
+            .filter(|e| e.kind == ProjectItemKind::Script)
+            .find_map(|e| {
+                let suffix = if e.parent_folder == folder {
+                    ""
+                } else if e.parent_folder.starts_with(&below) {
+                    e.parent_folder.get(folder.len()..)?
+                } else {
+                    return None;
+                };
+                let (dir, _) = e.rel_path.rsplit_once('/')?;
+                dir.strip_suffix(suffix).map(str::to_owned)
+            })
+    }
+
+    /// Drops the sample sprites, sounds and prefabs of a project without the samples. The
+    /// built-in behaviors stay: every project can copy them.
+    pub fn drop_sample_entries(&mut self) {
+        self.entries
+            .retain(|_, e| e.kind == ProjectItemKind::InstalledLibrary);
+    }
+
+    /// The project's libraries: each folder in `libraries/` that holds a script, as a
+    /// project-relative folder (`"libraries/village"`), in order.
+    pub fn libraries(&self) -> Vec<String> {
+        let found: BTreeSet<String> = self
+            .entries
+            .values()
+            .filter(|e| e.kind == ProjectItemKind::Script)
+            .filter_map(|e| {
+                let rest = in_libraries(&e.rel_path)?;
+                let (name, _) = rest.split_once('/')?;
+                let top = e.rel_path.len().checked_sub(rest.len())?;
+                Some(format!("{}{name}", e.rel_path.get(..top)?))
+            })
+            .collect();
+        found.into_iter().collect()
     }
 
     /// Ensures a `*.prefab.json` asset is registered under `Prefabs`.
@@ -703,6 +815,10 @@ impl ProjectExplorerState {
             .iter()
             .map(|tab| {
                 let p = tab.canonical_path();
+                // It has no file: the tab says what it is, as its row does.
+                if p == BUILT_IN_LIBRARY {
+                    return "Built-in behaviors".to_owned();
+                }
                 let base = p.rsplit('/').next().unwrap_or(p);
                 if basename_counts.get(base).copied().unwrap_or(0) > 1 {
                     // Include immediate parent folder to disambiguate!
@@ -752,6 +868,27 @@ impl ProjectExplorerState {
                 folder_children.clone()
             };
 
+            if folder.starts_with("Libraries/") {
+                // A library is its scripts: one whose last script left the project is gone too.
+                let below = format!("{folder}/");
+                if !self
+                    .entries
+                    .values()
+                    .any(|e| e.parent_folder == *folder || e.parent_folder.starts_with(&below))
+                {
+                    continue;
+                }
+                // A folder in a library shows only while the folders above it are open.
+                let mut up = folder.as_str();
+                let mut shut = false;
+                while let Some((parent, _)) = up.rsplit_once('/') {
+                    shut |= !self.expanded_folders.contains(parent);
+                    up = parent;
+                }
+                if shut && !filtering {
+                    continue;
+                }
+            }
             if filtering && matching_children.is_empty() {
                 continue;
             }
@@ -876,12 +1013,8 @@ impl ProjectExplorerState {
                 && (root.join("Prefabs").is_dir() || root.join("assets").is_dir());
         if is_external_custom_project {
             // External project has its own real assets/prefabs: clear sample virtual Sprites/Sounds/Prefabs!
-            self.entries.retain(|_, e| {
-                matches!(
-                    e.kind,
-                    ProjectItemKind::EditableLibrary | ProjectItemKind::InstalledLibrary
-                )
-            });
+            self.entries
+                .retain(|_, e| matches!(e.kind, ProjectItemKind::InstalledLibrary));
         } else {
             // Reset Map/Script entries to reflect the actual project directory while keeping built-in Sprites/Prefabs/Libraries available.
             self.entries.retain(|_, e| {
@@ -922,6 +1055,7 @@ impl ProjectExplorerState {
                             | "scenes"
                             | "behaviors"
                             | "scripts"
+                            | LIBRARIES
                             | "prefabs"
                             | "assets"
                             | "sprites"
@@ -1048,20 +1182,31 @@ impl ProjectExplorerState {
                     "Not a regular file or folder (a pipe, socket or device); skipped.".to_owned(),
                 );
             } else if file_type.is_dir() {
+                // A library may use any name, `source` or `art` too: it holds only scripts.
+                let in_library = path
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(|rel| rel.components().next())
+                    .is_some_and(|top| {
+                        top.as_os_str()
+                            .to_str()
+                            .is_some_and(|t| t.eq_ignore_ascii_case(LIBRARIES))
+                    });
                 let skip_raw = path.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
                     let nl = n.to_ascii_lowercase();
                     nl.starts_with('.')
-                        || matches!(
-                            nl.as_str(),
-                            "art"
-                                | "art-tests"
-                                | "source"
-                                | "mannequin"
-                                | "masks"
-                                | "candidates"
-                                | "rejected"
-                                | "hd"
-                        )
+                        || !in_library
+                            && matches!(
+                                nl.as_str(),
+                                "art"
+                                    | "art-tests"
+                                    | "source"
+                                    | "mannequin"
+                                    | "masks"
+                                    | "candidates"
+                                    | "rejected"
+                                    | "hd"
+                            )
                 });
                 if !skip_raw {
                     self.scan_subdir_recursive(root, &path, depth.saturating_add(1));
@@ -1069,6 +1214,11 @@ impl ProjectExplorerState {
             } else if let Ok(rel) = path.strip_prefix(root) {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
                 let rel_lower = rel_str.to_ascii_lowercase();
+                // Prefabs and other files are loaded from their own folders only, so one listed
+                // here could not be used.
+                if in_libraries(&rel_str).is_some() && !rel_lower.ends_with(".pscript") {
+                    continue;
+                }
                 if crate::project_path::has_scene_json_suffix(&rel_str) {
                     self.register_map_entry(&rel_str);
                 } else if rel_lower.ends_with(".pscript") {

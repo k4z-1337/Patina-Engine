@@ -11,6 +11,28 @@ All notable changes to the engine repository are documented in this file.
   appeared, and it returns to the menu. Share Map with Agents in the Command
   Palette, and **Share with agents** in the Undo history, open the same menu
   instead of an error when no project is open.
+- Files can create behaviors and libraries, and a library is now a real folder.
+  Opening a library showed only its name, and the panel had no way to create one
+  or to see the scripts in one: the two rows were placeholders with no files.
+  - **+ New → New behavior…** names a Patina Script and chooses its template and
+    where it goes: the project's scripts or a library. **New library…** creates
+    `libraries/<name>/` with its first behavior. A library folder's right-click
+    menu has **New behavior here…**.
+  - Every folder in `libraries/` that holds a script is a project library. Its
+    scripts are listed under it in Files and open, rename, move, attach, undo and
+    play like any other script.
+  - **Built-in behaviors** replaces the locked `dialogue-kit` row in every project.
+    Its page says why it is locked, lists the templates that come with Patina, and
+    **Copy to project** makes an editable copy, undone with **Undo File Action**.
+    The `village-behaviors` placeholder is gone.
+  - Over MCP, `project_file_edit` `create` takes `template`, an id from the new
+    `project_files.behavior_templates`. An unknown id is refused with
+    `invalid_arguments` and the ids that are allowed. The tool list is unchanged:
+    `template` was already a string field of `project_file_edit`.
+  - A new library cannot take an existing library's name or `built_in`, and nothing
+    can be created under `libraries/built_in/`.
+  - **Rust API compatibility.** `ProjectItemKind::EditableLibrary` is removed.
+    `PendingFileDialog` has a new `NewBehavior` variant.
 - Studio's Console now says "An agent edited prefab" when an agent opens and
   edits a prefab between the same two frames; it showed only the open before.
 - Live Studio Play stepping, unsaved playtest journey staging, and debugger

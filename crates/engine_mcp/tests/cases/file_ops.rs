@@ -366,3 +366,138 @@ fn a_read_session_can_list_and_preview_but_not_change_files() {
         "{found}"
     );
 }
+
+/// #5343 over MCP: an agent finds the built-in behaviors, previews a behavior in a new library
+/// started from one, makes it, and undoes it, as Studio's **+ New** card does, with the same
+/// files; a template that is not one is refused with the ids that are.
+#[test]
+fn libraries_and_templates_over_mcp_match_studio() {
+    let (a, b) = (meadowbrook_copy(), meadowbrook_copy());
+    let (ra, rb) = (
+        a.path().canonicalize().unwrap(),
+        b.path().canonicalize().unwrap(),
+    );
+    let original = tree(&rb);
+    let mut s = studio(&ra);
+    let mut c = open(&rb, true);
+    let (listing, last) = mcp_listing(&mut c);
+    assert_eq!(listing, studio_listing(&s));
+    let templates = last["behavior_templates"].as_array().unwrap();
+    let ids: Vec<_> = templates
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    let all: Vec<_> = engine_editor::BehaviorTemplateKind::ALL
+        .iter()
+        .map(|t| t.slug())
+        .collect();
+    assert_eq!(ids, all);
+    assert_eq!(templates[0]["label"], "Talking character");
+    let built_in = engine_scene::project_files::BUILT_IN_LIBRARY;
+    assert!(listing.contains(&(built_in.to_owned(), false)));
+
+    let path = "libraries/village/shop_keeper.pscript";
+    let plan = c.call(
+        "project_file_edit",
+        json!({"expected_revision":"0","dry_run":true,"op":"create","path":path,"template":"supply_counter"}),
+        true,
+    );
+    assert_eq!(plan["path"], path);
+    assert_eq!(plan["template"], "supply_counter");
+    assert_eq!(tree(&rb), original);
+
+    let mut rev = 0;
+    let made = edit(
+        &mut c,
+        &mut rev,
+        json!({"op":"create","path":path,"template":"supply_counter"}),
+    );
+    assert_eq!(made["path"], path);
+    let place = engine_scene::project_files::BehaviorPlace::NewLibrary("Village".into());
+    let typed = engine_scene::file_ops::new_behavior_path(&s.files, "Shop Keeper", &place).unwrap();
+    assert_eq!(typed, path);
+    s.create_project_script_from(&typed, engine_editor::BehaviorTemplateKind::SupplyCounter)
+        .unwrap();
+    assert_eq!(tree(&rb), tree(&ra));
+    let (listing, _) = mcp_listing(&mut c);
+    assert_eq!(listing, studio_listing(&s));
+    let entry = c.call(
+        "project_files",
+        json!({"after":"libraries/village/a"}),
+        true,
+    )["entries"][0]
+        .clone();
+    assert_eq!(entry["path"], path);
+    assert_eq!(entry["kind"], "script");
+
+    // A library's script is an ordinary script: it attaches with no problem, and an export
+    // carries it. Undo takes the attach back before the file's own undo.
+    let now = |c: &mut Client| {
+        c.call("history_list", json!({}), true)["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let attach = json!({"expected_revision":now(&mut c),"label":"Attach","dry_run":false,"edits":[
+        {"op":"component.set","entity":"2","component":"patina.behavior","field":"asset","value":path}]});
+    c.call("transaction_apply", attach, true);
+    let problems = c.call("scene_validate", json!({}), true)["problems"].clone();
+    assert!(!problems.to_string().contains("shop_keeper"), "{problems}");
+    let at = now(&mut c);
+    let plan = c.call(
+        "scene_export",
+        json!({"target":"web","dry_run":true,"expected_revision":at}),
+        true,
+    );
+    assert_eq!(plan["scripts"], json!([path]), "{plan}");
+    let at = now(&mut c);
+    c.call("undo", json!({"expected_revision":at}), true);
+    rev = now(&mut c).parse().unwrap();
+
+    // A built-in behavior has no file to rename, move or trash; the reason says how to change it.
+    let mut args =
+        json!({"op":"trash","path":built_in,"expected_revision":rev.to_string(),"dry_run":false});
+    let refusal = c.call("project_file_edit", args.clone(), false);
+    assert!(
+        refusal["message"]
+            .as_str()
+            .unwrap()
+            .contains("Copy one into the project"),
+        "{refusal}"
+    );
+    // Nothing may be created where the built-in behaviors are listed.
+    args = json!({"op":"create","path":format!("{built_in}/mine"),"expected_revision":rev.to_string(),"dry_run":true});
+    let refusal = c.call("project_file_edit", args, false);
+    assert!(
+        refusal["message"]
+            .as_str()
+            .unwrap()
+            .contains("Copy one into the project"),
+        "{refusal}"
+    );
+    // `template` is also `sample`'s map id, so the advertised schema keeps it a string.
+    let tools = c.rpc("tools/list", json!({}));
+    let edit_tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "project_file_edit")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        edit_tool["inputSchema"]["properties"]["template"],
+        json!({"type":"string"}),
+        "{edit_tool}"
+    );
+    args = json!({"op":"create","path":"x","template":"dragon","expected_revision":rev.to_string(),"dry_run":true});
+    let refusal = c.call("project_file_edit", args, false);
+    assert_eq!(refusal["code"], "invalid_arguments");
+    assert_eq!(refusal["path"], "template");
+    assert_eq!(refusal["actual"], "dragon");
+    assert_eq!(refusal["expected"], json!(all));
+
+    edit(&mut c, &mut rev, json!({"op":"undo"}));
+    s.undo_file_operation().unwrap();
+    assert_eq!(tree(&rb), original);
+    assert_eq!(tree(&ra), tree(&rb));
+}

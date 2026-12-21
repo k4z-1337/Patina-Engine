@@ -3631,6 +3631,10 @@ fn confirm_pending(s: &mut StudioState) -> Option<Result<String, String>> {
         PendingFileDialog::ConfirmTrash { rel_path, .. } => {
             s.trash_project_file(&rel_path).map(|()| rel_path)
         }
+        PendingFileDialog::NewBehavior { name, place, .. } => {
+            engine_scene::file_ops::new_behavior_path(&s.files, &name, &place)
+                .and_then(|path| s.create_project_script(&path))
+        }
     }
     .map_err(|e| e.to_string());
     if done.is_ok() {
