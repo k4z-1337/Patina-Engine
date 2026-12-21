@@ -821,6 +821,20 @@ mod disk {
         )
     }
 
+    /// A prefab whose stored `space` cannot be read, or is not one drafts edit.
+    fn space_refused(rel: &str, refused: &crate::document::SpaceRefusal) -> PrefabDraftError {
+        PrefabDraftError {
+            expected: Some(refused.expected.into()),
+            actual: Some(refused.got.to_string()),
+            ..PrefabDraftError::new(
+                refused.code,
+                format!("Prefab `{rel}`: {refused}"),
+                "path",
+                refused.hint,
+            )
+        }
+    }
+
     /// The prefab file `rel` of the project at `root` now, or `None` when there is none.
     fn read(
         root: &Path,
@@ -830,7 +844,12 @@ mod disk {
         crate::document::read_regular_text(&path, super::MAX_PREFAB_BYTES)
             .map_err(|e| unreadable(rel, e))?
             .map(|text| {
-                let doc = PrefabDocument::from_json(&text).map_err(|e| unreadable(rel, e))?;
+                let doc = PrefabDocument::from_json(&text)
+                    .and_then(|doc| doc.require_2d().map(|()| doc))
+                    .map_err(|e| match &e {
+                        SceneSdkError::Space(refused) => space_refused(rel, refused),
+                        _ => unreadable(rel, e),
+                    })?;
                 Ok((doc, sha256_bytes(text.as_bytes())))
             })
             .transpose()
@@ -892,7 +911,11 @@ mod disk {
             draft.baseline = Some(baseline);
             let recovered = crate::document::read_draft_recovery(&path, &path)
                 .and_then(|text| PrefabDocument::from_json(&text).ok())
-                .filter(|r| r.prefab_id == draft.saved.prefab_id && *r != draft.saved);
+                .filter(|r| {
+                    r.prefab_id == draft.saved.prefab_id
+                        && *r != draft.saved
+                        && r.require_2d().is_ok()
+                });
             let opened = Opened {
                 recovered: recovered.is_some(),
             };
@@ -1028,6 +1051,17 @@ mod disk {
                         format!("Prefab `{rel}`: {e}"),
                         "/components/engine.tile_surface_filter/target",
                         "Undo the target change, save other edits, then review and apply project_upgrade.",
+                    )
+                },
+                SceneSdkError::Space(refused) => space_refused(rel, refused),
+                SceneSdkError::FieldInvalid(refused) => PrefabDraftError {
+                    expected: Some("the file's own space".into()),
+                    actual: Some(refused.got.to_string()),
+                    ..PrefabDraftError::new(
+                        refused.detail.code(),
+                        format!("Prefab `{rel}`: {e}"),
+                        "path",
+                        refused.detail.hint(),
                     )
                 },
                 _ => PrefabDraftError::new(

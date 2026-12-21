@@ -1,7 +1,7 @@
 //! Projection constraints shared by Problems, Play and both export targets.
 use super::{COMPONENT, DESTRUCTIBLE, ExportIssue, TILE_COMPONENT};
 use engine_core::GridProjection;
-use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument, starter};
+use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument, SceneSdkError, starter};
 
 const PROPERTY: &str = "scene/properties/game_projection";
 const VISUALS: [&str; 5] = [
@@ -37,6 +37,21 @@ pub fn check_projection(
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
 ) -> Result<(), Box<ExportIssue>> {
+    if let Err(err) = doc.require_2d() {
+        let (code, expected, got) = match &err {
+            SceneSdkError::Space(refused) => {
+                (refused.code, refused.expected, refused.got.to_string())
+            }
+            other => ("scene_space_invalid", "a 2D scene", other.to_string()),
+        };
+        return Err(ExportIssue::new(
+            code,
+            "scene/properties/space",
+            err.to_string(),
+            "Export a 2D map. 3D maps cannot be played or exported yet.",
+        )
+        .values(expected, got));
+    }
     let projection = read_projection(doc)?;
     if projection == GridProjection::Orthogonal {
         return Ok(());

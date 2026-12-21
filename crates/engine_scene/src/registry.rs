@@ -12,6 +12,9 @@ use crate::document::Space;
 /// Errors raised by `ComponentRegistry`, `SceneDocument`, `UndoStack`, or `PreviewSession`.
 #[derive(Debug, Error)]
 pub enum SceneSdkError {
+    /// A scene or prefab space is invalid, conflicts with legacy data or would change on save.
+    #[error(transparent)]
+    Space(#[from] Box<crate::document::SpaceRefusal>),
     /// Unregistered component stable ID.
     #[error("Unknown component `{0}`")]
     UnknownComponent(String),
@@ -290,8 +293,8 @@ pub enum FieldDetail {
     /// ([`EditPolicy::CreationOnly`] on [`crate::metadata::SPACE`]).
     SceneSpaceImmutable,
     /// A prefab's `space` is chosen when the prefab is created; no edit changes it
-    /// ([`EditPolicy::CreationOnly`] on [`crate::metadata::PREFAB_SPACE`]). Defined for the
-    /// prefab format that stores a space; nothing raises it yet.
+    /// ([`EditPolicy::CreationOnly`] on [`crate::metadata::PREFAB_SPACE`]). A save over a
+    /// prefab file raises it when the draft's space differs from the file's.
     PrefabSpaceImmutable,
     /// A component field is chosen when its entity is created ([`EditPolicy::CreationOnly`] on
     /// the field's spec); no edit sets, changes or removes it afterwards.
@@ -2052,10 +2055,14 @@ mod field_kind_tests {
         let prefab = crate::PrefabDocument::from_json(PREFAB).unwrap();
         assert_eq!(
             doc.to_json_pretty().unwrap(),
-            MAP,
-            "opened without a rewrite"
+            MAP.replacen(r#""schema_version": 3"#, r#""schema_version": 4"#, 1),
+            "only the in-memory scene version changes"
         );
-        assert_eq!(prefab.to_json_pretty().unwrap(), PREFAB);
+        assert_eq!(
+            prefab.to_json_pretty().unwrap(),
+            PREFAB.replacen(r#""schema_version": 2"#, r#""schema_version": 3"#, 1),
+            "only the in-memory prefab version changes"
+        );
         let transform = registry.get("engine.transform").unwrap();
         let own = &doc.entities[&crate::SceneEntityId(1)].components["engine.transform"];
         let r = match transform.validate_object(own) {

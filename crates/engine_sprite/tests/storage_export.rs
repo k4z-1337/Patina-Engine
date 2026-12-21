@@ -151,8 +151,8 @@ fn preview2_meadowbrook() {
     check_template(
         "Meadowbrook",
         "a0fd9ebf83caf8cfe185e8742f8208ecafbc34781381307f4e9b3ff7591a617e",
-        "06c1700d5c1760fc59c3cd0d0a686e591a99650498dbcf6511e40486f7d52c0f",
-        "56013ee771c45350c2b64aecd4c2681cb3e7b1b90531bf22612e7abdcde1bc84",
+        "d711acc24c9b9e5f32e1cc266ac8bc0bcf215c263a849ac3a5c13595ea0629a4",
+        "58c2d99781f743512abbde181830dbc062bd3b6f1674e862f2ef279ec275dae8",
     );
 }
 
@@ -161,7 +161,7 @@ fn preview2_firefly_crossing() {
     check_template(
         "FireflyCrossing",
         "397a8a4411085b0897087ac74c49fbe99da618936026f029a29610a8f6b86ebb",
-        "74a2ef5203b17674b4df28bf10c5180081a876d7b4fbd2b1334b7d6bd0f01135",
-        "c6d67401e2e3633372891f0949e74964e426cdefaa6f143ec16a546f49a6a3c8",
+        "6b86e23c46e0129d503e9f4f8add88e158324035edb882d5ea518cc7c7af15a6",
+        "0356ad61e556b0c2233a1de4c06f8255778c10f6b1f4bf35685eb9d518814847",
     );
 }

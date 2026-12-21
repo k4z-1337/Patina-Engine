@@ -157,13 +157,14 @@ fn starting_save(studio: &StudioState) -> Result<Value, String> {
         .iter()
         .map(|(path, doc)| (path, &doc.source))
         .collect();
-    let mut content = json!({
-        "scene":studio.doc,"prefabs":studio.prefabs.iter().collect::<Vec<_>>(),"scripts":scripts
-    });
-    // A v3 map with no authored projection plays exactly like its v2 equivalent.
-    // Preserve existing Studio pins by normalizing only that version in the digest.
-    // Keep explicit choices, every other edit and unknown future versions distinct.
-    if studio.doc.schema_version == 3
+    let mut content = engine_scene::document::fingerprint_content(&studio.doc, &studio.prefabs)
+        .map_err(|e| e.to_string())?;
+    content["scripts"] = json!(scripts);
+    // Preserve existing Studio pins by normalizing only the version in the digest. A 2D map
+    // plays as it did before the space was stored (v4 as v3), and one with no authored
+    // projection plays exactly like its v2 equivalent. Keep explicit choices, 3D documents,
+    // every other edit and unknown future versions distinct.
+    if studio.doc.fingerprint_version() == 3
         && !studio
             .doc
             .properties
@@ -903,12 +904,15 @@ pub(crate) mod tests {
         let mut studio = StudioState::new_with_sample();
         let field = engine_scene::metadata::GAME_PROJECTION.name;
         let original = studio.doc.clone();
-        assert_eq!(original.schema_version, 3);
+        assert_eq!(original.schema_version, 4);
         assert!(!original.properties.contains_key(field));
         // Model the in-memory document the v2 Studio used to record a comment.
         studio.doc.schema_version = 2;
         let legacy = starting_save(&studio).unwrap();
         studio.doc.schema_version = 3;
+        assert_eq!(starting_save(&studio).unwrap(), legacy);
+        // Version 4 only added the space, so a 2D map keeps its version 3 fingerprint.
+        studio.doc.schema_version = 4;
         assert_eq!(starting_save(&studio).unwrap(), legacy);
         assert_eq!(studio.doc, original);
 
@@ -923,7 +927,11 @@ pub(crate) mod tests {
             assert_eq!(starting_save(&studio).unwrap(), legacy);
         }
 
+        studio.doc.schema_version = 5;
+        assert_ne!(starting_save(&studio).unwrap(), legacy);
+        // A 3D map never matches a 2D pin.
         studio.doc.schema_version = 4;
+        studio.doc.properties.insert("space".into(), json!("3d"));
         assert_ne!(starting_save(&studio).unwrap(), legacy);
     }
 

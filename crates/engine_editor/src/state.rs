@@ -5101,7 +5101,7 @@ impl StudioState {
         path: &Path,
         staged: SceneDocument,
     ) -> Result<(), SceneSdkError> {
-        engine_scene::document::check_tile_chunks(&staged)?;
+        engine_scene::document::check_map_opens(&staged)?;
         let old_path = self.current_map_path();
         let spelled = self.in_project_spelling(path);
         let key = self.written_map_key(&spelled);

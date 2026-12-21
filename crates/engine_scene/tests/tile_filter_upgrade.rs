@@ -43,18 +43,22 @@ fn old_map_and_prefab_match_the_reviewed_upgrade_byte_for_byte() {
     let prefab = PrefabDocument::from_json(PREFAB_V1).unwrap();
     let dry = plan(MAP_V1, PREFAB_V1);
     assert_eq!(dry.status, PlanStatus::Ready, "{}", dry.to_text());
-    for (path, text, notes, digest) in [
+    for (path, text, current, notes, previous_digest, digest) in [
         (
             MAP,
             scene.to_json_pretty().unwrap(),
+            SCENE_SCHEMA_VERSION,
             2,
             "d1dda361efaf05da555076227e784351715142475f3e94633ba06c5020ee80dd",
+            "cb02c912f1d3ff8082b3cd39cbeb413070e74833ee28a3d161f87aaa6aa55163",
         ),
         (
             PREFAB,
             prefab.to_json_pretty().unwrap(),
+            PREFAB_SCHEMA_VERSION,
             1,
             "31efe42ffc7e304414322a574555ca03f1e33a9618474fbaf2c9e065e0ca7067",
+            "840f6a5d4f0722e5d329bc1a660bd5327ac59aef97bfc9c12dcf5cf4c1ae649d",
         ),
     ] {
         let report = dry.files.iter().find(|f| f.path == path).unwrap();
@@ -62,23 +66,46 @@ fn old_map_and_prefab_match_the_reviewed_upgrade_byte_for_byte() {
             (report.found, report.status),
             (Some(1), FileStatus::Upgrade)
         );
-        assert_eq!(report.steps.len(), if path == MAP { 2 } else { 1 });
+        assert_eq!(report.current, current);
+        assert_eq!(
+            report
+                .steps
+                .iter()
+                .map(|s| (s.from, s.to))
+                .collect::<Vec<_>>(),
+            (1..current).map(|n| (n, n + 1)).collect::<Vec<_>>()
+        );
         let step = &report.steps[0];
         assert_eq!((step.from, step.to), (1, 2));
         assert_eq!(step.changes.len(), notes);
         assert!(step.changes.iter().all(|n| n.contains("`entity`")));
         assert_eq!(dry.writes()[path].text, text);
         assert_eq!(sha256_hex(text.as_bytes()), digest, "{path}");
+
+        // The space upgrade changes only the version. Ordinary Save must
+        // still reproduce the earlier reviewed writer's exact bytes.
+        let previous = text.replacen(
+            &format!("\"schema_version\": {current}"),
+            &format!("\"schema_version\": {}", current - 1),
+            1,
+        );
+        assert_eq!(sha256_hex(previous.as_bytes()), previous_digest, "{path}");
+        let saved = if path == MAP {
+            scene.to_json_for_save(&previous)
+        } else {
+            prefab.to_json_for_save(&previous)
+        };
+        assert_eq!(saved.unwrap(), previous);
     }
 
     let mut expected: Value = serde_json::from_str(MAP_V1).unwrap();
-    expected["schema_version"] = json!(3);
+    expected["schema_version"] = json!(SCENE_SCHEMA_VERSION);
     for id in ["1", "2"] {
         expected["entities"][id]["components"][FILTER]["target"] = json!("entity");
     }
     assert_eq!(serde_json::to_value(&scene).unwrap(), expected);
     let mut expected: Value = serde_json::from_str(PREFAB_V1).unwrap();
-    expected["schema_version"] = json!(2);
+    expected["schema_version"] = json!(PREFAB_SCHEMA_VERSION);
     expected["components"][FILTER]["target"] = json!("entity");
     assert_eq!(serde_json::to_value(&prefab).unwrap(), expected);
     let registry = ComponentRegistry::with_engine_defaults();

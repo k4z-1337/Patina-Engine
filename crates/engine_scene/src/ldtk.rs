@@ -468,14 +468,22 @@ fn convert_level_to_scene(
     // afterwards: a level field that writes one must give a value its spec allows, and a
     // reimport keeps the value the scene was created with, refusing a source that changes it.
     for (spec, detail) in crate::metadata::creation_only() {
+        // A level holds 2D tiles, so a new map's `space` can only say so.
+        let kind = if existing.is_none() && spec.name == crate::metadata::SPACE.name {
+            FieldKind::Enum(&["2d"])
+        } else {
+            spec.kind
+        };
         if let Some(got) = properties.get(spec.name)
-            && spec.validate("scene.properties", got).is_err()
+            && (FieldSpec { kind, ..*spec })
+                .validate("scene.properties", got)
+                .is_err()
         {
             return Err(SceneSdkError::LdtkPropertyInvalid(Box::new(
                 LdtkPropertyRefusal {
                     level: level.identifier.clone(),
                     field: spec.name.into(),
-                    kind: spec.kind,
+                    kind,
                     got: got.clone(),
                 },
             )));
@@ -1167,7 +1175,7 @@ mod tests {
                 json!({"__identifier": SPACE.name, "__type":"String", "__value":value});
             raw.to_string()
         };
-        for bad in [json!("interior"), json!(null), json!(3)] {
+        for bad in [json!("interior"), json!(null), json!(3), json!("3d")] {
             let refused = SceneDocument::from_ldtk_json(&source(bad.clone()), None)
                 .expect_err("a level field cannot write a value `space` does not allow");
             assert!(refused.to_string().contains("space"), "{refused}");
@@ -1176,7 +1184,7 @@ mod tests {
                     &refused,
                     SceneSdkError::LdtkPropertyInvalid(r)
                         if r.level == "CanalCrossing" && r.field == SPACE.name
-                            && r.kind == SPACE.kind && r.got == bad
+                            && r.kind == FieldKind::Enum(&["2d"]) && r.got == bad
                 ),
                 "{refused:?}"
             );

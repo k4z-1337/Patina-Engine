@@ -155,7 +155,7 @@ fn version_two_preserves_edits_until_the_reviewed_upgrade_then_saves_and_reopens
     assert_eq!(read(&mut reopened)["properties"][FIELD], ISO);
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()["schema_version"],
-        3
+        engine_scene::SCENE_SCHEMA_VERSION
     );
 }
 

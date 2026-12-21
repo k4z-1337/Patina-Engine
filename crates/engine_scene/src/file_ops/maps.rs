@@ -3,7 +3,7 @@
 use super::{
     FileUndoRecord, MAX_REFERENCE_MAP_BYTES, ProjectFileHost, SceneDocument, SceneSdkError,
 };
-use crate::document::{autosave_path_for, check_tile_chunks, read_regular_text};
+use crate::document::{autosave_path_for, check_map_opens, read_regular_text};
 use crate::project_path::{confined_join, validate_rel};
 use crate::starter::maps::ensure_new_map_target_free;
 use std::fs;
@@ -287,7 +287,7 @@ pub fn create_with_report(
     let target = path(root, rel, ".scene.json", true)?;
     no_recovery(&target, rel)?;
     check_held(host, root, rel)?;
-    check_tile_chunks(doc)?;
+    check_map_opens(doc)?;
     let text = doc.to_json_pretty()?;
     check_size(rel, &text, MAX_REFERENCE_MAP_BYTES)?;
     if !u32::try_from(companions.len()).is_ok_and(|n| n <= MAX_COMPANIONS) {

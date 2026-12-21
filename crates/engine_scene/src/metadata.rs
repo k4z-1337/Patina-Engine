@@ -119,8 +119,8 @@ pub const SPACE: FieldSpec = FieldSpec {
 };
 
 /// A prefab's coordinate space ([`Space`]), its root `space` key: chosen when the prefab is
-/// created and never changed ([`EditPolicy::CreationOnly`]). Defined for the prefab format that
-/// stores it; no prefab edit writes root keys today.
+/// created and never changed ([`EditPolicy::CreationOnly`]). Prefab version 3 stores it, and a
+/// save that would change it is refused; no prefab edit writes root keys.
 pub const PREFAB_SPACE: FieldSpec = FieldSpec {
     name: "space",
     label: "Space",
@@ -134,8 +134,8 @@ pub const PREFAB_SPACE: FieldSpec = FieldSpec {
 
 /// Scene properties the engine owns that are not yet published in [`FIELDS`]: their edit
 /// policy is enforced on every edit, but they are not offered as properties to add and do not
-/// appear in discovery. S2 moves [`SPACE`] into [`FIELDS`] with the scene format (v4) that
-/// stores it.
+/// appear in discovery. Scene version 4 stores [`SPACE`]; it moves into [`FIELDS`] once a host
+/// can create a 3D scene.
 pub const RESERVED: &[FieldSpec] = &[SPACE];
 
 /// The scene properties chosen when a scene is created and never changed by an edit afterwards

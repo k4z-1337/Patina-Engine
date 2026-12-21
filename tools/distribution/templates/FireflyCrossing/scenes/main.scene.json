@@ -1,5 +1,5 @@
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "name": "Main",
   "tile_size": 32,
   "next_entity_id": 27,

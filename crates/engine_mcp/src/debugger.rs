@@ -677,10 +677,9 @@ fn attach_scene_collision_tiles(doc: &SceneDocument, world: &mut World) {
 }
 
 fn scene_fingerprint(doc: &SceneDocument, prefabs: &PrefabRegistry) -> Result<String, String> {
-    canonical_digest(json!({
-        "scene": doc,
-        "prefabs": prefabs.iter().collect::<Vec<_>>(),
-    }))
+    canonical_digest(
+        engine_scene::document::fingerprint_content(doc, prefabs).map_err(|e| e.to_string())?,
+    )
 }
 
 fn render_debug_preview(doc: &SceneDocument, sim: Option<&IsolatedSim>, focus: Vec2) -> RgbaImage {

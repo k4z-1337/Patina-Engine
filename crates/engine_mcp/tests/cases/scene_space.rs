@@ -5,8 +5,10 @@ use super::{
     Client,
     meadowbrook::{meadowbrook_copy, open},
 };
+use engine_editor::StudioState;
+use engine_scene::{PrefabDocument, SceneDocument};
 use serde_json::{Value, json};
-use std::fs;
+use std::{fs, process::Stdio};
 
 const MAP: &str = "scenes/meadowbrook.scene.json";
 const HINT: &str = "Leave properties.space as it is: a scene's space is chosen when the scene is created. To work in another space, create a new scene.";
@@ -164,4 +166,83 @@ fn a_stored_space_opens_and_stays_as_it_is() {
         "2d"
     );
     assert_eq!(fs::read(&path).unwrap(), stored);
+}
+
+/// A project holding a 3D map and a 3D prefab beside Meadowbrook, and their bytes.
+fn with_3d_files() -> (tempfile::TempDir, [(&'static str, String); 2]) {
+    let project = meadowbrook_copy();
+    let files = [
+        (
+            "scenes/sky.scene.json",
+            SceneDocument::new_3d("Sky").to_json_pretty().unwrap(),
+        ),
+        (
+            "prefabs/lamp.prefab.json",
+            PrefabDocument::new_3d("lamp", "Lamp", "Props")
+                .to_json_pretty()
+                .unwrap(),
+        ),
+    ];
+    fs::create_dir_all(project.path().join("prefabs")).unwrap();
+    for (path, text) in &files {
+        fs::write(project.path().join(path), text).unwrap();
+    }
+    (project, files)
+}
+
+/// Studio and MCP edit 2D documents. A 3D map or prefab is refused by name and left alone, not
+/// opened as an empty 2D one: on a map switch, on a prefab read, and when it is the map a
+/// server or Studio starts on.
+#[test]
+fn a_3d_map_or_prefab_is_refused_with_its_own_code_and_never_rewritten() {
+    let (project, files) = with_3d_files();
+    let root = project.path();
+    let mut c = open(root, true);
+    for (tool, args, code, path) in [
+        (
+            "project_file_edit",
+            json!({"op":"open","path":files[0].0,"expected_revision":"0","dry_run":true}),
+            "scene_space_unsupported",
+            "/properties/space",
+        ),
+        (
+            "project_file_edit",
+            json!({"op":"open","path":files[0].0,"expected_revision":"0","dry_run":false}),
+            "scene_space_unsupported",
+            "/properties/space",
+        ),
+        (
+            "prefab_read",
+            json!({"path":files[1].0}),
+            "prefab_space_unsupported",
+            "path",
+        ),
+    ] {
+        let error = c.call(tool, args, false);
+        assert_eq!(error["code"], code, "{error}");
+        assert_eq!(error["path"], path, "{error}");
+        assert_eq!(error["expected"], "an absent key or \"2d\"", "{error}");
+        assert!(error["hint"].as_str().unwrap().contains("3D"), "{error}");
+    }
+    assert_eq!(c.call("session_info", json!({}), true)["scene"], MAP);
+    drop(c);
+
+    let mut start = super::command(root, files[0].0, true);
+    let out = start.stdin(Stdio::null()).output().unwrap();
+    assert!(!out.status.success());
+    let words = String::from_utf8(out.stderr).unwrap();
+    assert!(words.contains("scene_space_unsupported"), "{words}");
+
+    let mut studio = StudioState::new_with_sample();
+    studio.open_project_directory(root).unwrap();
+    let held = studio.doc.clone();
+    let refused = studio.open_scene_from(&root.join(files[0].0)).unwrap_err();
+    assert!(
+        refused.to_string().contains("scene_space_unsupported"),
+        "{refused}"
+    );
+    assert_eq!(studio.doc, held);
+    for (path, text) in files {
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), text);
+    }
 }

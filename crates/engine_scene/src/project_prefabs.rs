@@ -122,5 +122,6 @@ fn read_prefab(path: &Path) -> Result<PrefabDocument, String> {
         return Err("prefab exceeds 32 MiB".into());
     }
     PrefabDocument::from_json(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)
+        .and_then(|prefab| prefab.require_2d().map(|()| prefab))
         .map_err(|e| e.to_string())
 }

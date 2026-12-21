@@ -170,7 +170,7 @@ if kind == "tilefilter":
     if diamond:
         layers.append({"name": "Pebbles", "elevation": 0.0, "chunks": {},
                        "int_grid_size": 16, "px_offset": [3, -1]})
-doc = {"schema_version": 3, "name": kind.title(), "tile_size": 32, "next_entity_id": 1,
+doc = {"schema_version": 4, "name": kind.title(), "tile_size": 32, "next_entity_id": 1,
        "tile_layers": layers, "entities": {}}
 if kind != "crossing":
     with open(os.path.join(root, "scene.scene.json"), "w") as f:

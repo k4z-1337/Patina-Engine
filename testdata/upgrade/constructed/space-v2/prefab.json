@@ -1,0 +1,20 @@
+{
+  "schema_version": 2,
+  "prefab_id": "prop.river_lamp",
+  "display_name": "River lamp",
+  "category": "Props",
+  "thumbnail": null,
+  "components": {
+    "engine.transform": {
+      "xy": [
+        12.0,
+        -4.0
+      ],
+      "z": 3.0
+    }
+  },
+  "x_editor": {
+    "id": 4294967297,
+    "space": "workbench"
+  }
+}

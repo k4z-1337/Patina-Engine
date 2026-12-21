@@ -267,6 +267,11 @@ fn refusal(error: &SceneSdkError, path: &str) -> Value {
             out["actual"] = json!("unsaved");
             out
         }
+        SceneSdkError::Space(refused) => {
+            let mut out = super::space_refused(refused);
+            out["file"] = json!(path);
+            out
+        }
         SceneSdkError::Io(message) => failure(
             "file_operation_refused",
             message,

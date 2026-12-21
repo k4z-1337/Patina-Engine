@@ -231,6 +231,7 @@ impl Bundle {
                 let h = server.load_with_decoder(&path, None, |bytes, _, _| {
                     let text = std::str::from_utf8(&bytes).map_err(|err| err.to_string())?;
                     PrefabDocument::from_json(text)
+                        .and_then(|prefab| prefab.require_2d().map(|()| prefab))
                         .map(PrefabFile)
                         .map_err(|err| err.to_string())
                 });

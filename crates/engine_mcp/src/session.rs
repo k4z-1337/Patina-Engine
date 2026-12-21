@@ -414,7 +414,27 @@ pub(crate) fn decimal(value: &str, path: &str) -> Result<u64, Value> {
             )
         })
 }
+/// A document whose `space` cannot be read, or is not one this Patina edits: the refusal's own
+/// code, JSON pointer, expected and got.
+pub(crate) fn space_refused(refused: &engine_scene::document::SpaceRefusal) -> Value {
+    let mut error = failure(refused.code, refused, &refused.path, refused.hint);
+    error["expected"] = json!(refused.expected);
+    error["got"] = refused.got.clone();
+    error
+}
 fn scene_error(e: SceneSdkError) -> Value {
+    if let SceneSdkError::Space(refused) = &e {
+        return space_refused(refused);
+    }
+    if let SceneSdkError::FieldInvalid(refused) = &e {
+        let mut error = failure("scene_field_invalid", refused, "", refused.detail.hint());
+        let mut path = format!("{}.{}", refused.component, refused.field);
+        if let Some(k) = refused.index {
+            path.push_str(&format!("[{k}]"));
+        }
+        field_invalid(&mut error, refused, path, refused.got.clone());
+        return error;
+    }
     if let SceneSdkError::MapSaveTooLarge { bytes, limit } = &e {
         return json!({
             "code":"scene_too_large", "path":"scene", "message":e.to_string(),
@@ -772,7 +792,7 @@ impl Session {
         let baseline = read_scene(&path)?;
         let doc = SceneDocument::from_json(&baseline)?;
         // The shared judgement Studio opens maps with; its words, as a plain message.
-        engine_scene::document::check_tile_chunks(&doc).map_err(|e| e.to_string())?;
+        engine_scene::document::check_map_opens(&doc).map_err(|e| e.to_string())?;
         // Studio's starter components, prefabs and script behaviors, built as Studio builds them
         // (`engine_script::register_authoring`), so maps resolve here exactly as in Studio.
         let mut prefabs = PrefabRegistry::new();
@@ -2542,6 +2562,8 @@ impl Session {
                             e,
                             SceneSdkError::UpgradeRequired { .. }
                                 | SceneSdkError::MapSaveTooLarge { .. }
+                                | SceneSdkError::Space(_)
+                                | SceneSdkError::FieldInvalid(_)
                         ) {
                             return scene_error(e);
                         }
@@ -2569,5 +2591,35 @@ impl Session {
         self.accepted_recoveries.remove(&self.history.origin());
         self.record("scene_save", "Save scene", Tier::Write);
         Ok(json!({"revision":self.history.revision().to_string(),"dirty":false}))
+    }
+}
+
+#[cfg(test)]
+mod space_error_tests {
+    use super::*;
+
+    /// No edit can change a held map's space, so a client cannot reach these save refusals. If
+    /// one is ever raised it stays structured.
+    #[test]
+    fn a_save_that_would_change_or_misread_the_space_is_a_structured_error() {
+        let flat = SceneDocument::new_template("Flat", 32)
+            .to_json_pretty()
+            .unwrap();
+        let changed = scene_error(
+            SceneDocument::new_3d("Sky")
+                .to_json_for_save(&flat)
+                .unwrap_err(),
+        );
+        assert_eq!(changed["code"], "scene_field_invalid", "{changed}");
+        assert_eq!(changed["path"], "scene.properties.space");
+        assert_eq!(changed["detail"]["code"], "scene_space_immutable");
+        assert_eq!(changed["got"], "3d");
+
+        let mut bad: Value = serde_json::from_str(&flat).unwrap();
+        bad["properties"] = json!({"space": "4d"});
+        let invalid = scene_error(SceneDocument::from_json(&bad.to_string()).unwrap_err());
+        assert_eq!(invalid["code"], "scene_space_invalid", "{invalid}");
+        assert_eq!(invalid["path"], "/properties/space");
+        assert_eq!(invalid["got"], "4d");
     }
 }

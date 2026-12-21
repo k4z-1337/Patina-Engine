@@ -247,6 +247,7 @@ fn is_genuinely_mapless_upgrade_root(root: &Path, err: &SceneSdkError) -> bool {
         err,
         SceneSdkError::Json(_)
             | SceneSdkError::NewerProject(_)
+            | SceneSdkError::Space(_)
             | SceneSdkError::ValidationFailed { .. }
     ) {
         return false;

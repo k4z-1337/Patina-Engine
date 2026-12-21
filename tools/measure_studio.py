@@ -9,7 +9,7 @@ Timings end when the pixels are visible to X11 readback.
 
 Run the 1280x800 Studio workspace in the dark theme from the repository root:
   python3 tools/measure_studio.py --binary target/release/patina-studio \\
-    --project testdata/upgrade/preview2/Meadowbrook --output target/timing-a \\
+    --project tools/distribution/templates/Meadowbrook --output target/timing-a \\
     --cold 5 --warm 10 --active 5 --reps 5
 
 For a matched run, add --paired-baseline PATH with the older Files/Tiles

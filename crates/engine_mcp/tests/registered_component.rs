@@ -514,7 +514,7 @@ fn positions_past_the_f32_range_open_are_refused_and_are_fixed_over_mcp() {
     let root = temp.path();
     let scene = Path::new("scenes/far.scene.json");
     let registry = ComponentRegistry::with_engine_defaults;
-    // No upgrade step: inspecting and a dry run neither refuse nor change the files.
+    // Only the space steps apply: inspecting and a dry run neither refuse nor change the files.
     let read = Permissions {
         write: false,
         execute: false,
@@ -533,10 +533,10 @@ fn positions_past_the_f32_range_open_are_refused_and_are_fixed_over_mcp() {
         assert!(!is_error, "{d}");
     }
     let (status, dry) = (&upgrade[0].1, &upgrade[1].1);
-    assert_eq!(status["status"], "current", "{status}");
-    assert_eq!(dry["plan"]["status"], "current", "{dry}");
+    assert_eq!(status["status"], "ready", "{status}");
+    assert_eq!(dry["plan"]["status"], "ready", "{dry}");
     for counts in [&status["counts"], &dry["plan"]["counts"]] {
-        assert_eq!(counts["upgrade"], 0, "{counts}");
+        assert_eq!(counts["upgrade"], 2, "{counts}");
         assert_eq!(counts["blocked"], 0, "{counts}");
     }
     for rel in FAR_FILES {

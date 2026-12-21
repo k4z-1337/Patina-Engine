@@ -129,8 +129,8 @@ fn dry_run_reports_every_format_and_only_the_steps_each_file_needs() {
     let expected = [
         // Format, path, oldest supported version, version on disk, current version.
         ("patina.project", "patina.project.json", 0_u64, 0_u64, 1_u64),
-        ("patina.scene", "Maps/gatehouse.scene.json", 0, 1, 3),
-        ("patina.prefab", LOOM_PREFAB, 0, 1, 2),
+        ("patina.scene", "Maps/gatehouse.scene.json", 0, 1, 4),
+        ("patina.prefab", LOOM_PREFAB, 0, 1, 3),
         ("patina.sprite_recipe", "courier.sprite.json", 1, 1, 1),
         ("patina.sprite_import_settings", SETTINGS, 1, 1, 1),
         ("patina.lighting_sidecar", LIGHTING, 1, 1, 1),
@@ -165,7 +165,7 @@ fn dry_run_reports_every_format_and_only_the_steps_each_file_needs() {
 }
 
 #[test]
-fn preview_2_starters_open_current_and_stay_clean_across_inspections() {
+fn preview_2_starters_open_unchanged_and_offer_only_the_scene_step() {
     for (name, scene, projection) in [
         ("Meadowbrook", "scenes/meadowbrook.scene.json", None),
         (
@@ -181,22 +181,21 @@ fn preview_2_starters_open_current_and_stay_clean_across_inspections() {
         let mut c = on_folder(root, false, false, None);
         let dry = upgrade(&mut c, json!({"operation":"dry_run"}), true);
         let plan = &dry["plan"];
-        assert_eq!(plan["status"], "current", "{name}");
-        assert_eq!(plan["counts"], json!({"current":2,"upgrade":0,"blocked":0}));
-        assert_eq!(plan["outputs"], json!([]));
-        assert_eq!(plan["storage"], json!({"backup_bytes":0,"staged_bytes":0}));
+        assert_eq!(plan["status"], "ready", "{name}");
+        assert_eq!(plan["counts"], json!({"current":1,"upgrade":1,"blocked":0}));
+        assert_eq!(plan["outputs"].as_array().unwrap().len(), 1);
         assert_eq!(dry["interrupted"], json!([]));
         assert_eq!(dry["skipped_count"], 0);
-        for (path, version) in [("patina.project.json", 1), (scene, 3)] {
+        for (path, found, current) in [("patina.project.json", 1, 1), (scene, 3, 4)] {
             let input = report_for(plan["inputs"].as_array().unwrap(), "path", path);
             assert_eq!(
                 input["before"],
                 byte_report(&fs::read(source.join(path)).unwrap())
             );
             let file = report_for(plan["files"].as_array().unwrap(), "path", path);
-            assert_eq!(file["found"], version);
-            assert_eq!(file["current"], version);
-            assert_eq!(file["steps"], json!([]));
+            assert_eq!(file["found"], found);
+            assert_eq!(file["current"], current);
+            assert_eq!(file["steps"].as_array().unwrap().len(), current - found);
         }
 
         let properties = c.call("scene_properties", json!({}), true);
@@ -226,6 +225,99 @@ fn preview_2_starters_open_current_and_stay_clean_across_inspections() {
         assert_eq!(again, dry, "{name}");
         drop(reopened);
         assert_unchanged(&source, root);
+    }
+}
+
+/// The space steps over MCP: previewed without a write, applied with a backup, reopened as the
+/// same map, and restored byte for byte. The prefab is the constructed version 2 one.
+#[test]
+fn the_space_steps_preview_apply_and_restore_over_mcp() {
+    const SCENE: &str = "scenes/meadowbrook.scene.json";
+    const LAMP: &str = "prefabs/river_lamp.prefab.json";
+    let source = tempfile::tempdir().unwrap();
+    copy_dir(&fixture("../preview2/Meadowbrook"), source.path());
+    fs::create_dir_all(source.path().join("prefabs")).unwrap();
+    fs::copy(
+        fixture("../constructed/space-v2/prefab.json"),
+        source.path().join(LAMP),
+    )
+    .unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    copy_dir(source.path(), root);
+
+    let mut c = on_folder(root, true, false, None);
+    let before = c.call("scene_summary", json!({}), true);
+    let review = upgrade(&mut c, json!({"operation":"dry_run"}), true);
+    let plan = &review["plan"];
+    assert_eq!(plan["status"], "ready", "{}", review["report_text"]);
+    for (path, from, to) in [(SCENE, 3, 4), (LAMP, 2, 3)] {
+        let steps = &report_for(plan["files"].as_array().unwrap(), "path", path)["steps"];
+        assert_eq!(steps.as_array().unwrap().len(), 1, "{path}");
+        assert_eq!(
+            (&steps[0]["from"], &steps[0]["to"]),
+            (&json!(from), &json!(to))
+        );
+    }
+    for path in [SCENE, LAMP] {
+        assert_eq!(
+            fs::read(root.join(path)).unwrap(),
+            fs::read(source.path().join(path)).unwrap(),
+            "{path}: a dry run writes nothing"
+        );
+    }
+
+    let done = upgrade(
+        &mut c,
+        json!({"operation":"apply","plan_id":plan["plan_id"]}),
+        true,
+    );
+    for (path, to) in [(SCENE, 4), (LAMP, 3)] {
+        let mut old: Value =
+            serde_json::from_slice(&fs::read(source.path().join(path)).unwrap()).unwrap();
+        old["schema_version"] = json!(to);
+        let new: Value = serde_json::from_slice(&fs::read(root.join(path)).unwrap()).unwrap();
+        assert_eq!(new, old, "{path}: only the version changes");
+    }
+    assert_eq!(c.call("scene_summary", json!({}), true), before);
+    assert_eq!(
+        upgrade(&mut c, json!({"operation":"dry_run"}), true)["plan"]["status"],
+        "current"
+    );
+
+    upgrade(
+        &mut c,
+        json!({"operation":"restore","record":done["record"]}),
+        true,
+    );
+    for path in [SCENE, LAMP] {
+        assert_eq!(
+            fs::read(root.join(path)).unwrap(),
+            fs::read(source.path().join(path)).unwrap(),
+            "{path}"
+        );
+    }
+}
+
+/// The starter projects a download carries need no upgrade.
+#[test]
+fn the_shipped_templates_open_current() {
+    let templates =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/distribution/templates");
+    for name in ["Meadowbrook", "FireflyCrossing"] {
+        let project = tempfile::tempdir().unwrap();
+        copy_dir(&templates.join(name), project.path());
+        let mut c = on_folder(project.path(), false, false, None);
+        let plan = upgrade(&mut c, json!({"operation":"dry_run"}), true)["plan"].take();
+        assert_eq!(plan["status"], "current", "{name}");
+        assert_eq!(plan["counts"], json!({"current":2,"upgrade":0,"blocked":0}));
+        assert_eq!(plan["outputs"], json!([]));
+        assert_eq!(
+            c.call("scene_validate", json!({}), true)["problems"],
+            json!([])
+        );
+        drop(c);
+        assert_unchanged(&templates.join(name), project.path());
     }
 }
 
@@ -1546,7 +1638,7 @@ fn preview_with_backslash_path() -> tempfile::TempDir {
     project
 }
 
-/// A map whose own asset path uses `\`: the upgrade brings it to version 3 and points at the
+/// A map whose own asset path uses `\`: the upgrade brings it to the current version and points at the
 /// fix; MCP discovers the fix on the problem, dry-runs it, applies it as one audited undo step,
 /// refuses it read-only and when nothing is left, and undoes it; Studio's command does the same
 /// and saves the same map.

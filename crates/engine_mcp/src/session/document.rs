@@ -7,7 +7,7 @@ use crate::{
     embed::{LentFiles, MapTarget, OpenedMap},
     shared::Binding,
 };
-use engine_scene::{SceneDocument, UndoStack};
+use engine_scene::{SceneDocument, SceneSdkError, UndoStack};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -254,8 +254,17 @@ impl Session {
         {
             return Err(external(&to));
         }
-        let doc = SceneDocument::from_json(&baseline).map_err(|_| invalid(&to))?;
-        engine_scene::document::check_tile_chunks(&doc).map_err(|_| invalid(&to))?;
+        let refused = |e: SceneSdkError| match &e {
+            // The space refusal says what the map is, so it is not reported as unreadable.
+            SceneSdkError::Space(space) => {
+                let mut error = super::space_refused(space);
+                error["map"] = json!(to);
+                error
+            }
+            _ => invalid(&to),
+        };
+        let doc = SceneDocument::from_json(&baseline).map_err(refused)?;
+        engine_scene::document::check_map_opens(&doc).map_err(refused)?;
 
         // Recheck both spellings and both files after the potentially slow parse.
         if !self.opened_unchanged() || !self.path.is_file() {

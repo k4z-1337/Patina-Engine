@@ -332,6 +332,12 @@ fn ldtk_level_fields_cannot_lock_in_a_creation_only_property_on_either_door() {
     let disk = tree(root);
     let listing = files(&mut c);
     let history = c.call("history_list", json!({}), true);
+    // A level is 2D tiles, so it cannot import as a 3D map either.
+    space(&mut data, json!("3d"));
+    let error = edit(&mut c, op.clone(), false, false);
+    assert_eq!(error["code"], "ldtk_property_invalid", "{error}");
+    assert_eq!(error["actual"], "3d", "{error}");
+    space(&mut data, json!("interior"));
     for dry in [true, false] {
         let error = edit(&mut c, op.clone(), dry, false);
         assert_eq!(error["code"], "ldtk_property_invalid", "{error}");
@@ -341,7 +347,7 @@ fn ldtk_level_fields_cannot_lock_in_a_creation_only_property_on_either_door() {
         assert_eq!(error["actual"], "interior", "{error}");
         assert_eq!(
             error["expected"],
-            json!({"type":"string","enum":["2d","3d"],"readOnly":true,"x-patina-creation-only":true}),
+            json!({"type":"string","enum":["2d"],"readOnly":true,"x-patina-creation-only":true}),
             "{error}"
         );
         assert!(

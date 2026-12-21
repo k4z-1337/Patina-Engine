@@ -68,7 +68,7 @@ class CrossingTests(unittest.TestCase):
         self.assertEqual(project["default_scene"], "scenes/main.scene.json")
         self.assertIs(project["include_sample_assets"], False)
         scene = json.loads((root / project["default_scene"]).read_bytes())
-        self.assertEqual((scene["schema_version"], scene["tile_size"]), (3, crossing.TILE))
+        self.assertEqual((scene["schema_version"], scene["tile_size"]), (4, crossing.TILE))
         self.assertEqual(scene["properties"], self.properties)
         self.assertEqual(scene["properties"]["game_projection"], "isometric_2_to_1")
 

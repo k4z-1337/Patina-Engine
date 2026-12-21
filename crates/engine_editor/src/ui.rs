@@ -6315,6 +6315,10 @@ pub(crate) mod place_browser_tests {
         let project = || {
             let project = meadowbrook();
             let root = project.path();
+            // Not as Studio writes it, so a save over the map changes its bytes.
+            let map: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(root.join(MAIN_MAP)).unwrap()).unwrap();
+            std::fs::write(root.join(MAIN_MAP), map.to_string()).unwrap();
             std::fs::copy(root.join(MAIN_MAP), root.join(SECOND_MAP)).unwrap();
             std::os::unix::fs::symlink(root.join("scenes"), root.join("levels")).unwrap();
             std::fs::create_dir_all(root.join("other/deeper")).unwrap();

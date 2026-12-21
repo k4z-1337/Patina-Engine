@@ -626,7 +626,7 @@ def prove(directory, work, backend):
     check(all(path.is_file() and path.resolve().is_relative_to(TARGET)
               and os.access(path, os.X_OK) for path in (studio, mcp)),
           "Build both binaries in the configured Cargo target directory first")
-    source = ROOT / "testdata/upgrade/preview2/Meadowbrook"
+    source = ROOT / "tools/distribution/templates/Meadowbrook"
     files = screen.manifest(source)
     check(set(files) == {"patina.project.json", SCENE, "behaviors/guide.pscript"}, "Unexpected fixture")
     project = work / "Meadowbrook"

@@ -131,9 +131,10 @@ fn the_preview_1_meadowbrook_project_upgrades_and_opens_by_its_manifest() {
     let scene = &plan.files[1];
     assert_eq!(scene.path, "scenes/meadowbrook.scene.json");
     assert_eq!((scene.found, scene.status), (Some(1), FileStatus::Upgrade));
-    assert_eq!(scene.steps.len(), 2);
+    assert_eq!(scene.steps.len(), 3);
     assert_eq!((scene.steps[0].from, scene.steps[0].to), (1, 2));
     assert_eq!((scene.steps[1].from, scene.steps[1].to), (2, 3));
+    assert_eq!((scene.steps[2].from, scene.steps[2].to), (3, 4));
     assert!(
         scene.steps[0].changes.is_empty(),
         "Preview 1 had no tile filters"
@@ -409,11 +410,35 @@ fn the_shipped_meadowbrook_template_is_current() {
     let up = project_copy("meadowbrook");
     let reg = project_registry().unwrap();
     let preview = fs::inspect(up.path(), &reg).unwrap().plan;
+    let map = "scenes/meadowbrook.scene.json";
+    let shipped = std::fs::read(template.join(map)).unwrap();
+    assert_eq!(preview.output_bytes(map), Some(shipped.as_slice()));
     fs::apply(up.path(), &reg, &preview.plan_id, "test").unwrap();
+    assert_eq!(std::fs::read(up.path().join(map)).unwrap(), shipped);
     assert_eq!(
         project::sample_manifest_text(),
         std::fs::read_to_string(up.path().join("patina.project.json")).unwrap(),
         "upgrading Preview 1's Meadowbrook gives the same manifest"
+    );
+}
+
+#[test]
+fn the_shipped_firefly_template_is_preview_2s_upgraded() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let template = root.join("tools/distribution/templates/FireflyCrossing");
+    let reg = project_registry().unwrap();
+    let plan = fs::inspect(&template, &reg).unwrap().plan;
+    assert_eq!(plan.status, PlanStatus::Current, "{}", plan.to_text());
+    let old = fs::inspect(
+        &root.join("testdata/upgrade/preview2/FireflyCrossing"),
+        &reg,
+    )
+    .unwrap()
+    .plan;
+    let map = "scenes/main.scene.json";
+    assert_eq!(
+        old.output_bytes(map),
+        Some(std::fs::read(template.join(map)).unwrap().as_slice())
     );
 }
 
