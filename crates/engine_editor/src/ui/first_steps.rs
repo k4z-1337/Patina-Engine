@@ -17,6 +17,8 @@ const CARD_HEIGHT: f32 = 7. * ROW + 70.;
 /// The toolbar button's width.
 pub(crate) const CHIP_WIDTH: f32 = 62.;
 const WIDTH: f32 = 292.;
+/// Shown under the steps while a 3D map is open.
+const NEEDS_2D: &str = "Painting and Play need a 2D map.";
 
 fn set_open(s: &mut StudioState, open: bool) {
     s.set_workspace(StudioPatch {
@@ -141,12 +143,13 @@ pub(crate) fn card(ctx: &egui::Context, s: &mut StudioState, state: &mut StudioU
     if !s.workspace.first_steps
         || !clear
         || canvas.width() < OUTER + 2. * INSET
-        || canvas.height() < CARD_HEIGHT + 2. * INSET
+        || canvas.height() < CARD_HEIGHT + 2. * INSET + ROW
     {
         return;
     }
     state.visible_panels.push("first_steps");
     let steps = s.first_steps().clone();
+    let flat = s.no_game_reason().is_none();
     let p = palette_for(s.theme);
     let done = steps.completed();
     let frame = Frame::popup(&ctx.global_style())
@@ -180,6 +183,13 @@ pub(crate) fn card(ctx: &egui::Context, s: &mut StudioState, state: &mut StudioU
                 ui.painter().rect_filled(filled, 2., p.success);
                 ui.add_space(4.);
                 list(ui, &steps, s.theme);
+                if !flat {
+                    ui.label(
+                        egui::RichText::new(NEEDS_2D)
+                            .size(12.5)
+                            .color(p.text_secondary),
+                    );
+                }
             });
         });
 }

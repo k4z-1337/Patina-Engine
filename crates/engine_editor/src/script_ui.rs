@@ -898,7 +898,8 @@ fn draw_script_owner(ui: &mut Ui, studio: &mut StudioState, atlas: egui::Texture
     let Some(rec) = studio.doc.entity(id) else {
         return;
     };
-    let Ok(components) = rec.resolve_components(&studio.registry, &studio.prefabs) else {
+    let space = engine_scene::viewport::gizmo3d::document_space(&studio.doc);
+    let Ok(components) = rec.resolve_components_in(space, &studio.registry, &studio.prefabs) else {
         return;
     };
     let name = components

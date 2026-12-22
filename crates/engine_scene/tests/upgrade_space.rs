@@ -5,7 +5,10 @@ use engine_core::digest::sha256_hex;
 use engine_scene::{
     ComponentRegistry, PREFAB_SCHEMA_VERSION, PrefabDocument, PrefabRegistry, SCENE_SCHEMA_VERSION,
     SceneDocument, SceneEntityId, SceneSdkError,
-    document::{Space, check_map_opens, fingerprint_content, read_prefab_space, read_scene_space},
+    document::{
+        Space, check_map_opens, check_prefab_opens, fingerprint_content, read_prefab_space,
+        read_scene_space,
+    },
     registry::FieldDetail,
     upgrade::{MANIFEST_PATH, project_registry},
     viewport::GridProjection,
@@ -817,7 +820,7 @@ fn new_3d_documents_have_pinned_bytes() {
 /// Hosts resolve every scene as 2D until the 3D components exist, so opening, playing and
 /// registering a 3D document is refused rather than read wrongly. Reading and saving are not.
 #[test]
-fn a_3d_document_is_kept_but_not_opened_or_instantiated() {
+fn a_3d_document_opens_for_editing_but_is_not_instantiated() {
     let scene = SceneDocument::new_3d("Sky");
     let prefab = PrefabDocument::new_3d("lamp", "Lamp", "Props");
     let got = json!("3d");
@@ -828,12 +831,21 @@ fn a_3d_document_is_kept_but_not_opened_or_instantiated() {
         "/properties/space",
         &got,
     );
-    refused(
-        check_map_opens(&scene).unwrap_err(),
-        unsupported,
-        "/properties/space",
-        &got,
-    );
+    // A build without the 3D components opens only 2D documents.
+    let opens = [check_map_opens(&scene), check_prefab_opens(&prefab)];
+    for opened in opens {
+        assert_eq!(opened.is_ok(), cfg!(feature = "mesh3d"), "{opened:?}");
+    }
+    if cfg!(feature = "mesh3d") {
+        let mut tiled = scene.clone();
+        tiled.tile_layers = SceneDocument::new_template("Flat", 32).tile_layers;
+        refused(
+            check_map_opens(&tiled).unwrap_err(),
+            "space_unsupported",
+            "/tile_layers",
+            &json!(tiled.tile_layers.len()),
+        );
+    }
     refused(
         prefab.require_2d().unwrap_err(),
         "prefab_space_unsupported",

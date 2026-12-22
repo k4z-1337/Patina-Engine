@@ -289,6 +289,7 @@ mod tests {
         let doc_before_cancel = studio.doc.clone();
         let undo_count_before_cancel = studio.undo.undo_len();
         studio.open_modal(StudioModal::NewScene {
+            space: engine_scene::document::Space::TwoD,
             name: "Wipe Attempt".to_owned(),
             tile_size: 32,
             refused: None,

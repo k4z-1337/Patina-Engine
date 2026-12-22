@@ -1,7 +1,7 @@
 //! The components of a 3D scene: camera, mesh, light and linear motion. Each stores what was
 //! authored, including settings its mode leaves unused, and never reads a file.
 //!
-//! No scene can use them yet: every 2D document refuses them, and no host opens a 3D one.
+//! Only 3D documents use them: every 2D one refuses them.
 
 use crate::registry::{
     ComponentDescriptor, FieldDetail, FieldKind, FieldSpec, MAX_POSITION_M, ResolvedRefusal, Spaces,

@@ -1593,6 +1593,7 @@ mod tests {
         assert_eq!(studio.modal, Some(StudioModal::StartScreen));
 
         studio.open_modal(StudioModal::NewScene {
+            space: engine_scene::document::Space::TwoD,
             name: "Cold Escape Attempt".into(),
             tile_size: 32,
             refused: None,

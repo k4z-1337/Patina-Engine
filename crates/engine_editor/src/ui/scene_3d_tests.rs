@@ -3,6 +3,7 @@ use super::place_browser_tests::Window;
 use super::*;
 use engine_scene::SceneDocument;
 use engine_scene::scene3d::{CAMERA, LIGHT, MESH};
+use engine_scene::viewport::studio::StudioPatch;
 
 /// Studio with a new 3D map in a project that holds one model file.
 fn yard() -> (tempfile::TempDir, StudioState) {
@@ -10,7 +11,8 @@ fn yard() -> (tempfile::TempDir, StudioState) {
     let mut studio = StudioState::new_with_sample();
     studio.files.project_root = Some(project.path().to_owned());
     studio.files.register_model3d_entry("models/crate.glb");
-    studio.doc = engine_scene::starter::maps::blank_3d("Yard", &studio.registry).unwrap();
+    studio.new_scene(Space::ThreeD, "Yard", 32);
+    assert_eq!(studio.last_error_banner, None);
     studio.selected_entity = None;
     (project, studio)
 }
@@ -218,6 +220,7 @@ fn a_3d_prefab_is_placed_on_the_ground() {
     studio.doc = SceneDocument::new_template("Flat", 16);
     assert!(crate::gizmo3d_ui::ground_under_pointer(&studio, rect, rect.center()).is_none());
 }
+
 /// Selecting an object writes nothing, whatever its defaults are rounded to in the Inspector.
 #[test]
 fn looking_at_an_object_edits_nothing() {
@@ -238,4 +241,113 @@ fn looking_at_an_object_edits_nothing() {
         );
         assert_eq!(studio.last_error_banner, None);
     }
+}
+
+fn whole_window() -> Window {
+    Window::new(
+        |ui, _, studio, state| {
+            let none = egui::TextureId::default();
+            draw_studio_ui(ui, studio, state, none, none, 0.0);
+        },
+        vec2(1600., 900.),
+    )
+}
+
+/// A new 3D map is chosen in the New Scene window, and is the map MCP's `new_scene` writes.
+#[test]
+fn a_3d_map_is_made_from_the_new_scene_window() {
+    let project = tempfile::tempdir().unwrap();
+    let mut studio = StudioState::new_with_sample();
+    studio.files.project_root = Some(project.path().to_owned());
+    studio.open_modal(StudioModal::NewScene {
+        space: Space::TwoD,
+        name: "Yard".into(),
+        tile_size: 32,
+        refused: None,
+    });
+    let mut window = Window::new(
+        |_, ctx, studio, state| draw_active_modal(ctx, studio, state),
+        vec2(900., 700.),
+    );
+    window.wait(&mut studio, 2);
+    assert!(shown(&window, "Logical Tile Size:"));
+    window.click(&mut studio, "3D");
+    window.wait(&mut studio, 2);
+    assert!(!shown(&window, "Logical Tile Size:"));
+    window.click(&mut studio, "Create Scene");
+    assert_eq!((&studio.modal, &studio.last_error_banner), (&None, &None));
+    let expected = engine_scene::starter::maps::blank_3d("Yard", &studio.registry).unwrap();
+    assert_eq!(studio.doc, expected);
+}
+
+/// Play and Export are off on a 3D map, whoever asks, and say the reason MCP gives. The
+/// first-steps card says which of its steps need a 2D map.
+#[test]
+fn a_3d_map_offers_no_play_or_export_and_says_why() {
+    let (_project, mut studio) = yard();
+    let reason = studio.no_game_reason().unwrap();
+    assert!(reason.contains("3D"), "{reason}");
+    studio.set_workspace(StudioPatch {
+        first_steps: Some(true),
+        ..Default::default()
+    });
+    assert_eq!(studio.last_error_banner, None);
+    let mut window = whole_window();
+    window.wait(&mut studio, 3);
+    assert!(shown(&window, "Painting and Play need a 2D map."));
+    studio.execute_command_action(CommandAction::TogglePlayStop);
+    assert!(studio.pie.is_none());
+    let banner = studio.last_error_banner.as_deref().unwrap_or_default();
+    assert!(banner.contains(&reason), "{banner}");
+
+    studio.new_scene(Space::TwoD, "Flat", 32);
+    assert_eq!(studio.no_game_reason(), None);
+    window.wait(&mut studio, 3);
+    assert!(!shown(&window, "Painting and Play need a 2D map."));
+}
+
+/// A placed 3D prefab is an object like any other: it has a gizmo, and a problem with it brings
+/// it into view.
+#[test]
+fn a_placed_3d_prefab_has_a_gizmo_and_can_be_framed() {
+    let (_project, mut studio) = yard();
+    let post = json!({
+        "schema_version": 3, "space": "3d", "prefab_id": "post", "display_name": "Post",
+        "category": "Props", "components": {"engine.transform": {"z": 0.0}},
+    });
+    let post = engine_scene::PrefabDocument::from_json(&post.to_string()).unwrap();
+    studio.prefabs.register(post);
+    let id = studio.place_prefab_on_ground("post", [40.0, 7.5]).unwrap();
+    let target = engine_scene::viewport::gizmo3d::resolve_entity_transform_3d(
+        &studio.doc,
+        &studio.registry,
+        &studio.prefabs,
+        Space::ThreeD,
+        id,
+    )
+    .unwrap();
+    assert_eq!(target.position_m.to_array(), [40.0, 0.0, 7.5]);
+
+    studio.selected_entity = None;
+    studio.problems = vec![engine_scene::ValidationProblem {
+        severity: ProblemSeverity::Warning,
+        message: "Look here".into(),
+        entity: Some(id),
+        asset_ref: None,
+        code: None,
+        diagnostic: None,
+        asset_kind: None,
+        parameter: None,
+        material: None,
+        size: None,
+        finding: None,
+    }];
+    studio.focus_problem(0);
+    assert_eq!(studio.last_error_banner, None);
+    assert_eq!(studio.selected_entity, Some(id));
+    let focus = studio.rig_3d().focus_m;
+    assert!(
+        (focus[0] - 40.0).abs() < 1e-3 && (focus[2] - 7.5).abs() < 1e-3,
+        "{focus:?}"
+    );
 }

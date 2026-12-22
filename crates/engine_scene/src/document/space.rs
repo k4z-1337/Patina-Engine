@@ -353,7 +353,7 @@ impl Owner {
             path: self.path().into(),
             expected: "an absent key or \"2d\"",
             got: Value::from("3d"),
-            hint: "This Patina cannot edit, play or export 3D documents yet. The file is unchanged. Open a 2D document instead.",
+            hint: "Patina edits 3D maps and prefabs, but does not play, export or stream them yet. The file is unchanged. Use a 2D one here.",
         })))
     }
 
@@ -530,6 +530,21 @@ pub fn fingerprint_content(
         })
         .collect::<Result<Vec<_>, SceneSdkError>>()?;
     Ok(serde_json::json!({"scene": authored, "prefabs": prefabs}))
+}
+
+/// Refuses a 3D scene that holds tile layers: nothing in 3D reads or edits them, so they could
+/// not be seen or removed in Patina.
+pub(super) fn refuse_tile_layers(doc: &SceneDocument) -> Result<(), SceneSdkError> {
+    if doc.tile_layers.is_empty() {
+        return Ok(());
+    }
+    Err(SceneSdkError::Space(Box::new(SpaceRefusal {
+        code: "space_unsupported",
+        path: "/tile_layers".into(),
+        expected: "no tile layers in a 3D map",
+        got: Value::from(u64::try_from(doc.tile_layers.len()).unwrap_or(u64::MAX)),
+        hint: "Tiles are for 2D maps. Remove tile_layers from the file, or keep them in a 2D map.",
+    })))
 }
 
 impl PrefabDocument {

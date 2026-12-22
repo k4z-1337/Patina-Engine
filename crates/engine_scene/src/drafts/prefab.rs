@@ -882,9 +882,7 @@ mod disk {
             .map_err(|e| unreadable(rel, e))?
             .map(|text| {
                 let doc = PrefabDocument::from_json(&text)
-                    .and_then(|doc| {
-                        crate::file_ops::prefabs::check_prefab_opens(&doc).map(|()| doc)
-                    })
+                    .and_then(|doc| crate::document::check_prefab_opens(&doc).map(|()| doc))
                     .map_err(|e| match &e {
                         SceneSdkError::Space(refused) => space_refused(rel, refused),
                         _ => unreadable(rel, e),

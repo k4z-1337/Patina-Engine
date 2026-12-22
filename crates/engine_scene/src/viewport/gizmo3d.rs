@@ -857,7 +857,9 @@ pub fn resolve_entity_transform_3d(
     entity: SceneEntityId,
 ) -> Option<TransformTarget3d> {
     let record = doc.entities.get(&entity)?;
-    let resolved = record.resolve_components(registry, prefabs).ok()?;
+    let resolved = record
+        .resolve_components_in(space, registry, prefabs)
+        .ok()?;
 
     let mut position_m = DVec3::ZERO;
     let mut rotation_xyzw = [0.0, 0.0, 0.0, 1.0];

@@ -162,6 +162,8 @@ pub enum PendingDestructiveAction {
     OpenPracticeTrialTemplate,
     /// Replace current scene with a blank template.
     NewScene {
+        /// Chosen here for good: a map never changes space.
+        space: Space,
         /// New scene name.
         name: String,
         /// Logical grid size (`32` or `64`).
@@ -236,6 +238,7 @@ pub enum StudioModal {
     },
     /// Create a fresh blank template scene.
     NewScene {
+        space: Space,
         /// New scene display name.
         name: String,
         /// Logical grid size in pixels (`32` or `64`).
@@ -2461,10 +2464,16 @@ impl StudioState {
 
     /// Requests creating a new template scene, prompting `Save / Discard / Cancel` if dirty (`#166`).
     pub fn request_new_scene(&mut self, name: impl Into<String>, tile_size: u32) {
+        self.request_new_scene_in(Space::TwoD, name, tile_size);
+    }
+
+    /// [`Self::request_new_scene`] in `space`. A 3D map has no tiles, so no use for `tile_size`.
+    pub fn request_new_scene_in(&mut self, space: Space, name: impl Into<String>, tile_size: u32) {
         let name = name.into();
         #[cfg(not(target_family = "wasm"))]
         if self
             .refuse_taken_replacement(&PendingDestructiveAction::NewScene {
+                space,
                 name: name.clone(),
                 tile_size,
             })
@@ -2474,10 +2483,14 @@ impl StudioState {
         }
         if self.has_any_unsaved_changes() {
             self.modal = Some(StudioModal::UnsavedChangesPrompt {
-                pending: PendingDestructiveAction::NewScene { name, tile_size },
+                pending: PendingDestructiveAction::NewScene {
+                    space,
+                    name,
+                    tile_size,
+                },
             });
         } else {
-            self.new_blank_scene(name, tile_size);
+            self.new_scene(space, name, tile_size);
         }
     }
 
@@ -2717,8 +2730,12 @@ impl StudioState {
                 self.open_practice_trial_scene();
                 Ok(())
             }
-            PendingDestructiveAction::NewScene { name, tile_size } => {
-                self.new_blank_scene(name, tile_size);
+            PendingDestructiveAction::NewScene {
+                space,
+                name,
+                tile_size,
+            } => {
+                self.new_scene(space, name, tile_size);
                 Ok(())
             }
             PendingDestructiveAction::OpenScene { path } => {
@@ -3345,7 +3362,33 @@ impl StudioState {
 
     /// Replaces `doc` with a clean blank template scene.
     pub fn new_blank_scene(&mut self, name: impl Into<String>, tile_size: u32) {
+        self.new_scene(Space::TwoD, name, tile_size);
+    }
+
+    /// Replaces `doc` with a new map in `space`, the one MCP's `new_scene` writes: 2D ground of
+    /// `tile_size` cells, or a 3D camera, light and box.
+    pub fn new_scene(&mut self, space: Space, name: impl Into<String>, tile_size: u32) {
         let name = name.into();
+        let doc = match space {
+            Space::TwoD => None,
+            Space::ThreeD => {
+                let made = maps::blank_3d(&name, &self.registry)
+                    .and_then(|doc| engine_scene::document::check_map_opens(&doc).map(|()| doc));
+                match made {
+                    Ok(doc) => Some(doc),
+                    Err(err) => {
+                        // The dialog stays open with the name as typed, saying why.
+                        self.modal = Some(StudioModal::NewScene {
+                            space,
+                            name,
+                            tile_size,
+                            refused: Some(err.to_string()),
+                        });
+                        return;
+                    }
+                }
+            }
+        };
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
@@ -3353,6 +3396,7 @@ impl StudioState {
             // The dialog stays open with the name as typed, saying why.
             if matches!(err, SceneSdkError::MapTargetExists { .. }) {
                 self.modal = Some(StudioModal::NewScene {
+                    space,
                     name,
                     tile_size,
                     refused: Some(err.to_string()),
@@ -3363,7 +3407,8 @@ impl StudioState {
         if self.pie.is_some() {
             self.stop_play();
         }
-        self.doc = maps::blank(&name, tile_size, &self.registry, &self.prefabs);
+        self.doc =
+            doc.unwrap_or_else(|| maps::blank(&name, tile_size, &self.registry, &self.prefabs));
         self.play_pair = Default::default();
         self.reset_map_history(true);
         self.secondary_selection.clear();
@@ -3376,10 +3421,13 @@ impl StudioState {
         self.refresh_validation();
         self.log(
             LogLevel::Info,
-            format!(
-                "Created new template scene '{}' ({}px grid).",
-                self.doc.name, self.doc.tile_size
-            ),
+            match space {
+                Space::TwoD => format!(
+                    "Created new template scene '{}' ({}px grid).",
+                    self.doc.name, self.doc.tile_size
+                ),
+                Space::ThreeD => format!("Created new 3D scene '{}'.", self.doc.name),
+            },
         );
     }
 
@@ -3468,7 +3516,12 @@ impl StudioState {
             return Ok(());
         };
         self.modal = match pending {
-            PendingDestructiveAction::NewScene { name, tile_size } => Some(StudioModal::NewScene {
+            PendingDestructiveAction::NewScene {
+                space,
+                name,
+                tile_size,
+            } => Some(StudioModal::NewScene {
+                space: *space,
                 name: name.clone(),
                 tile_size: *tile_size,
                 refused: Some(err.to_string()),
@@ -5213,11 +5266,12 @@ impl StudioState {
 
     #[cfg(not(target_family = "wasm"))]
     fn referenced_scripts(&self, doc: &SceneDocument) -> Vec<String> {
+        let space = document_space(doc);
         doc.entities
             .values()
             .filter_map(|record| {
                 let components = record
-                    .resolve_components(&self.registry, &self.prefabs)
+                    .resolve_components_in(space, &self.registry, &self.prefabs)
                     .ok()?;
                 Some(
                     components
@@ -5695,7 +5749,9 @@ impl StudioState {
         {
             self.secondary_selection.clear();
             self.selected_entity = Some(id);
-            if let Ok(resolved) = rec.resolve_components(&self.registry, &self.prefabs) {
+            if document_space(&self.doc) == Space::ThreeD {
+                crate::gizmo3d_ui::frame_selection_3d(self);
+            } else if let Ok(resolved) = rec.resolve_components(&self.registry, &self.prefabs) {
                 self.focus_camera(extract_xy(&resolved));
             }
             self.simple_tab = SimpleTab::Inspector;
@@ -5733,6 +5789,15 @@ impl StudioState {
             })?;
         }
         Ok(projection)
+    }
+
+    /// Why the open map cannot be played or exported whatever it holds, if so: it is 3D, which
+    /// nothing draws as a game yet. Play and Export show it; it is the hint MCP gives.
+    pub fn no_game_reason(&self) -> Option<String> {
+        self.doc.require_2d().err().map(|error| match error {
+            SceneSdkError::Space(refused) => refused.hint.to_owned(),
+            other => other.to_string(),
+        })
     }
 
     fn preview_start_play(&self) -> Result<(), SceneSdkError> {
@@ -7371,6 +7436,7 @@ end
             CommandAction::OpenStartScreen => self.open_modal(StudioModal::StartScreen),
             CommandAction::LoadSampleScene => self.request_open_sample(),
             CommandAction::NewBlankScene => self.open_modal(StudioModal::NewScene {
+                space: Space::TwoD,
                 refused: None,
                 name: "New Meadow".to_owned(),
                 tile_size: 32,
@@ -9016,8 +9082,9 @@ end
         // scan listed stays as listed (a real script whose own name validation refuses, such as
         // one with a colon, as MCP's `project_files` lists it). An empty asset names no file, so
         // it has no entry.
+        let space = document_space(&self.doc);
         for rec in self.doc.entities.values() {
-            if let Ok(res) = rec.resolve_components(&self.registry, &self.prefabs)
+            if let Ok(res) = rec.resolve_components_in(space, &self.registry, &self.prefabs)
                 && let Some(asset_rel) = res
                     .get("patina.behavior")
                     .and_then(|v| v.get("asset"))

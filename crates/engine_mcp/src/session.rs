@@ -466,7 +466,22 @@ pub(crate) fn space_refused(refused: &engine_scene::document::SpaceRefusal) -> V
     error["got"] = refused.got.clone();
     error
 }
-fn scene_error(e: SceneSdkError) -> Value {
+/// The tools that read or run only what a 2D map holds: tiles, paths, 2D animation, brains, the
+/// game camera and Play. On a 3D map each is refused as Play and export are.
+const FOR_2D_MAPS: &[&str] = &[
+    "ai_simulate",
+    "animator_sample",
+    "destruction",
+    "game_frame",
+    "nav_path",
+    "net_preset",
+    "playtest_bot_run",
+    "tile_get",
+    "timeline_sample",
+    "ui_accessibility",
+];
+
+pub(crate) fn scene_error(e: SceneSdkError) -> Value {
     if let SceneSdkError::Space(refused) = &e {
         return space_refused(refused);
     }
@@ -1415,6 +1430,22 @@ impl Session {
             })
     }
 
+    /// What cannot be done with the open map because it is 3D: the tools, and the reason Studio's
+    /// Play and Export give. Null for a 2D map.
+    fn unavailable(&self) -> Value {
+        self.doc.require_2d().err().map_or(Value::Null, |error| {
+            let mut out = scene_error(error);
+            out["tools"] = json!(
+                FOR_2D_MAPS
+                    .iter()
+                    .copied()
+                    .chain(["debug_session", "scene_export", "scene_export_web"])
+                    .collect::<Vec<_>>()
+            );
+            out
+        })
+    }
+
     /// Answers tool `name`, with the map's host for requests answered between lends.
     pub(crate) fn call_with(
         &mut self,
@@ -1423,6 +1454,9 @@ impl Session {
         args: Value,
         lender: Option<&mut dyn crate::embed::Lender>,
     ) -> ToolResult {
+        if FOR_2D_MAPS.contains(&name) {
+            self.doc.require_2d().map_err(scene_error)?;
+        }
         if name == "game_frame" {
             return self.game_frame(args, lender);
         }
@@ -1789,6 +1823,8 @@ impl Session {
                 let events = self.poll_events(args)?;
                 Ok(json!({
                     "scene":self.scene_path(),
+                    "space":self.doc.space().unwrap_or_default(),
+                    "unavailable":self.unavailable(),
                     "permission":if self.writable(){"write"}else{"read"},
                     "revision":self.history.revision().to_string(),
                     "dirty":self.history.is_dirty() || self.lent_map_drafts,
@@ -1882,7 +1918,7 @@ impl Session {
                 let page: Vec<_> = ids.by_ref().take(usize::from(limit)).collect();
                 let next = ids.next().and_then(|_| page.last());
                 Ok(
-                    json!({"name":self.doc.name,"revision":self.history.revision().to_string(),"layers":self.doc.tile_layers.iter().map(|l|&l.name).collect::<Vec<_>>(),"entity_count":u64::try_from(self.doc.entities.len()).expect("supported host width"),"entities":page,"next_after_entity":next}),
+                    json!({"name":self.doc.name,"space":self.doc.space().unwrap_or_default(),"revision":self.history.revision().to_string(),"layers":self.doc.tile_layers.iter().map(|l|&l.name).collect::<Vec<_>>(),"entity_count":u64::try_from(self.doc.entities.len()).expect("supported host width"),"entities":page,"next_after_entity":next}),
                 )
             }
             "schema_describe" => {

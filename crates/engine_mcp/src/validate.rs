@@ -209,6 +209,10 @@ pub(crate) fn inspect(
         ));
     }
     let checks: Checks = arguments(args)?;
+    // Routes cross 2D tiles, and a journey plays the map.
+    if checks.routes.is_some() || checks.journey.is_some() {
+        doc.require_2d().map_err(crate::session::scene_error)?;
+    }
     let mut issues = Vec::new();
     let routes = checks
         .routes

@@ -31,6 +31,7 @@ pub use crate::state::CameraRig3d;
 use crate::state::{SimpleTab, StudioState, StudioTool, UiMode};
 use crate::theme::palette_for;
 use crate::ui::StudioUiInteraction;
+use engine_scene::scene3d::{CAMERA, LIGHT};
 
 /// Default translation snap increment in metres when Snap is active (`0.25 m`).
 pub const DEFAULT_SNAP_TRANSLATE_M: f64 = 0.25;
@@ -832,13 +833,33 @@ fn draw_scene_entities_3d(
             );
         }
 
-        if is_primary {
+        // A camera and a light draw as the same box as anything else, so each is named.
+        let named = is_primary
+            || [CAMERA, LIGHT]
+                .iter()
+                .any(|id| rec.components.contains_key(*id));
+        if named {
             let top_world = t.position_m + DVec3::Y * (half_ext.y * 0.5 + 0.35);
             if let Ok(Some(top_sc)) = displayed.world_to_screen(top_world) {
-                let label = rec.prefab.as_deref().map_or_else(
+                let own_name = rec
+                    .components
+                    .get("engine.name")
+                    .and_then(|name| name["value"].as_str())
+                    .filter(|name| !name.is_empty());
+                let label = own_name.or(rec.prefab.as_deref()).map_or_else(
                     || format!("Entity #{}", id.0),
-                    |pf| format!("{pf} · #{}", id.0),
+                    |name| format!("{name} · #{}", id.0),
                 );
+                if !is_primary {
+                    painter.text(
+                        to_pos2(top_sc) - vec2(0.0, 12.0),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(12.0),
+                        p.text_secondary,
+                    );
+                    continue;
+                }
                 let galley =
                     painter.layout_no_wrap(label, FontId::proportional(12.0), p.text_on_accent);
                 let pill = Rect::from_center_size(

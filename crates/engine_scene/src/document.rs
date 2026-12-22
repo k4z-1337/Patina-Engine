@@ -1053,14 +1053,31 @@ pub fn check_tile_chunks(doc: &SceneDocument) -> Result<(), SceneSdkError> {
     }
 }
 
-/// The shared judgement on a map a host is about to open, recover or create: 2D
-/// ([`SceneDocument::require_2d`]) with whole tile chunks ([`check_tile_chunks`]).
+/// The shared judgement on a map a host is about to open, recover or create: a 2D one with whole
+/// tile chunks ([`check_tile_chunks`]), or a 3D one with no tile layers. A build without the
+/// `mesh3d` feature has none of the 3D components, so it opens only 2D
+/// ([`SceneDocument::require_2d`]).
 ///
 /// # Errors
-/// As those two.
+/// As those two, and `space_unsupported` for a 3D map with tile layers.
 pub fn check_map_opens(doc: &SceneDocument) -> Result<(), SceneSdkError> {
-    doc.require_2d()?;
-    check_tile_chunks(doc)
+    if cfg!(not(feature = "mesh3d")) || doc.space()? == Space::TwoD {
+        doc.require_2d()?;
+        return check_tile_chunks(doc);
+    }
+    space::refuse_tile_layers(doc)
+}
+
+/// The shared judgement on a prefab a host is about to open or create, as [`check_map_opens`]
+/// is on a map.
+///
+/// # Errors
+/// For a prefab whose space cannot be read, or a 3D one in a build without the `mesh3d` feature.
+pub fn check_prefab_opens(prefab: &PrefabDocument) -> Result<(), SceneSdkError> {
+    if cfg!(feature = "mesh3d") {
+        return prefab.space().map(drop);
+    }
+    prefab.require_2d()
 }
 
 /// The cells in a whole tile chunk: [`TILE_CHUNK_SIDE`] squared, with checked conversion and

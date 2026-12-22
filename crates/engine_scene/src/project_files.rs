@@ -1247,8 +1247,8 @@ impl ProjectExplorerState {
                 return None;
             }
         };
-        if let Err(crate::SceneSdkError::Space(_)) =
-            crate::PrefabDocument::from_json(&text).and_then(|prefab| prefab.require_2d())
+        if let Err(crate::SceneSdkError::Space(_)) = crate::PrefabDocument::from_json(&text)
+            .and_then(|prefab| crate::document::check_prefab_opens(&prefab))
         {
             return None;
         }

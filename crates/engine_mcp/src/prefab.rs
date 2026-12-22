@@ -68,6 +68,7 @@ pub(crate) fn draft_json(draft: &PrefabDraft, registry: &ComponentRegistry) -> V
     let (undo, redo) = draft.history();
     let mut out = json!({
         "revision": draft.revision().to_string(),
+        "space": draft.value().space().unwrap_or_default(),
         "saved": !draft.dirty(),
         "new_file": !draft.existed_on_disk(),
         "undo": count(undo),
