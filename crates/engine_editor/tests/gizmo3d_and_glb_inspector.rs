@@ -802,3 +802,79 @@ fn the_overlay_keeps_the_exact_shape_of_a_thin_panel() {
         .unwrap();
     assert!((at.x - 2850.0).abs() < 1.0, "{at}");
 }
+
+/// Each 3D view passes on the size its picture is drawn at, in physical pixels. One UI state serves
+/// both, so a view that passed on nothing would leave the other's size behind.
+#[test]
+fn both_3d_views_pass_on_the_size_their_picture_is_drawn_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut seed = StudioState::new_with_sample();
+    seed.bootstrap_and_open_sample_project(root).unwrap();
+    drop(seed);
+    std::fs::create_dir_all(root.join("models")).unwrap();
+    std::fs::write(
+        root.join("models/crate.glb"),
+        build_minimal_triangle_glb(false),
+    )
+    .unwrap();
+    let mut studio = StudioState::new_with_sample();
+    studio.open_project_directory(root).unwrap();
+    studio.execute_command_action(CommandAction::ToggleView3d);
+
+    let ctx = egui::Context::default();
+    engine_editor::theme::install_studio_fonts(&ctx);
+    let picture = egui::TextureId::User(7);
+    let mut ui_state = StudioUiInteraction::default();
+    ui_state.renderer3d_tex_id = Some(picture);
+    let mut sizes = Vec::new();
+    for panel in ["viewport_3d", "glb_inspector"] {
+        if panel == "glb_inspector" {
+            studio.open_project_file("models/crate.glb");
+        }
+        for ppp in [1.0_f32, 1.5] {
+            // The layout settles over a few frames, and only the last one counts.
+            let mut drawn = None;
+            for _ in 0..3 {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1283.0, 801.0))),
+                    ..Default::default()
+                };
+                raw.viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(ppp);
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let none = egui::TextureId::default();
+                    draw_studio_ui(ui, &mut studio, &mut ui_state, none, none, 0.0);
+                });
+                out.textures_delta.clear();
+                drawn = out
+                    .shapes
+                    .iter()
+                    .find(|s| s.shape.texture_id() == picture)
+                    .map(|s| s.shape.visual_bounding_rect());
+            }
+            assert_eq!(ctx.pixels_per_point(), ppp);
+            assert!(ui_state.visible_panels().contains(&panel));
+            assert_eq!(
+                ui_state.renderer3d_glb_target.is_some(),
+                panel == "glb_inspector"
+            );
+            let drawn = drawn.unwrap_or_else(|| panic!("{panel} draws its picture"));
+            let sent = ui_state.renderer3d_pixel_size;
+            for (sent, side) in sent.into_iter().zip([drawn.width(), drawn.height()]) {
+                let want = f64::from(side) * f64::from(ppp);
+                assert!(
+                    (sent - want).abs() < 0.01,
+                    "{panel} at {ppp}: {sent} for {want}"
+                );
+            }
+            sizes.push(sent);
+        }
+    }
+    // The two views differ at either scale, so neither size can stand in for the other.
+    for stage in &sizes[..2] {
+        assert!(!sizes[2..].contains(stage), "{sizes:?}");
+    }
+}

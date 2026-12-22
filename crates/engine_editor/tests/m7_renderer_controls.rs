@@ -852,43 +852,18 @@ fn studio_ui_m7_sliders_coalesce_move_plus_release_and_typing_and_ignore_unedite
     // (`Scale factor` SpinButton) plus the second slider's number box (`Exposure` SpinButton)
     // directly from the AccessKit tree.
     let tree = run_frame(Vec::new(), &mut studio, &mut r3d_ui).expect("accesskit tree");
-    let node_by_id: std::collections::BTreeMap<_, _> =
-        tree.nodes.iter().map(|(id, n)| (*id, n)).collect();
     let mut sliders = Vec::new();
     let mut spin_buttons = Vec::new();
-    for (node_id, node) in &tree.nodes {
+    for (_, node) in &tree.nodes {
         if let Some(b) = node.bounds() {
             let rect = Rect::from_min_max(
                 Pos2::new(b.x0 as f32, b.y0 as f32),
                 Pos2::new(b.x1 as f32, b.y1 as f32),
             );
-            let is_slider = node.role() == Role::Slider;
-            let is_spin = matches!(node.role(), Role::SpinButton | Role::NumberInput);
-            if is_slider || is_spin {
-                // Item 5 (#5543): Every slider rail and number box must carry an accessible name
-                // linked via `labelled_by` to its row label!
-                let label_ids = node.labelled_by();
-                assert!(
-                    !label_ids.is_empty(),
-                    "AccessKit {:?} node {node_id:?} lost its accessible labelled_by name",
-                    node.role()
-                );
-                let has_non_empty_label = label_ids.iter().any(|lid| {
-                    node_by_id
-                        .get(lid)
-                        .and_then(|ln| ln.value().or_else(|| ln.label()))
-                        .is_some_and(|txt| !txt.trim().is_empty())
-                });
-                assert!(
-                    has_non_empty_label,
-                    "AccessKit {:?} node {node_id:?} labelled_by target has empty text",
-                    node.role()
-                );
-                if is_slider {
-                    sliders.push(rect);
-                } else {
-                    spin_buttons.push(rect);
-                }
+            match node.role() {
+                Role::Slider => sliders.push(rect),
+                Role::SpinButton | Role::NumberInput => spin_buttons.push(rect),
+                _ => {}
             }
         }
     }
@@ -1772,6 +1747,14 @@ fn studio_m7_gpu_projection_alignment_light_linearity_glb_eviction_and_status_li
         &jobs_3d,
     );
     assert!(changed_to_3d);
+    // The panel is within the limits, so its picture has exactly the size the view passed on.
+    let shown_px = ui_inter
+        .renderer3d_pixel_size
+        .map(|side| side.round() as u32);
+    assert_eq!(
+        studio.renderer_3d_status().unwrap().output_size_px,
+        shown_px
+    );
     assert_eq!(
         studio.renderer_3d_status().map(|s| (s.active, s.surface)),
         Some((true, Some("viewport_3d")))
@@ -2375,4 +2358,135 @@ fn a_3d_map_is_drawn_from_its_own_objects_and_their_prefabs() {
     let here = draw(&bare, &none, &look, down([0.0, 0.0, 0.0]));
     let there = draw(&bare, &none, &look, down([4.0, 0.0, 3.0]));
     assert!(apart(&here, &there) <= 2, "nothing stands at the origin");
+}
+
+/// Every slider and its number box is named by its own row, and the rail moves the setting that
+/// name means and no other.
+#[test]
+fn each_renderer_slider_is_named_for_the_setting_it_changes() {
+    use egui::accesskit::Role;
+    use egui::{Event, Modifiers, PointerButton};
+
+    // In the order the panel shows them.
+    const ROWS: [(&str, &str); 18] = [
+        ("Scale factor", "scale_factor"),
+        ("Exposure", "exposure"),
+        ("Time of day", "time_of_day_hours"),
+        ("Local light intensity", "local_light_intensity"),
+        ("Shadow map size", "shadow_resolution"),
+        ("Shadow distance", "shadow_max_distance_m"),
+        ("Sun/moon disc", "sky_sun_disc_intensity"),
+        ("Night starfield", "sky_star_intensity"),
+        ("Cloud cover", "cloud_cover"),
+        ("Fog density", "fog_density"),
+        ("Max extinction", "fog_max_extinction"),
+        ("Height falloff", "fog_height_falloff_per_m"),
+        ("Start distance", "fog_start_distance_m"),
+        ("Max opacity", "fog_max_opacity"),
+        ("Bloom threshold", "bloom_threshold"),
+        ("Bloom intensity", "bloom_intensity"),
+        ("Grade strength", "grade_strength"),
+        ("Vignette opacity", "vignette_opacity"),
+    ];
+
+    let mut studio = StudioState::new_with_sample();
+    let mut r3d_ui = Renderer3dUiState::default();
+    // Turn on everything that greys out a slider.
+    apply_renderer3d_patch(
+        &mut studio,
+        Renderer3dPatch {
+            resolution: Some(Renderer3dResolution::Native),
+            local_lights: Some(true),
+            shadows: Some(true),
+            sky_dome: Some(true),
+            height_fog: Some(true),
+            bloom: Some(true),
+            grade: Some(true),
+            vignette: Some(true),
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(studio.last_error_banner, None);
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let run = |events: Vec<Event>, studio: &mut StudioState, r3d_ui: &mut Renderer3dUiState| {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 2000.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |root_ui| {
+            egui::CentralPanel::default().show(root_ui, |ui| {
+                draw_renderer3d_controls_contents(ui, studio, r3d_ui);
+            });
+        });
+        out.textures_delta.clear();
+        out.platform_output
+            .accesskit_update
+            .expect("accesskit tree")
+    };
+    let tree = run(Vec::new(), &mut studio, &mut r3d_ui);
+    // The name and place of every widget of one kind, from top to bottom.
+    let named = |wanted: &[Role]| {
+        let mut found: Vec<(String, Rect)> = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| wanted.contains(&node.role()))
+            .map(|(_, node)| {
+                let name: Vec<&str> = node
+                    .labelled_by()
+                    .iter()
+                    .filter_map(|id| tree.nodes.iter().find(|(other, _)| other == id))
+                    .filter_map(|(_, label)| label.value().or_else(|| label.label()))
+                    .collect();
+                let b = node.bounds().expect("drawn");
+                let rect = Rect::from_min_max(
+                    Pos2::new(b.x0 as f32, b.y0 as f32),
+                    Pos2::new(b.x1 as f32, b.y1 as f32),
+                );
+                (name.join("|"), rect)
+            })
+            .collect();
+        found.sort_by(|a, b| a.1.center().y.total_cmp(&b.1.center().y));
+        found
+    };
+    let rails = named(&[Role::Slider]);
+    let boxes = named(&[Role::SpinButton, Role::NumberInput]);
+    let names = |found: &[(String, Rect)]| -> Vec<String> {
+        found.iter().map(|(name, _)| name.clone()).collect()
+    };
+    let want: Vec<&str> = ROWS.iter().map(|(label, _)| *label).collect();
+    assert_eq!(names(&rails), want);
+    assert_eq!(names(&boxes), want);
+
+    let settings = |studio: &StudioState| serde_json::to_value(studio.renderer_3d()).unwrap();
+    for ((label, field), (_, rail)) in ROWS.into_iter().zip(&rails) {
+        let before = settings(&studio);
+        // No setting starts at 80 percent of its rail.
+        let pos = Pos2::new(rail.left() + rail.width() * 0.8, rail.center().y);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        run(
+            vec![Event::PointerMoved(pos), button(true)],
+            &mut studio,
+            &mut r3d_ui,
+        );
+        run(vec![button(false)], &mut studio, &mut r3d_ui);
+        let after = settings(&studio);
+        let changed: Vec<&str> = before
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, value)| after[key.as_str()] != **value)
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert_eq!(changed, [field], "{label}");
+    }
 }
