@@ -491,23 +491,9 @@ pub fn draw_viewport_stage_3d(
     ui_state: &mut StudioUiInteraction,
 ) {
     ui_state.visible_panels.push("viewport_3d");
-    let ppp = ctx.pixels_per_point().max(0.5);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    {
-        let raw_w = f64::from(rect.width()) * f64::from(ppp);
-        let raw_h = f64::from(rect.height()) * f64::from(ppp);
-        let px_w = if raw_w.is_finite() {
-            raw_w.round().clamp(1.0, 65_535.0) as u32
-        } else {
-            64
-        };
-        let px_h = if raw_h.is_finite() {
-            raw_h.round().clamp(1.0, 65_535.0) as u32
-        } else {
-            64
-        };
-        ui_state.renderer3d_pixel_size = [px_w, px_h];
-    }
+    let ppp = f64::from(ctx.pixels_per_point().max(0.5));
+    ui_state.renderer3d_pixel_size =
+        [rect.width(), rect.height()].map(|side| f64::from(side) * ppp);
     let p = palette_for(studio.theme);
     let painter = ui.painter().with_clip_rect(rect);
     if let Some(tex_id) = ui_state.renderer3d_tex_id {

@@ -52,7 +52,7 @@ use engine_render::mesh3d::{
 use engine_render::{
     BloomSettings, DirectionalLight, ExternalTarget, GRADE_LUT_DEFAULT_SIZE, GpuContext,
     GradeSettings, LightSettings, LookQuality, LookSettings, PointLight2d, Renderer, SkyLight,
-    SpotLight, VignetteSettings, extract_lighting, extract_look, extract_sprites,
+    SpotLight, ViewportLayout, VignetteSettings, extract_lighting, extract_look, extract_sprites,
     extract_view_zoom, grade_lut_from_fn, meadow_day_rgb, read_texture_rgba8,
 };
 use engine_scene::project_path::confined_join;
@@ -466,19 +466,22 @@ impl PreviewRenderer3d {
     }
 
     /// Renders `inputs` into the primary display target texture (`self.target_tex`), resizing it
-    /// if needed. Returns `(status, target_resized)`.
+    /// if needed. `requested_output_px` is the panel's size, not rounded, as the picture must fit
+    /// its exact shape. Returns `(status, target_resized)`.
     pub fn render_to_display_target(
         &mut self,
         inputs: &PreviewSceneInputs3d<'_>,
-        requested_output_px: [u32; 2],
+        requested_output_px: [f64; 2],
     ) -> (Renderer3dRuntimeStatus, bool) {
-        let resized = self.ensure_size(requested_output_px[0], requested_output_px[1]);
+        let [w, h] = requested_output_px;
+        let resized = self.ensure_size(whole_px(w), whole_px(h));
         let external = ExternalTarget {
             view: self.target_view.clone(),
             size: UVec2::new(self.target_size[0], self.target_size[1]),
             format: Self::TARGET_FORMAT,
         };
-        let status = self.render_into_target(inputs, &external, inputs.target.surface_label());
+        let label = inputs.target.surface_label();
+        let status = self.render_into_target(inputs, &external, w / h, label);
         (status, resized)
     }
 
@@ -557,7 +560,9 @@ impl PreviewRenderer3d {
             size: UVec2::new(w, h),
             format: Self::TARGET_FORMAT,
         };
-        let status = self.render_into_target(inputs, &external, inputs.target.surface_label());
+        let aspect = f64::from(w) / f64::from(h);
+        let label = inputs.target.surface_label();
+        let status = self.render_into_target(inputs, &external, aspect, label);
         if let Some(err_code) = status.native_target_error {
             drop(external);
             drop(capture_tex);
@@ -842,6 +847,7 @@ impl PreviewRenderer3d {
         &mut self,
         inputs: &PreviewSceneInputs3d<'_>,
         external: &ExternalTarget,
+        aspect: f64,
         surface_label: &'static str,
     ) -> Renderer3dRuntimeStatus {
         self.begin_frame();
@@ -866,6 +872,21 @@ impl PreviewRenderer3d {
                 msaa_samples: requested_msaa,
             },
         };
+        let drawn_h =
+            ViewportLayout::compute_clamped(&vp, external.size, self.max_texture_dimension_2d)
+                .dst_size
+                .y;
+        let drawn_h = match settings.resolution {
+            Renderer3dResolution::PixelArt => drawn_h,
+            // Only the part inside the texture.
+            Renderer3dResolution::Native => drawn_h.min(external.size.y),
+        };
+        let fov_y = fitted_fov_y(
+            inputs.lens.fov_y_rad.clamp(0.1, 2.8),
+            aspect,
+            external.size,
+            drawn_h,
+        );
         let cam_pose = inputs.lens.camera.pose();
         let cam_tf = Transform {
             position: Vec3::new(
@@ -887,12 +908,7 @@ impl PreviewRenderer3d {
         let cam3d = Camera3d {
             resolution,
             projection: Projection3d::Perspective {
-                fov_y_radians: bounded_f32(
-                    inputs.lens.fov_y_rad,
-                    0.1,
-                    2.8,
-                    std::f32::consts::FRAC_PI_4,
-                ),
+                fov_y_radians: bounded_f32(fov_y, 0.02, 3.12, std::f32::consts::FRAC_PI_4),
                 near,
                 far,
             },
@@ -1824,6 +1840,33 @@ pub fn clamp_external_size(max_dim: u32, width: u32, height: u32) -> [u32; 2] {
     ]
 }
 
+/// A panel edge as whole pixels in `1..=65_535`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn whole_px(edge: f64) -> u32 {
+    if !edge.is_finite() {
+        return 64;
+    }
+    // Clamped first, so the cast loses nothing.
+    edge.round().clamp(1.0, 65_535.0) as u32
+}
+
+/// The vertical field of view that puts points where a panel of ratio `aspect` shows them, once
+/// the `target` texture is stretched over it. The texture has whole pixels, so its own ratio is
+/// slightly off, and `drawn_h`, the height drawn into it, can differ from its own. The longer
+/// side has the exact scale. The shorter one is then off by less than one pixel, of the panel or of
+/// the texture, whichever is larger. The pixel-art route can also shift the whole picture by half a
+/// texture pixel, as its origin is whole.
+fn fitted_fov_y(fov_y_rad: f64, aspect: f64, target: UVec2, drawn_h: u32) -> f64 {
+    let (w, h) = (f64::from(target.x), f64::from(target.y));
+    let aspect = if aspect.is_finite() && aspect > 0.0 {
+        aspect
+    } else {
+        w / h
+    };
+    let fitted_h = if aspect > 1.0 { w / aspect } else { h };
+    2.0 * libm::atan(libm::tan(fov_y_rad * 0.5) * f64::from(drawn_h) / fitted_h)
+}
+
 /// Opens an offscreen `wgpu` `(instance, adapter, device, queue)` honoring `WGPU_BACKEND` strictly
 /// when set and falling back from primary backends to OpenGL otherwise.
 pub fn open_offscreen_gpu()
@@ -2249,6 +2292,76 @@ mod tests {
         assert_eq!(clamp_external_size(8192, 600, 30), [1280, 64]);
         assert_eq!(clamp_external_size(8192, 30, 600), [64, 1280]);
         assert_eq!(clamp_external_size(8192, 5000, 10), [4096, 8]);
+    }
+
+    #[test]
+    fn points_land_where_the_panel_shows_them_at_extreme_sizes() {
+        let fov = CAMERA_3D_DEFAULT_FOV_Y_RAD;
+        let t = libm::tan(fov * 0.5);
+        for max_dim in [2048, 4096, 8192] {
+            for [w, h] in [
+                [5000.0, 10.0],
+                [4000.0, 30.0],
+                [6000.0, 20.0],
+                [3000.0, 40.4],
+                [4520.0, 1200.0],
+                [3840.0, 721.0],
+                [2560.6, 361.3],
+                [2048.0, 1081.0],
+                [10.0, 5000.0],
+                [30.3, 4000.0],
+                [300.0, 4096.0],
+                [600.0, 30.0],
+                [1280.0, 720.0],
+                [65_535.0, 20.0],
+            ] {
+                let aspect = w / h;
+                let size =
+                    UVec2::from_array(clamp_external_size(max_dim, whole_px(w), whole_px(h)));
+                let vp = viewport_config_for_target(size, Color::BLACK);
+                let art = ViewportLayout::compute_clamped(&vp, size, max_dim);
+                let origin = art.dst_origin.as_vec2();
+                for (route, origin, drawn) in [
+                    // Native draws only the part inside the texture.
+                    ("native", origin.max(Vec2::ZERO), art.dst_size.min(size)),
+                    ("pixel_art", origin, art.dst_size),
+                ] {
+                    let fitted = fitted_fov_y(fov, aspect, size, drawn.y);
+                    let drawn = drawn.as_vec2();
+                    let lens = Projection3d::Perspective {
+                        fov_y_radians: bounded_f32(fitted, 0.02, 3.12, 1.0),
+                        near: 0.05,
+                        far: 2_000.0,
+                    };
+                    let matrix = lens.matrix(drawn.x / drawn.y);
+                    for [nx, ny] in [[-0.95, -0.95], [0.95, 0.95], [0.0, 0.0]] {
+                        // What the panel shows at (nx, ny), one metre ahead of the camera.
+                        let point = Vec3::new(
+                            bounded_f32(nx * t * aspect, -1e6, 1e6, 0.0),
+                            bounded_f32(ny * t, -1e6, 1e6, 0.0),
+                            -1.0,
+                        );
+                        let ndc = matrix.project_point3(point);
+                        let got = origin + Vec2::new(ndc.x + 1.0, 1.0 - ndc.y) * 0.5 * drawn;
+                        let at = Vec2::new(
+                            bounded_f32((nx + 1.0) * 0.5, 0.0, 1.0, 0.0),
+                            bounded_f32((1.0 - ny) * 0.5, 0.0, 1.0, 0.0),
+                        );
+                        let off = (got - at * size.as_vec2()).abs();
+                        assert!(
+                            off.max_element() < 0.8,
+                            "{route} {w}x{h} (texture {size}, limit {max_dim}): off by {off}"
+                        );
+                    }
+                }
+            }
+        }
+        // A panel that fits exactly keeps its lens bit for bit.
+        let same = fitted_fov_y(fov, 16.0 / 9.0, UVec2::new(1280, 720), 720);
+        assert_eq!(
+            bounded_f32(same, 0.02, 3.12, 1.0),
+            bounded_f32(fov, 0.02, 3.12, 1.0)
+        );
     }
 
     #[test]

@@ -1326,6 +1326,56 @@ fn studio_m7_gpu_projection_alignment_light_linearity_glb_eviction_and_status_li
         }
     }
 
+    // Near the side edge of a very wide panel, where rounding a size shows most.
+    let rev = studio.view_revision();
+    studio
+        .apply_viewport(
+            &[ViewportOp::SetCamera3d {
+                camera: engine_scene::viewport::Camera3dPatch {
+                    focus_m: Some([0.0, 1.0, 0.0]),
+                    yaw_rad: Some(0.0),
+                    pitch_rad: Some(0.0),
+                    distance_m: Some(9.5),
+                    frame_selection: None,
+                },
+            }],
+            rev,
+            false,
+        )
+        .unwrap();
+    for route in [Renderer3dResolution::PixelArt, Renderer3dResolution::Native] {
+        set(
+            &mut studio,
+            Renderer3dPatch {
+                resolution: Some(route),
+                ..Default::default()
+            },
+        );
+        for [w, h] in [[3840_u32, 721_u32], [6000, 100]] {
+            let (wide, high) = (f64::from(w), f64::from(h));
+            // A flat plate facing the camera, 2 m ahead: its middle projects to its centre.
+            let x = 0.9 * (studio.rig_3d().fov_y_rad * 0.5).tan() * 2.0 * wide / high;
+            let plate = studio.doc.entities.get_mut(&marker_id).unwrap();
+            plate.components.insert(
+                "engine.transform".into(),
+                json!({"xy": [x, 1.0], "z": 7.5, "scale_xy": [0.6, 0.3], "scale_z": 0.001}),
+            );
+            plate.components.insert(
+                "engine.mesh3d".into(),
+                json!({"source": "box", "tint": [0.02, 0.95, 1.0, 1.0]}),
+            );
+            let st = r3d.render_studio_3d(None, &studio, [w, h], None);
+            let [tex_w, tex_h] = st.output_size_px;
+            let rgba = r3d.readback_rgba8().unwrap();
+            let (cx, _, count) = cyan_centroid(&rgba, tex_w, tex_h).expect("the plate is drawn");
+            let got = cx / f64::from(tex_w) * wide;
+            assert!(
+                count >= 8 && (got - 0.95 * wide).abs() <= 3.0,
+                "{route:?} {w}x{h}: {got}, {count} px"
+            );
+        }
+    }
+
     // 2. Minor 3 (#5528) & Minor 6 (#5543): 2D map entity at `y = 0` near the origin (`xy = [-3, 0]`,
     //    right over the `40x40` reference ground plane!) centers vertically on `world_to_screen`
     //    without its lower half being hidden by the ground plane (which lies under the object)!
@@ -2220,7 +2270,7 @@ fn a_3d_map_is_drawn_from_its_own_objects_and_their_prefabs() {
                     selected: selected.get(),
                 },
             },
-            [480, 270],
+            [480.0, 270.0],
         );
         gpu.readback_rgba8().unwrap()
     };

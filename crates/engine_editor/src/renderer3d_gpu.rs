@@ -106,7 +106,7 @@ impl StudioRenderer3d {
         &mut self,
         egui_renderer: Option<&mut egui_wgpu::Renderer>,
         studio: &StudioState,
-        requested_output_px: [u32; 2],
+        requested_output_px: [impl Into<f64>; 2],
         glb_override: Option<(&str, CameraRig3d)>,
     ) -> Renderer3dRuntimeStatus {
         let project_root = resolve_project_root(studio);
@@ -137,7 +137,7 @@ impl StudioRenderer3d {
         };
         let (status, resized) = self
             .inner
-            .render_to_display_target(&inputs, requested_output_px);
+            .render_to_display_target(&inputs, requested_output_px.map(Into::into));
         if resized && let (Some(ui), Some(id)) = (egui_renderer, self.egui_tex_id) {
             ui.update_egui_texture_from_wgpu_texture(
                 &self.inner.inner_renderer().gpu().device,

@@ -102,9 +102,10 @@ impl CameraRig3d {
         } else {
             1.0
         };
-        // `w` and `h` are finite and clamped to `[1.0, 65_535.0]`, so `round()` fits in `1..=65_535`.
+        // Only its ratio is used, so 1/256 points keep the panel's own. `w` and `h` are finite and in
+        // `[1.0, 65_535.0]`, so this fits `u32`, and `f32` holds it exactly.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let raster = [libm::round(w) as u32, libm::round(h) as u32];
+        let raster = [w, h].map(|side| libm::round(side * 256.0) as u32);
         View3d {
             pose: self.pose(),
             lens: Lens3d::Perspective {

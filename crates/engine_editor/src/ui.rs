@@ -132,8 +132,9 @@ pub struct StudioUiInteraction {
     pub renderer3d_ui: crate::renderer3d_ui::Renderer3dUiState,
     /// Registered `egui::TextureId` for the embedded M7 3D preview renderer (`None` in CPU-only tests).
     pub renderer3d_tex_id: Option<egui::TextureId>,
-    /// Physical pixel dimensions `[width, height]` of the active 3D viewport or `.glb` preview canvas.
-    pub renderer3d_pixel_size: [u32; 2],
+    /// Size `[width, height]` of the shown 3D viewport or `.glb` preview in physical pixels, not
+    /// rounded.
+    pub renderer3d_pixel_size: [f64; 2],
     /// When `Some((rel_path, preview_rig))`, `StudioRenderer3d` renders the `.glb` Inspector preview.
     pub renderer3d_glb_target: Option<(String, crate::state::CameraRig3d)>,
     /// Last applied theme so we only re-style `egui::Context` when changed.

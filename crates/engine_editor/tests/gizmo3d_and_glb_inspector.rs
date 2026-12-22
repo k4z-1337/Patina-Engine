@@ -784,3 +784,21 @@ fn the_grid_of_a_2d_map_lies_on_its_ground() {
     assert!(has_line(-2.0), "the grid is under the 4 m tall object");
     assert!(!has_line(0.0));
 }
+
+#[test]
+fn the_overlay_keeps_the_exact_shape_of_a_thin_panel() {
+    let rig = engine_editor::CameraRig3d {
+        focus_m: [0.0; 3],
+        yaw_rad: 0.0,
+        pitch_rad: 0.0,
+        distance_m: 10.0,
+        ..Default::default()
+    };
+    let half_w = (rig.fov_y_rad * 0.5).tan() * 10.0 * (3000.0 / 40.4);
+    let at = rig
+        .view3d_bounds(0.0, 0.0, 3000.0, 40.4)
+        .world_to_screen(glam::DVec3::new(0.9 * half_w, 0.0, 0.0))
+        .unwrap()
+        .unwrap();
+    assert!((at.x - 2850.0).abs() < 1.0, "{at}");
+}
