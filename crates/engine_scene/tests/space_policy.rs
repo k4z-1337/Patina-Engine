@@ -127,25 +127,30 @@ fn other_scene_properties_stay_editable_and_undoable() {
     for original in documents() {
         let mut doc = original.clone();
         let mut history = UndoStack::new();
+        // The projection is a 2D scene's; the ID is any scene's.
+        let (field, value) = match original.space().unwrap() {
+            Space::TwoD => ("game_projection", json!("isometric_2_to_1")),
+            Space::ThreeD => ("scene_id", json!("yard")),
+        };
         let edits = [SceneEdit::SetSceneProperty {
-            field: "game_projection".into(),
-            value: json!("isometric_2_to_1"),
+            field: field.into(),
+            value: value.clone(),
         }];
         let transaction = SceneTransaction {
-            label: "Play in diamond projection",
+            label: "Set a property",
             expected_revision: 0,
             edits: &edits,
         };
         transaction
             .run(&mut doc, &mut history, &registry, &prefabs, false)
             .expect("an editable property");
-        assert_eq!(doc.properties["game_projection"], "isometric_2_to_1");
+        assert_eq!(doc.properties[field], value);
         assert_eq!(
             doc.properties.get("space"),
             original.properties.get("space")
         );
         SceneEdit::RemoveSceneProperty {
-            field: "game_projection".into(),
+            field: field.into(),
         }
         .execute(&mut history, &mut doc, &registry, &prefabs, None)
         .expect("Studio removes it");

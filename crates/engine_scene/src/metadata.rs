@@ -230,8 +230,10 @@ impl SceneDocument {
                 cause: None,
             })));
         }
+        let space = self.space()?;
         #[cfg(feature = "nav")]
         if field == crate::navigation::PROPERTY.name
+            && PROPERTIES.effective_field(space, field).is_some()
             && let Some(value) = value
         {
             return crate::navigation::SceneNav::from_value(self, value)
@@ -242,7 +244,7 @@ impl SceneDocument {
                     reason,
                 });
         }
-        validate(field, value)
+        validate_in(space, field, value)
     }
 
     /// Stable for renamed assets with an authored scene_id. Older content uses its logical

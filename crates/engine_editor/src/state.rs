@@ -3966,7 +3966,7 @@ impl StudioState {
         let id = self.doc.next_placement_id()?;
         // The serializable edit MCP's `transaction_apply` runs as `entity.spawn`.
         SceneEdit::SpawnEntity {
-            position: [snapped.x, snapped.y],
+            position: [snapped.x, snapped.y].into(),
             name: None,
             prefab: Some(prefab_id.to_owned()),
             components: BTreeMap::new(),

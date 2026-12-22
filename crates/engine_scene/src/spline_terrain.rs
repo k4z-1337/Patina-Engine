@@ -70,7 +70,7 @@ mod tests {
         let mut comps = BTreeMap::new();
         comps.insert(COMPONENT.to_owned(), json!({"settings": hill}));
         let spawn = SceneEdit::SpawnEntity {
-            position: [160.0, 120.0],
+            position: [160.0, 120.0].into(),
             name: Some("RollingRidge".into()),
             prefab: None,
             components: comps,

@@ -54,7 +54,7 @@ impl StudioState {
             }
             SceneEdit::MoveEntities {
                 entities: self.selected_entities().into_iter().collect(),
-                delta: delta.into(),
+                delta: <[f32; 2]>::from(delta).into(),
             }
             .execute(
                 &mut self.undo,

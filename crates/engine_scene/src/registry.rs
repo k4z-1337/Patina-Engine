@@ -354,6 +354,17 @@ pub enum FieldDetail {
         /// The spaces the component or field is used in.
         supported: Spaces,
     },
+    /// A position or an offset has as many numbers as the document's space has axes
+    /// ([`crate::Coords`]), and this one has more or fewer.
+    PositionArity {
+        /// The document's space.
+        space: Space,
+        /// How many numbers it takes.
+        count: u32,
+    },
+    /// The transform a new entity is given holds a position of its own, beside the one its
+    /// spawn gives. Refused in a 3D scene; a 2D one places the entity where the spawn says.
+    DuplicatePosition,
 }
 
 impl FieldDetail {
@@ -377,6 +388,8 @@ impl FieldDetail {
             Self::ComponentCreationOnly => "component_creation_only",
             Self::OverlayRoleImmutable => "overlay_role_immutable",
             Self::SpaceUnsupported { .. } => "space_unsupported",
+            Self::PositionArity { .. } => "position_arity",
+            Self::DuplicatePosition => "duplicate_position",
         }
     }
 
@@ -448,6 +461,12 @@ impl FieldDetail {
             }
             Self::SpaceUnsupported { .. } => {
                 "Leave it out of this document, or remove it if it is stored: it is used only in the space detail.supported names, and this document's is detail.space. schema_describe marks a component or field used in one space with space."
+            }
+            Self::PositionArity { .. } => {
+                "Send detail.count numbers: [x, y] in a 2D scene, [x, y, z] in a 3D one."
+            }
+            Self::DuplicatePosition => {
+                "Leave xy and z out of the engine.transform in components: position sets both."
             }
         }
     }
@@ -530,6 +549,13 @@ impl FieldDetail {
             }
             Self::SpaceUnsupported { space, supported } => {
                 format!("it is used only in {supported} documents, and this one is {space}")
+            }
+            Self::PositionArity { space, count } => format!(
+                "a {space} document takes {count} numbers, and this has {}",
+                got.as_array().map_or(0, Vec::len)
+            ),
+            Self::DuplicatePosition => {
+                "the entity's position is given twice".to_owned()
             }
         }
     }

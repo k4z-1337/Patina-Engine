@@ -219,7 +219,7 @@ impl Map {
         let before: Vec<_> = self.doc.entities.keys().copied().collect();
         self.run(
             &[SceneEdit::SpawnEntity {
-                position: [0.0, 0.0],
+                position: [0.0, 0.0].into(),
                 name: None,
                 prefab: prefab.map(str::to_owned),
                 components: serde_json::from_value(components).unwrap(),
@@ -397,7 +397,7 @@ fn a_spawn_then_a_set_in_one_transaction_is_refused_at_the_set() {
     let next = SceneEntityId(map.doc.next_entity_id);
     let before = map.doc.clone();
     let spawn = SceneEdit::SpawnEntity {
-        position: [0.0, 0.0],
+        position: [0.0, 0.0].into(),
         name: None,
         prefab: None,
         components: serde_json::from_value(json!({LOCKED: {"team": 2}})).unwrap(),
@@ -509,7 +509,7 @@ fn a_group_move_asks_the_position_s_policy() {
         for dry_run in [true, false] {
             let edit = SceneEdit::MoveEntities {
                 entities: vec![id],
-                delta,
+                delta: delta.into(),
             };
             let Err(TransactionError::InvalidEdit { index: 0, source }) = map.run(&[edit], dry_run)
             else {
@@ -852,7 +852,7 @@ fn a_2d_map_refuses_what_only_3d_uses_on_both_doors() {
     ] {
         let before = map.doc.clone();
         let spawn = SceneEdit::SpawnEntity {
-            position: [0.0, 0.0],
+            position: [0.0, 0.0].into(),
             name: None,
             prefab: None,
             components: serde_json::from_value(components).unwrap(),

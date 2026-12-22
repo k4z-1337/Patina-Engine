@@ -8,9 +8,11 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::{
-    ComponentRegistry, DeleteEntityCommand, EditorCommand, PaintTileCommand, PlaceEntityCommand,
-    PrefabRegistry, RemoveComponentCommand, SceneDocument, SceneEntityId, SceneSdkError,
-    SetPropertyCommand, UndoStack,
+    ComponentRegistry, Coords, DeleteEntityCommand, EditorCommand, PaintTileCommand,
+    PlaceEntityCommand, PrefabRegistry, RemoveComponentCommand, SceneDocument, SceneEntityId,
+    SceneSdkError, SetPropertyCommand, UndoStack,
+    document::Space,
+    registry::{FieldDetail, FieldKind, FieldRefusal, Spaces},
 };
 
 pub const MAX_BATCH_EDITS: u16 = 256;
@@ -67,9 +69,11 @@ pub enum SceneEdit {
         cell: [i32; 2],
         tile: i32,
     },
+    /// `position` has as many numbers as the scene has axes ([`Coords`]). In a 3D scene the
+    /// transform in `components` may not hold a position of its own.
     #[serde(rename = "entity.spawn")]
     SpawnEntity {
-        position: [f32; 2],
+        position: Coords,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,13 +81,14 @@ pub enum SceneEdit {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         components: BTreeMap<String, Value>,
     },
-    /// Moves each listed entity by `delta` (world units), as Studio's drag of a multi-selection:
+    /// Moves each listed entity by `delta` (`[x, y]` world units in a 2D scene, `[x, y, z]`
+    /// metres in a 3D one), as Studio's drag of a multi-selection:
     /// one edit and one undo entry however many it lists ([`crate::group::MoveEntitiesCommand`]).
     #[serde(rename = "entities.move")]
     MoveEntities {
         #[serde(with = "entity_strings")]
         entities: Vec<SceneEntityId>,
-        delta: [f32; 2],
+        delta: Coords,
     },
     /// Deletes each listed entity, as Studio's Delete of a multi-selection: one edit and one
     /// undo entry, all or nothing ([`crate::group::DeleteEntitiesCommand`]). Destructive, as
@@ -142,6 +147,70 @@ impl SceneEdit {
             }
             _ => crate::tier::Tier::Write,
         }
+    }
+}
+
+impl SceneEdit {
+    /// The op's name when it edits something only a 2D scene has: tiles, terrain or a flat
+    /// sprite.
+    const fn op_2d(&self) -> Option<&'static str> {
+        match self {
+            #[cfg(feature = "sprite-source")]
+            Self::PlaceSprite { .. } => Some("sprite.place"),
+            #[cfg(feature = "sprite-source")]
+            Self::PlaceTilemap { .. } => Some("tilemap.place"),
+            #[cfg(feature = "terrain")]
+            Self::Terrain { .. } => Some("terrain.paint"),
+            Self::SetTileset { .. } => Some("layer.tileset.set"),
+            Self::Paint { .. } => Some("tile.paint"),
+            Self::Fill { .. } => Some("tile.fill"),
+            Self::SetSceneProperty { .. }
+            | Self::RemoveSceneProperty { .. }
+            | Self::SpawnEntity { .. }
+            | Self::MoveEntities { .. }
+            | Self::DeleteEntities { .. }
+            | Self::DeleteEntity { .. }
+            | Self::RemoveComponent { .. }
+            | Self::Set { .. }
+            | Self::SetRotation { .. }
+            | Self::UseSlashInAssetPaths {} => None,
+        }
+    }
+
+    /// Whether a scene in `space` has what this op edits. Every way of running an edit checks
+    /// it before anything else, so a host that looks at an edit's files or layers first calls
+    /// it before that. What the op writes is checked when it is applied.
+    ///
+    /// # Errors
+    /// [`SceneSdkError::FieldInvalid`] with the op as `component`, an empty `field` and
+    /// [`FieldDetail::SpaceUnsupported`].
+    pub fn check_space(&self, space: Space) -> Result<(), SceneSdkError> {
+        let (Space::ThreeD, Some(op)) = (space, self.op_2d()) else {
+            return Ok(());
+        };
+        Err(SceneSdkError::FieldInvalid(Box::new(FieldRefusal {
+            component: op.to_owned(),
+            field: String::new(),
+            index: None,
+            kind: FieldKind::Json,
+            detail: FieldDetail::SpaceUnsupported {
+                space,
+                supported: Spaces::TwoD,
+            },
+            got: json!(op),
+            cause: None,
+        })))
+    }
+
+    /// [`Self::check_space`] of each edit, with the index of the first refused.
+    ///
+    /// # Errors
+    /// As [`Self::check_space`].
+    pub fn check_spaces(edits: &[Self], space: Space) -> Result<(), (u32, SceneSdkError)> {
+        for (index, edit) in (0_u32..).zip(edits) {
+            edit.check_space(space).map_err(|e| (index, e))?;
+        }
+        Ok(())
     }
 }
 
@@ -279,9 +348,9 @@ impl SceneEdit {
             Self::SetTileset { layer, .. } => vec![path(&["tile_layers", layer, "tileset"])],
             Self::Paint { layer, cell, .. } => cells(layer, [(cell[0], cell[1])].into_iter()),
             Self::Fill { layer, .. } => vec![path(&["tile_layers", layer, "cells"])],
-            Self::MoveEntities { entities, .. } => entities
+            Self::MoveEntities { entities, delta } => entities
                 .iter()
-                .map(|&id| field(id, "engine.transform", "xy"))
+                .flat_map(|&id| crate::group::position_paths(id, delta.space()))
                 .collect(),
             Self::DeleteEntities { entities } => entities.iter().map(|&id| entity(id)).collect(),
             Self::DeleteEntity { entity: id } => vec![entity(*id)],
@@ -451,12 +520,23 @@ impl SceneEdit {
                 entities
                     .iter()
                     .filter_map(|id| {
+                        let space = doc.space().ok()?;
                         let resolved = doc
                             .entity(*id)?
-                            .resolve_components(registry, prefabs)
+                            .resolve_components_in(space, registry, prefabs)
                             .ok()?;
-                        let xy = resolved.get("engine.transform").and_then(|t| t.get("xy"));
-                        Some((id.0.to_string(), xy.cloned().unwrap_or(json!([0.0, 0.0]))))
+                        let transform = resolved.get("engine.transform");
+                        let mut at = transform
+                            .and_then(|t| t.get("xy"))
+                            .cloned()
+                            .unwrap_or(json!([0.0, 0.0]));
+                        if space == Space::ThreeD
+                            && let Some(at) = at.as_array_mut()
+                        {
+                            let z = transform.and_then(|t| t.get("z"));
+                            at.push(z.cloned().unwrap_or(json!(0.0)));
+                        }
+                        Some((id.0.to_string(), at))
                     })
                     .collect(),
             )),
@@ -503,6 +583,7 @@ impl SceneEdit {
         prefabs: &PrefabRegistry,
         gesture: Option<u64>,
     ) -> Result<(), SceneSdkError> {
+        self.check_space(doc.space()?)?;
         #[cfg(all(not(target_family = "wasm"), feature = "material-authoring"))]
         crate::material::project::validate_bindings(
             doc,
@@ -539,6 +620,7 @@ impl SceneEdit {
                 "`{label}` has no edits"
             )));
         }
+        Self::check_spaces(edits, doc.space()?).map_err(|(_, e)| e)?;
         #[cfg(all(not(target_family = "wasm"), feature = "material-authoring"))]
         crate::material::project::validate_bindings(doc, edits, registry, prefabs)
             .map_err(|(_, e)| e)?;
@@ -828,6 +910,8 @@ impl SceneTransaction<'_> {
         } else {
             history.next_revision()?
         };
+        SceneEdit::check_spaces(self.edits, doc.space()?)
+            .map_err(|(index, source)| TransactionError::InvalidEdit { index, source })?;
         let mut staged = doc.clone();
         #[cfg(all(not(target_family = "wasm"), feature = "material-authoring"))]
         crate::material::project::validate_bindings(doc, self.edits, registry, prefabs)
@@ -844,7 +928,7 @@ impl SceneTransaction<'_> {
                 }
                 SceneEdit::SetTileset { path, .. } => before == Some(json!(path)),
                 // A zero move changes nothing, but is still refused as any move would be.
-                SceneEdit::MoveEntities { entities, delta } if *delta == [0.0, 0.0] => {
+                SceneEdit::MoveEntities { entities, delta } if delta.is_zero() => {
                     crate::group::MoveEntitiesCommand::new(entities.clone(), *delta, None)
                         .check(&staged, registry, prefabs)
                         .map_err(|source| TransactionError::InvalidEdit {

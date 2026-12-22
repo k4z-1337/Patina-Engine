@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use glam::IVec2;
 use serde_json::{Map, Value, json};
 
+use crate::coords::{Coords, TRANSFORM, position_fields};
 use crate::document::{EntityRecord, PrefabRegistry, SceneDocument, SceneEntityId, Space};
 use crate::history_path::PathSet;
-use crate::registry::{ComponentRegistry, SceneSdkError};
+use crate::registry::{ComponentRegistry, FieldDetail, FieldRefusal, SceneSdkError};
 
 /// Reversible scene authoring command managed by `UndoStack`.
 pub trait EditorCommand<D = SceneDocument>: Send + Sync {
@@ -431,49 +432,53 @@ impl EditorCommand for FloodFillCommand {
 
 // ---------------- 2. PlaceEntityCommand ----------------
 
-/// Places a new entity (from a prefab or standalone component map) at `position_xy`
-/// with a stable `SceneEntityId` preserved across Undo and Redo.
+/// The op name the refusals of a placement's own arguments carry as their `component`; their
+/// `field` is `position`.
+pub const SPAWN_OP: &str = "entity.spawn";
+
+/// Places a new entity (from a prefab or standalone component map) at a position of the
+/// scene's space ([`Coords`]) with a stable `SceneEntityId` preserved across Undo and Redo.
 #[derive(Debug, Clone)]
 pub struct PlaceEntityCommand {
     prefab_id: Option<String>,
-    position_xy: [f32; 2],
+    position: Coords,
     initial_overrides: BTreeMap<String, Value>,
     assigned_id: Option<SceneEntityId>,
     label_text: String,
 }
 
 impl PlaceEntityCommand {
-    /// Places an instance of `prefab_id` at `position_xy` with optional initial component overrides.
+    /// Places an instance of `prefab_id` at `position` with optional initial component overrides.
     pub fn from_prefab_with_overrides(
         prefab_id: impl Into<String>,
-        position_xy: [f32; 2],
+        position: impl Into<Coords>,
         initial_overrides: BTreeMap<String, Value>,
     ) -> Self {
         let pid = prefab_id.into();
         let label_text = format!("Place Prefab ({pid})");
         Self {
             prefab_id: Some(pid),
-            position_xy,
+            position: position.into(),
             initial_overrides,
             assigned_id: None,
             label_text,
         }
     }
 
-    /// Places an instance of `prefab_id` at `position_xy`.
-    pub fn from_prefab(prefab_id: impl Into<String>, position_xy: [f32; 2]) -> Self {
-        Self::from_prefab_with_overrides(prefab_id, position_xy, BTreeMap::new())
+    /// Places an instance of `prefab_id` at `position`.
+    pub fn from_prefab(prefab_id: impl Into<String>, position: impl Into<Coords>) -> Self {
+        Self::from_prefab_with_overrides(prefab_id, position, BTreeMap::new())
     }
 
-    /// Places a standalone entity with explicit initial components at `position_xy`.
+    /// Places a standalone entity with explicit initial components at `position`.
     pub fn custom(
         label: impl Into<String>,
-        position_xy: [f32; 2],
+        position: impl Into<Coords>,
         components: BTreeMap<String, Value>,
     ) -> Self {
         Self {
             prefab_id: None,
-            position_xy,
+            position: position.into(),
             initial_overrides: components,
             assigned_id: None,
             label_text: label.into(),
@@ -504,14 +509,16 @@ impl EditorCommand for PlaceEntityCommand {
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
     ) -> Result<(), SceneSdkError> {
+        let space = doc.space()?;
         if let Some(pid) = &self.prefab_id {
             prefabs
                 .get(pid)
                 .ok_or_else(|| SceneSdkError::UnknownPrefab(pid.clone()))?
-                .require_2d()?;
+                .require_space(space)?;
         }
 
-        if !self.position_xy.into_iter().all(f32::is_finite) {
+        self.position.check_arity(space, SPAWN_OP, "position")?;
+        if !self.position.as_slice().iter().all(|v| v.is_finite()) {
             return Err(SceneSdkError::Io(
                 "placement needs finite map coordinates".into(),
             ));
@@ -521,10 +528,26 @@ impl EditorCommand for PlaceEntityCommand {
             .entry("engine.transform".to_owned())
             .or_insert_with(|| json!({}));
         if let Some(obj) = tf_entry.as_object_mut() {
-            obj.insert(
-                "xy".to_owned(),
-                json!([self.position_xy[0], self.position_xy[1]]),
-            );
+            // A 2D placement has always replaced the position the components give.
+            if space == Space::ThreeD
+                && let Some((field, value)) = position_fields(space)
+                    .iter()
+                    .find_map(|field| obj.get_key_value(*field))
+            {
+                return Err(SceneSdkError::FieldInvalid(Box::new(FieldRefusal {
+                    component: TRANSFORM.to_owned(),
+                    field: field.clone(),
+                    index: None,
+                    kind: registry
+                        .get(TRANSFORM)
+                        .and_then(|desc| desc.effective_field(space, field))
+                        .map_or(crate::FieldKind::Json, |(_, kind)| kind),
+                    detail: FieldDetail::DuplicatePosition,
+                    got: value.clone(),
+                    cause: None,
+                })));
+            }
+            self.position.write(obj);
         }
 
         // Validate every override against ComponentRegistry BEFORE mutating SceneDocument!
@@ -532,7 +555,7 @@ impl EditorCommand for PlaceEntityCommand {
             let desc = registry
                 .get(cid)
                 .ok_or_else(|| SceneSdkError::UnknownComponent(cid.clone()))?;
-            desc.validate_object(cval)?;
+            desc.validate_object_in(space, cval)?;
         }
 
         let id = match self.assigned_id {
@@ -651,14 +674,20 @@ impl EditorCommand for SetPropertyCommand {
     ) -> Result<(), SceneSdkError> {
         // 1. Check the edit policy, then the component, field, and value constraints FIRST
         // (atomic no-op on error!).
+        let space = doc.space()?;
         if let Some(desc) = registry.get(&self.component_id) {
             let stored = doc
                 .entities
                 .get(&self.entity_id)
                 .and_then(|rec| rec.components.get(&self.component_id));
-            desc.check_set(Space::TwoD, &self.field_name, stored, &self.new_value)?;
+            desc.check_set(space, &self.field_name, stored, &self.new_value)?;
         }
-        registry.validate_property(&self.component_id, &self.field_name, &self.new_value)?;
+        registry.validate_property_in(
+            space,
+            &self.component_id,
+            &self.field_name,
+            &self.new_value,
+        )?;
 
         // 2. Verify target entity exists BEFORE mutating.
         let rec = doc
@@ -790,10 +819,11 @@ impl EditorCommand for SetRotationCommand {
             field: self.field_name.clone(),
             reason,
         };
+        let space = doc.space()?;
         // An unknown or unused component or field is left to the set, which names it.
         let spec = registry
             .get(&self.component_id)
-            .and_then(|desc| desc.effective_field(Space::TwoD, &self.field_name));
+            .and_then(|desc| desc.effective_field(space, &self.field_name));
         if spec.is_some_and(|(_, kind)| kind != crate::FieldKind::Quat) {
             return Err(refused(
                 "it is not a rotation; set it with component.set".into(),
@@ -810,7 +840,7 @@ impl EditorCommand for SetRotationCommand {
         let stored = own
             .cloned()
             .or_else(|| {
-                let all = rec?.resolve_components(registry, prefabs).ok()?;
+                let all = rec?.resolve_components_in(space, registry, prefabs).ok()?;
                 all.get(&self.component_id)?.get(&self.field_name).cloned()
             })
             .or_else(|| spec.map(|(spec, _)| (spec.default_value)()))
@@ -949,6 +979,7 @@ impl EditorCommand for RemoveComponentCommand {
         registry: &ComponentRegistry,
         _prefabs: &PrefabRegistry,
     ) -> Result<(), SceneSdkError> {
+        let space = doc.space()?;
         let desc = registry
             .get(&self.component_id)
             .ok_or_else(|| SceneSdkError::UnknownComponent(self.component_id.clone()))?;
@@ -957,7 +988,7 @@ impl EditorCommand for RemoveComponentCommand {
             .get_mut(&self.entity_id)
             .ok_or(SceneSdkError::UnknownEntity(self.entity_id.0))?;
         if let Some(stored) = rec.components.get(&self.component_id) {
-            desc.check_remove(Space::TwoD, stored)?;
+            desc.check_remove(space, stored)?;
         }
         let prev = rec.components.remove(&self.component_id).ok_or_else(|| {
             SceneSdkError::ValidationFailed {

@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::{
     ComponentRegistry, EditorCommand, FieldKind, PrefabRegistry, SceneDocument, SceneEntityId,
-    SceneSdkError, document::Space, project_path,
+    SceneSdkError, project_path,
 };
 
 /// The command's label, as Studio's undo history, its Problems list and MCP's audit show it.
@@ -101,6 +101,8 @@ pub fn plan(
     prefabs: &PrefabRegistry,
 ) -> AssetPathPlan {
     let mut out = AssetPathPlan::default();
+    // A map whose space cannot be read does not open; the edits themselves refuse it.
+    let space = doc.space().unwrap_or_default();
     for (&id, rec) in &doc.entities {
         for (component, value) in &rec.components {
             let Some(desc) = registry.get(component) else {
@@ -116,8 +118,8 @@ pub fn plan(
                 if !path.contains('\\') {
                     continue;
                 }
-                // No edit may set a field a 2D map does not use, so the fix leaves it.
-                let used = desc.effective_field(Space::TwoD, spec.name).is_some();
+                // No edit may set a field the map's space does not use, so the fix leaves it.
+                let used = desc.effective_field(space, spec.name).is_some();
                 match slash_form(path).filter(|_| used) {
                     Some(to) => out.fixes.push(AssetPathFix {
                         entity: id,
@@ -136,8 +138,10 @@ pub fn plan(
                             .map(|why| format!("with `/` it is still refused: {why}"))
                             .or_else(|| {
                                 (!used).then(|| {
-                                    "a 2d map does not use this field; remove the component instead"
-                                        .to_owned()
+                                    format!(
+                                        "a {space} map does not use this field; remove the \
+                                         component instead"
+                                    )
                                 })
                             })
                             .unwrap_or_default(),
@@ -148,7 +152,7 @@ pub fn plan(
         let Some(prefab) = &rec.prefab else {
             continue;
         };
-        let Ok(resolved) = rec.resolve_components(registry, prefabs) else {
+        let Ok(resolved) = rec.resolve_components_in(space, registry, prefabs) else {
             continue;
         };
         for (component, value) in &resolved {
@@ -169,7 +173,7 @@ pub fn plan(
                 }
                 let used = registry
                     .get(component)
-                    .is_some_and(|d| d.effective_field(Space::TwoD, field).is_some());
+                    .is_some_and(|d| d.effective_field(space, field).is_some());
                 out.left.push(AssetPathLeft {
                     entity: id,
                     component: component.clone(),
@@ -182,7 +186,7 @@ pub fn plan(
                         )
                     } else {
                         format!(
-                            "it comes from prefab `{prefab}`, and a 2d map does not use this \
+                            "it comes from prefab `{prefab}`, and a {space} map does not use this \
                              field; remove it from the prefab instead"
                         )
                     },

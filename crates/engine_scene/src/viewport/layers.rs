@@ -389,7 +389,7 @@ mod tests {
         );
         let untouched = [
             SceneEdit::SpawnEntity {
-                position: [0., 0.],
+                position: [0., 0.].into(),
                 name: None,
                 prefab: None,
                 components: std::collections::BTreeMap::new(),

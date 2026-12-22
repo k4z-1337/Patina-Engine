@@ -458,7 +458,7 @@ mod tests {
         assert_eq!(steps.completed(), 0);
         m.run(
             &[SceneEdit::SpawnEntity {
-                position: [8.0, 8.0],
+                position: [8.0, 8.0].into(),
                 name: Some("Wren".into()),
                 prefab: None,
                 components: std::collections::BTreeMap::new(),

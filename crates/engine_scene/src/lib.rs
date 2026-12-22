@@ -16,6 +16,7 @@ pub mod camera_shakes;
 mod collider;
 pub mod command_bus;
 pub mod commands;
+pub mod coords;
 #[cfg(feature = "destruction")]
 pub mod destruction;
 pub mod document;
@@ -88,6 +89,7 @@ pub use commands::{
     PaintTileCommand, PlaceEntityCommand, RecoverMapCommand, RemoveComponentCommand,
     SetPropertyCommand, SetTilesetCommand, UndoStack, check_tileset_path, flood_fill_cells,
 };
+pub use coords::Coords;
 pub use document::{
     EntityRecord, InstantiatedScene, PREFAB_SCHEMA_VERSION, PrefabDocument, PrefabRegistry,
     SCENE_SCHEMA_VERSION, SceneDocument, SceneEntityId, SceneLayerKind, TILE_CHUNK_SIDE,
