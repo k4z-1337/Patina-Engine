@@ -5,7 +5,8 @@
 //! check that no other field can change, such as a light's opaque colour. A rule between fields
 //! is judged on the whole component once the edit, or all of a batch, is applied, so one batch
 //! may set both fields. Only a component the edit breaks refuses it: one broken before, as a
-//! file changed outside Patina can hold, takes any edit, so it can be repaired a field at a time.
+//! file changed outside Patina can hold, takes any other edit, so it can be repaired a field at a
+//! time.
 use std::collections::BTreeSet;
 
 use crate::commands::EditorCommand;
@@ -102,6 +103,23 @@ pub(crate) fn broken(
     Some((between, true))
 }
 
+/// A component of an entity that some check refuses, by its stable ID.
+pub(crate) type BrokenComponent = (SceneEntityId, String);
+
+/// The components `commands` change that are already broken in `doc`, before any is applied.
+pub(crate) fn already_broken<'a, D: 'a>(
+    commands: impl IntoIterator<Item = &'a dyn EditorCommand<D>>,
+    doc: &D,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> Vec<BrokenComponent> {
+    commands
+        .into_iter()
+        .flat_map(|command| command.rule_faults(doc, registry, prefabs))
+        .map(|fault| (fault.entity, fault.component))
+        .collect()
+}
+
 /// What `commands`, all applied, break in `after` that held in `before`: the first such fault,
 /// with the position of the last command that touched its component.
 pub(crate) fn introduced<D>(
@@ -123,7 +141,7 @@ pub(crate) fn introduced<D>(
     if broken.is_empty() {
         return None;
     }
-    let known: BTreeSet<(SceneEntityId, String)> = faults(before)
+    let known: BTreeSet<BrokenComponent> = faults(before)
         .into_iter()
         .map(|(_, fault)| (fault.entity, fault.component))
         .collect();

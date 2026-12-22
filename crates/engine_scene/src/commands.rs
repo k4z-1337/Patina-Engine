@@ -14,7 +14,7 @@ use crate::coords::{Coords, TRANSFORM, position_fields};
 use crate::document::{EntityRecord, PrefabRegistry, SceneDocument, SceneEntityId, Space};
 use crate::history_path::PathSet;
 use crate::registry::{ComponentRegistry, FieldDetail, FieldRefusal, SceneSdkError};
-use crate::rules::{self, RuleFault};
+use crate::rules::{self, BrokenComponent, RuleFault};
 
 /// Reversible scene authoring command managed by `UndoStack`.
 pub trait EditorCommand<D = SceneDocument>: Send + Sync {
@@ -582,6 +582,9 @@ impl EditorCommand for PlaceEntityCommand {
                 .get(cid)
                 .ok_or_else(|| SceneSdkError::UnknownComponent(cid.clone()))?;
             desc.validate_object_in(space, cval)?;
+            for (field, value) in cval.as_object().into_iter().flatten() {
+                desc.check_alone(space, field, value)?;
+            }
         }
 
         let mut record = EntityRecord {
@@ -1194,6 +1197,8 @@ struct Entry<D> {
     id: u64,
     actor: Option<Arc<str>>,
     command: Box<dyn EditorCommand<D>>,
+    /// The components it changed that were broken before it: undoing it may bring that back.
+    was_broken: Vec<BrokenComponent>,
 }
 
 /// A history entry as read: its ID, actor, label and the paths it touched.
@@ -1729,13 +1734,14 @@ impl<D> UndoStack<D> {
         } else {
             Self::take_entry_id()?
         };
+        let was_broken = rules::already_broken([command.as_ref()], doc, registry, prefabs);
         command.apply(doc, registry, prefabs)?;
         if guarded && let Err(refused) = self.check_gesture(gesture, &command.touched()) {
             command.undo(doc, registry, prefabs)?;
             return Err(refused);
         }
         rules::keep(command.as_mut(), doc, registry, prefabs)?;
-        self.record_applied(command, revision, id);
+        self.record_applied(command, was_broken, revision, id);
         Ok(())
     }
 
@@ -1813,10 +1819,11 @@ impl<D> UndoStack<D> {
     }
 
     /// Records an applied `command` as entry `id`, or merges it into the newest entry (a drag),
-    /// which keeps that entry's ID.
+    /// which keeps that entry's ID. `was_broken` is [`rules::already_broken`] before it.
     pub(crate) fn record_applied(
         &mut self,
         mut command: Box<dyn EditorCommand<D>>,
+        was_broken: Vec<BrokenComponent>,
         revision: u64,
         id: u64,
     ) {
@@ -1846,6 +1853,7 @@ impl<D> UndoStack<D> {
                 id,
                 actor: self.actor.clone(),
                 command,
+                was_broken,
             });
             self.note(revision, id, ChangeKind::Edit);
         }
@@ -1928,8 +1936,8 @@ impl<D> UndoStack<D> {
     /// Later live entries that touched an overlapping path depend on it (and so on, onward).
     /// Without `cascade` that is refused, listing them; with it they are undone first, newest
     /// first. Either way it is one change: the revision moves once, and if any command refuses,
-    /// or an undo that leaves later entries of the same component in place breaks a rule between
-    /// its fields ([`crate::rules`]), everything is put back.
+    /// or an undo that leaves later entries in place breaks a rule between fields that was not
+    /// broken before the entry ([`crate::rules`]), everything is put back.
     ///
     /// # Errors
     /// See [`HistoryRefusal`].
@@ -1977,10 +1985,10 @@ impl<D> UndoStack<D> {
         let order: Vec<usize> = set.iter().rev().copied().collect();
         step_all(&mut self.done, &order, Step::Undo, doc, registry, prefabs)
             .map_err(HistoryRefusal::Failed)?;
-        // Undoing everything since `id` gives back a map that was, whatever it held. Leaving
-        // later entries in place makes one that never was, so the components those entries
-        // touched are judged as an edit is. Any other is back as it was before `id`, broken or
-        // not, as when `id` repaired one a file held.
+        // Undoing everything since `id` gives back what was before it, whatever it held. Leaving
+        // later entries in place makes one that never was, so it is judged as an edit is. But an
+        // entry that repaired a component a file held broken may give that back, unless an
+        // entry left in place touched the component too.
         if keep_rules && set.len() < self.done.len() - at {
             let mut left = PathSet::default();
             for (k, later) in self.done.iter().enumerate().skip(at + 1) {
@@ -1988,9 +1996,24 @@ impl<D> UndoStack<D> {
                     left.extend(&later.command.touched());
                 }
             }
-            let (entries, left) = (&mut self.done, Some(&left));
-            keep_step(entries, &order, Step::Undo, left, doc, registry, prefabs)
-                .map_err(HistoryRefusal::Failed)?;
+            let excused: Vec<BrokenComponent> = set
+                .iter()
+                .flat_map(|&k| self.done[k].was_broken.iter().cloned())
+                .filter(|(id, component)| {
+                    !left.overlaps(&crate::history_path::component(*id, component))
+                })
+                .collect();
+            let entries = &mut self.done;
+            keep_step(
+                entries,
+                &order,
+                Step::Undo,
+                &excused,
+                doc,
+                registry,
+                prefabs,
+            )
+            .map_err(HistoryRefusal::Failed)?;
         }
         let moved = set[1..].iter().map(|&k| self.done[k].id).collect();
         let mut labels = Vec::new();
@@ -2111,12 +2134,23 @@ impl<D> UndoStack<D> {
         }
         let with: Box<[u64]> = needed.iter().map(|&k| self.redone[k].id).collect();
         let order: Vec<usize> = needed.iter().copied().chain([at]).collect();
+        // What is broken now, for undoing them again: it may differ from when they were made.
+        let was_broken: Vec<_> = order
+            .iter()
+            .map(|&k| {
+                let command = self.redone[k].command.as_ref();
+                rules::already_broken([command], doc, registry, prefabs)
+            })
+            .collect();
         step_all(&mut self.redone, &order, Step::Redo, doc, registry, prefabs)
             .and_then(|()| {
                 let entries = &mut self.redone;
-                keep_step(entries, &order, Step::Redo, None, doc, registry, prefabs)
+                keep_step(entries, &order, Step::Redo, &[], doc, registry, prefabs)
             })
             .map_err(HistoryRefusal::Failed)?;
+        for (&k, was_broken) in order.iter().zip(was_broken) {
+            self.redone[k].was_broken = was_broken;
+        }
         // Move them to `done` in the order they came back; remove from the back first.
         let mut moved: Vec<(usize, Entry<D>)> = Vec::new();
         let mut by_position = order.clone();
@@ -2390,13 +2424,12 @@ fn step_all<D>(
 }
 
 /// Puts back the entries at `order`, just taken, and refuses if taking them broke a rule
-/// between fields that held before ([`rules`]). With `within`, only a component that one of
-/// those paths overlaps is judged.
+/// between fields that held before ([`rules`]), other than in a component `excused`.
 fn keep_step<D>(
     entries: &mut [Entry<D>],
     order: &[usize],
     step: Step,
-    within: Option<&PathSet>,
+    excused: &[BrokenComponent],
     doc: &mut D,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
@@ -2409,8 +2442,10 @@ fn keep_step<D>(
     };
     let mut broken = faults(entries, doc);
     broken.retain(|fault| {
-        let path = crate::history_path::component(fault.entity, &fault.component);
-        fault.between && within.is_none_or(|paths| paths.overlaps(&path))
+        let excuses = |(id, component): &BrokenComponent| {
+            *id == fault.entity && *component == fault.component
+        };
+        fault.between && !excused.iter().any(excuses)
     });
     if broken.is_empty() {
         return Ok(());

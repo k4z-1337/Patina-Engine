@@ -661,6 +661,8 @@ impl SceneEdit {
             let touched: Vec<String> = commands.iter().flat_map(|c| c.touched()).collect();
             history.check_gesture(gesture, &touched)
         };
+        let was_broken =
+            rules::already_broken(commands.iter().map(AsRef::as_ref), doc, registry, prefabs);
         if let [only] = commands.as_mut_slice() {
             only.apply(doc, registry, prefabs)?;
             if let Err(refused) = check(history, std::slice::from_ref(only)) {
@@ -690,7 +692,7 @@ impl SceneEdit {
         for cmd in commands {
             batch.push(cmd);
         }
-        history.record_applied(Box::new(batch), revision, id);
+        history.record_applied(Box::new(batch), was_broken, revision, id);
         Ok(())
     }
 }
@@ -888,6 +890,8 @@ impl SceneTransaction<'_> {
         let report = review(doc, &staged).map_err(ReviewError::Rejected)?;
         if !dry_run && !commands.is_empty() {
             let id = UndoStack::<SceneDocument>::take_entry_id().map_err(TransactionError::from)?;
+            let was_broken =
+                rules::already_broken(commands.iter().map(AsRef::as_ref), doc, registry, prefabs);
             *doc = staged;
             history.record_applied(
                 Box::new(AppliedBatch {
@@ -895,6 +899,7 @@ impl SceneTransaction<'_> {
                     commands,
                     gesture: None,
                 }),
+                was_broken,
                 revision,
                 id,
             );

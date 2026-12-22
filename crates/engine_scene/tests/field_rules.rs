@@ -441,6 +441,36 @@ fn a_repair_is_undone_alone_after_someone_elses_edit() {
     assert_eq!(map.state(), before);
 }
 
+/// An edit that repaired nothing may not be undone into a combination that never was, though no
+/// entry left in place touched the component: one before it was undone on its own.
+#[test]
+fn an_undo_after_an_earlier_one_was_undone_alone_keeps_the_rule() {
+    let mut map = Map::holding(Space::TwoD, json!({"min": 0.0, "max": 100.0}));
+    map.history.set_actor("person");
+    map.run(json!([set("max", 200.0)]), false).unwrap();
+    let widened = map.history.next_undo_id().unwrap();
+    map.history.set_actor("agent");
+    map.run(json!([set("min", 150.0)]), false).unwrap();
+    map.run(json!([set("min", 50.0)]), false).unwrap();
+    let lowered = map.history.next_undo_id().unwrap();
+    map.history.set_actor("person");
+    let elsewhere = json!({"op": "scene.property.set", "field": "scene_id", "value": "yard"});
+    map.run(json!([elsewhere]), false).unwrap();
+    map.history
+        .undo_entry(widened, false, &mut map.doc, &map.registry, &map.prefabs)
+        .unwrap();
+    assert_eq!(map.range(), &json!({"min": 50.0, "max": 100.0}));
+    let before = map.state();
+    let Err(HistoryRefusal::Failed(error)) =
+        map.history
+            .undo_entry(lowered, false, &mut map.doc, &map.registry, &map.prefabs)
+    else {
+        panic!("the undo would leave 150 above 100");
+    };
+    broke_the_rule(&error);
+    assert_eq!(map.state(), before);
+}
+
 #[test]
 fn a_recovery_copy_is_installed_as_it_is() {
     let mut map = Map::holding(Space::TwoD, json!({"min": 0.0}));

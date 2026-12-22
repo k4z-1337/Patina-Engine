@@ -101,6 +101,7 @@ impl StudioState {
 
     /// The side panel's tab. A 3D map has no tiles, so its Tiles tab reads as the Inspector,
     /// and a 2D map opened after it has its own tab back.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn shown_context(&self) -> SimpleTab {
         self.context_in(document_space(&self.doc))
     }

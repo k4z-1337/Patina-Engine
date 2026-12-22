@@ -4,8 +4,8 @@
 use engine_core::World;
 use engine_mesh::{AuthoredCamera3d, AuthoredMesh3d, Camera3d, Light3d, UNIT_VEC3_TOLERANCE};
 use engine_scene::{
-    ComponentDescriptor, ComponentRegistry, EntityRecord, PrefabRegistry, SceneDocument,
-    SceneEntityId, UndoStack,
+    ComponentDescriptor, ComponentRegistry, EntityRecord, PrefabDocument, PrefabRegistry,
+    SceneDocument, SceneEntityId, UndoStack,
     command_bus::SceneEdit,
     document::Space,
     registry::{self, FieldDetail, FieldRefusal},
@@ -345,4 +345,32 @@ fn a_broken_component_takes_no_value_that_is_wrong_on_its_own() {
             .unwrap();
         assert_eq!(doc.entity(ID).unwrap().components[component][field], right);
     }
+}
+
+/// Nor does a new object of a prefab whose component is already broken.
+#[test]
+fn a_new_object_takes_no_value_that_is_wrong_on_its_own() {
+    let registry = ComponentRegistry::with_engine_defaults();
+    let mut prefabs = PrefabRegistry::new();
+    prefabs.register(
+        PrefabDocument::new_3d("prop.lamp", "Lamp", "Props")
+            .with_component(LIGHT, json!({"intensity": -1.0})),
+    );
+    let mut doc = SceneDocument::new_3d("Yard");
+    let start = doc.clone();
+    let mut history = UndoStack::new();
+    let spawn = |alpha: f64| {
+        let edit = json!({"op": "entity.spawn", "prefab": "prop.lamp", "position": [0, 0, 0],
+            "components": {LIGHT: {"color": [1.0, 1.0, 1.0, alpha]}}});
+        serde_json::from_value::<SceneEdit>(edit).unwrap()
+    };
+    let error = spawn(0.5)
+        .execute(&mut history, &mut doc, &registry, &prefabs, None)
+        .unwrap_err();
+    let refused = error.field_refusal().expect("a typed refusal");
+    assert_eq!(refused.detail.code(), "color_alpha_not_opaque");
+    assert_eq!((&doc, history.undo_len()), (&start, 0));
+    spawn(1.0)
+        .execute(&mut history, &mut doc, &registry, &prefabs, None)
+        .unwrap();
 }

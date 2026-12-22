@@ -3138,9 +3138,11 @@ pub(crate) fn number_box<N: egui::emath::Numeric>(
             m.interested_in_focus(id, ui.layer_id());
             m.has_focus(id)
         });
-    let number = ui.add(set(
-        egui::DragValue::new(value).max_decimals(NUMBER_DECIMALS)
-    ));
+    let mut drag = egui::DragValue::new(value);
+    if !N::INTEGRAL {
+        drag = drag.max_decimals(NUMBER_DECIMALS);
+    }
+    let number = ui.add(set(drag));
     if number.lost_focus() && !typing {
         *value = was;
     }
