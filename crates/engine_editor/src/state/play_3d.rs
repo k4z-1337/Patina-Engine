@@ -41,6 +41,7 @@ impl StudioState {
             got: "a 3D map".to_owned(),
             message: "Studio in the browser cannot play a 3D map.".to_owned(),
             hint: "Open the project in Patina Studio for desktop to play it.",
+            cause: None,
         })
         .into())
     }

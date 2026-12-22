@@ -274,6 +274,7 @@ fn frame_refused(
         message: format!("The 3D game frame was not drawn: {got}."),
         got,
         hint,
+        cause: None,
     })
 }
 
@@ -1219,6 +1220,7 @@ impl PreviewRenderer3d {
                     got: format!("{}x{}", image.width, image.height),
                     message: "A texture of this model is larger than this GPU allows.".to_owned(),
                     hint: "Shrink the texture and export the `.glb` again.",
+                    cause: None,
                 }));
             }
         }
@@ -2141,6 +2143,7 @@ fn refused_frame(
             got: "an input this GPU could not use".to_owned(),
             message: "The 3D game frame was not drawn: one of its meshes is not ready.".to_owned(),
             hint: err.fix,
+            cause: None,
         });
     }
     let report = &mesh.report;

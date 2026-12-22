@@ -264,6 +264,12 @@ fn a_broken_component_names_its_entity() {
             "a number from -10000 to 10000",
         ),
         (
+            with("engine.mesh3d", Some(json!({"source":"box","sorce":"x"}))),
+            "unknown_field",
+            at("engine.mesh3d/sorce"),
+            "a field of engine.mesh3d",
+        ),
+        (
             with("engine.nothing", Some(json!({}))),
             "unknown_component",
             at("engine.nothing"),
@@ -291,6 +297,16 @@ fn a_broken_component_names_its_entity() {
         (refused.code, refused.entity, refused.got.as_str()),
         ("unknown_prefab", Some(MOVER), "gone")
     );
+    let mut flat = PrefabRegistry::new();
+    flat.register(PrefabDocument::new("gone", "A 2D prefab", "Props"));
+    let Some(SceneSdkError::Play3d(refused)) = prepare_in(&doc, &flat).err() else {
+        panic!("a 2D prefab played in a 3D map")
+    };
+    assert_eq!(
+        (refused.code, refused.entity),
+        ("prefab_space_mismatch", Some(MOVER))
+    );
+    assert_eq!(refused.path, format!("scene/entities/{}/prefab", MOVER.0));
 }
 
 /// Frames that come once a tick, each a little early or late, show one tick each.

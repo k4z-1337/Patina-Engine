@@ -73,8 +73,8 @@ impl Play3dWarning {
 
 /// Why a 3D map does not play, as every door gives it: Problems, Studio Play, `game_frame`,
 /// `debug_session` and export. Agents read [`Self::wire`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{code} at {path}: {message} {hint}")]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[error("{code} at {path}: {message}{}", self.advice())]
 pub struct Play3dRefusal {
     pub code: &'static str,
     pub path: String,
@@ -84,12 +84,23 @@ pub struct Play3dRefusal {
     pub got: String,
     pub message: String,
     pub hint: &'static str,
+    /// The typed refusal of the stored field this is about, with its detail and kind.
+    pub cause: Option<Box<FieldRefusal>>,
 }
 
 /// Boxed, so a `Result` that can carry one stays small.
 pub type Refused3d = Box<Play3dRefusal>;
 
 impl Play3dRefusal {
+    /// The hint, for a person. A field's own hint speaks of the `detail` agents get, and its
+    /// message already says what is wrong.
+    fn advice(&self) -> String {
+        match self.cause {
+            Some(_) => String::new(),
+            None => format!(" {}", self.hint),
+        }
+    }
+
     /// Standard refusal when no active, visible `engine.camera3d` exists in the 3D map.
     #[must_use]
     pub fn no_active_camera() -> Self {
@@ -102,6 +113,7 @@ impl Play3dRefusal {
             got: "none".to_owned(),
             message: "3D scene has no active, visible engine.camera3d.".to_owned(),
             hint: "Add an entity with engine.camera3d (active: true) and visible engine.visibility before starting 3D Play.",
+            cause: None,
         }
     }
 
@@ -124,27 +136,49 @@ impl Play3dRefusal {
             got: got.into(),
             message: message.into(),
             hint,
+            cause: None,
         })
     }
 
-    /// `error`, met while loading entity `id`, as a refusal that names it. A refusal that is
-    /// already whole, such as a prefab of the other space, is kept.
+    /// `error`, met while loading entity `id`, as a refusal that names it.
     pub(crate) fn loading(id: SceneEntityId, error: SceneSdkError) -> SceneSdkError {
         let message = error.to_string();
+        let mut cause = None;
         let (code, place, expected, got, hint) = match error {
-            SceneSdkError::FieldInvalid(refused) => {
+            SceneSdkError::FieldInvalid(mut refused) => {
                 // A motion's own checks already say whose they are.
                 let own = format!("entities[{}].", id.0);
-                let field = refused.field.strip_prefix(&own).unwrap_or(&refused.field);
-                let axis = refused.index.map(|k| format!("[{k}]")).unwrap_or_default();
-                (
-                    "scene_field_invalid",
-                    format!("/components/{}/{field}{axis}", refused.component),
-                    accepted(&refused),
-                    refused.got.to_string(),
-                    refused.detail.hint(),
-                )
+                if let Some(field) = refused.field.strip_prefix(&own) {
+                    refused.field = field.to_owned();
+                }
+                let mut place = format!("/components/{}", refused.component);
+                // A refusal of a whole component names no field.
+                if !refused.field.is_empty() {
+                    place = format!("{place}/{}", refused.field);
+                }
+                if let Some(axis) = refused.index {
+                    place = format!("{place}[{axis}]");
+                }
+                let hint = refused.detail.hint();
+                let (expected, got) = (accepted(&refused), refused.got.to_string());
+                cause = Some(refused);
+                ("scene_field_invalid", place, expected, got, hint)
             }
+            SceneSdkError::UnknownField { component, field } => (
+                "unknown_field",
+                format!("/components/{component}/{field}"),
+                format!("a field of {component}"),
+                field,
+                "Remove the field, or open the map in the Patina that wrote it.",
+            ),
+            // The entity's prefab is one for 2D maps.
+            SceneSdkError::Space(refused) => (
+                refused.code,
+                "/prefab".to_owned(),
+                refused.expected.to_owned(),
+                refused.got.to_string(),
+                refused.hint,
+            ),
             // The mesh component refuses a path outside the project itself.
             SceneSdkError::ValidationFailed {
                 component,
@@ -193,6 +227,7 @@ impl Play3dRefusal {
             got,
             message,
             hint,
+            cause,
         }))
     }
 
@@ -207,6 +242,7 @@ impl Play3dRefusal {
             got: "none".to_owned(),
             message: "This entity has a motion but no place to start from.".to_owned(),
             hint: "Add engine.transform to the entity, or remove engine.linear_motion3d.",
+            cause: None,
         }))
     }
 
@@ -224,6 +260,7 @@ impl Play3dRefusal {
             expected: error.expected,
             got: error.got,
             hint: error.hint,
+            cause: None,
         })
     }
 
@@ -261,6 +298,7 @@ impl Play3dRefusal {
             got: error.got.clone(),
             message: error.to_string(),
             hint: error.hint,
+            cause: None,
         })
     }
 
@@ -301,6 +339,7 @@ pub fn mesh_requests_3d<'a>(
                     got: err.to_string(),
                     message: err.to_string(),
                     hint: "Set engine.mesh3d.tint to finite [r, g, b, 1.0] values in 0.0..=1.0.",
+                    cause: None,
                 })
             })?;
             let source = match mesh.source {
@@ -844,7 +883,7 @@ fn accepted(refused: &FieldRefusal) -> String {
             (None, Some(max)) => format!("a number of at most {max}"),
             (None, None) => "a number".to_owned(),
         },
-        detail => format!("a value without the fault {}", detail.code()),
+        _ => format!("a value {} takes", refused.component),
     }
 }
 

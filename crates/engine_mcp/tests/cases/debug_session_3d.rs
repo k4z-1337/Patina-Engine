@@ -384,28 +384,65 @@ fn a_3d_session_starts_what_play_starts() {
     assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 0);
 }
 
-/// A component that cannot start is refused by its own code, entity and field.
+/// A component that cannot start is refused by its own code, entity and field, and a typed
+/// refusal keeps the detail its hint speaks of.
 #[test]
 fn a_3d_start_names_the_broken_component() {
     let data = tempfile::tempdir().unwrap();
-    for (place, code, field) in [
-        (None, "missing_transform", ""),
+    let camera = "engine.camera3d";
+    for (id, component, value, code, field, detail) in [
+        (3, PLACE, None, "missing_transform", "", None),
         (
+            3,
+            PLACE,
             Some(json!({"xy":[0.0, 0.5],"z":99999.0})),
             "scene_field_invalid",
             "/z",
+            Some("out_of_range"),
+        ),
+        (
+            1,
+            camera,
+            Some(json!({"msaa_samples":3})),
+            "scene_field_invalid",
+            "/msaa_samples",
+            Some("not_one_of"),
+        ),
+        (
+            3,
+            "engine.collider2d",
+            Some(json!({})),
+            "scene_field_invalid",
+            "",
+            Some("space_unsupported"),
+        ),
+        (
+            1,
+            camera,
+            Some(json!({"lens":1})),
+            "unknown_field",
+            "/lens",
+            None,
         ),
     ] {
         let mut doc = yard();
-        let components = &mut doc.entities.get_mut(&SceneEntityId(3)).unwrap().components;
-        components.remove(PLACE);
-        components.extend(place.map(|value| (PLACE.to_owned(), value)));
+        let components = &mut doc.entities.get_mut(&SceneEntityId(id)).unwrap().components;
+        components.remove(component);
+        components.extend(value.map(|value| (component.to_owned(), value)));
         let dir = project(&doc);
         let mut c = debugger(dir.path(), data.path(), &[]);
-        let path = format!("scene/entities/3/components/{PLACE}{field}");
+        let path = format!("scene/entities/{id}/components/{component}{field}");
         let error = refused(&mut c, json!({"op":"start"}), code, &path);
-        assert_eq!(error["entity"], "3", "{error}");
+        assert_eq!(error["entity"], id.to_string(), "{error}");
         assert_eq!(error["mutated"], false, "{error}");
+        assert_eq!(error["detail"]["code"].as_str(), detail, "{error}");
+        if detail.is_some() {
+            assert_eq!(error["component"], component, "{error}");
+        }
+        if detail == Some("not_one_of") {
+            assert!(error["detail"]["allowed"].is_array(), "{error}");
+            assert_eq!(error["got"], 3, "{error}");
+        }
     }
 }
 
