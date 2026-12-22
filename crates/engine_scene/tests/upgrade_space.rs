@@ -820,7 +820,7 @@ fn new_3d_documents_have_pinned_bytes() {
 /// Hosts resolve every scene as 2D until the 3D components exist, so opening, playing and
 /// registering a 3D document is refused rather than read wrongly. Reading and saving are not.
 #[test]
-fn a_3d_document_opens_for_editing_but_is_not_instantiated() {
+fn a_3d_document_opens_and_starts_only_where_3d_is_built_in() {
     let scene = SceneDocument::new_3d("Sky");
     let prefab = PrefabDocument::new_3d("lamp", "Lamp", "Props");
     let got = json!("3d");
