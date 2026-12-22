@@ -58,6 +58,12 @@ impl ProjectFileHost for Files {
     ) -> Vec<String> {
         Vec::new()
     }
+    fn prefab_registry(&mut self) -> Option<&mut engine_scene::PrefabRegistry> {
+        None
+    }
+    fn held_prefab_users(&self, _id: &str) -> Vec<String> {
+        Vec::new()
+    }
     fn reload_prefabs(&mut self) {}
     fn refused(&mut self, _banner: String) {}
     fn created_script(&mut self, _rel: &str, _source: &str, _wrote_disk: bool) {}

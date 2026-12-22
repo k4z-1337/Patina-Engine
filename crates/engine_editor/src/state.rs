@@ -1240,6 +1240,8 @@ impl MapTabState {
 #[derive(Debug, PartialEq)]
 struct RecoveryStamp {
     copy: PathBuf,
+    /// The open map's space, which the copy must share.
+    space: Space,
     kind: std::fs::FileType,
     len: u64,
     modified: Option<std::time::SystemTime>,
@@ -1248,7 +1250,7 @@ struct RecoveryStamp {
 
 #[cfg(not(target_family = "wasm"))]
 impl RecoveryStamp {
-    fn of(copy: PathBuf, meta: &std::fs::Metadata) -> Self {
+    fn of(copy: PathBuf, space: Space, meta: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::MetadataExt;
@@ -1258,6 +1260,7 @@ impl RecoveryStamp {
         let file = None;
         Self {
             copy,
+            space,
             kind: meta.file_type(),
             len: meta.len(),
             modified: meta.modified().ok(),
@@ -5196,8 +5199,12 @@ impl StudioState {
             return None;
         }
         let copy = engine_scene::document::autosave_path_for(&self.scene_path);
+        let space = match self.doc.space() {
+            Ok(space) => space,
+            Err(err) => return Some(Err(self.recovery_refusal(&err))),
+        };
         let stamp = match std::fs::symlink_metadata(&copy) {
-            Ok(meta) => Some(RecoveryStamp::of(copy, &meta)),
+            Ok(meta) => Some(RecoveryStamp::of(copy, space, &meta)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
             // Not cached: the read refuses this at once, before opening anything.
             Err(_) => None,
@@ -5207,7 +5214,7 @@ impl StudioState {
         {
             return Some(judged.clone());
         }
-        let judged = engine_scene::document::map_recovery_offer(&self.scene_path)?
+        let judged = engine_scene::document::map_recovery_offer(&self.scene_path, space)?
             .map_err(|err| self.recovery_refusal(&err));
         if let Some(stamp) = stamp {
             *self.recovery_offer.borrow_mut() = Some((stamp, judged.clone()));
@@ -5236,11 +5243,16 @@ impl StudioState {
     #[cfg(not(target_family = "wasm"))]
     fn read_recovery(&mut self) -> Result<(SceneDocument, String), SceneSdkError> {
         // Bounded, and only a regular file: never a folder, a symlink or a FIFO.
-        engine_scene::document::recover_map_with_digest(&self.scene_path).inspect_err(|err| {
-            let message = self.recovery_refusal(err);
-            self.last_error_banner = Some(message.clone());
-            self.log(LogLevel::Error, message);
-        })
+        self.doc
+            .space()
+            .and_then(|space| {
+                engine_scene::document::recover_map_with_digest(&self.scene_path, space)
+            })
+            .inspect_err(|err| {
+                let message = self.recovery_refusal(err);
+                self.last_error_banner = Some(message.clone());
+                self.log(LogLevel::Error, message);
+            })
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -5575,6 +5587,8 @@ impl StudioState {
     }
 
     fn checked_play_projection(&self) -> Result<GridProjection, SceneSdkError> {
+        // Before anything is switched, compiled or logged for Play.
+        self.doc.require_2d()?;
         let projection = self.doc.game_projection()?;
         #[cfg(not(target_family = "wasm"))]
         if projection == GridProjection::Isometric2to1 {
@@ -9241,6 +9255,43 @@ end
         Ok(norm)
     }
 
+    /// Where Files' **+ New** puts a prefab called `name`.
+    pub fn new_prefab_path(&self, name: &str) -> Result<String, SceneSdkError> {
+        #[cfg(not(target_family = "wasm"))]
+        return engine_scene::file_ops::prefabs::named(self, name);
+        #[cfg(target_family = "wasm")]
+        Err(SceneSdkError::Io(format!(
+            "`{name}` needs a project folder, which only the desktop Studio opens."
+        )))
+    }
+
+    /// Creates a prefab for maps in `space` and opens it: Files' **+ New** prefab, and the same
+    /// operation as MCP's `project_file_edit` `create` with a `.prefab.json` path
+    /// ([`engine_scene::file_ops::prefabs`]). Undo File Action takes it back.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn create_project_prefab(
+        &mut self,
+        rel_path: &str,
+        space: Space,
+    ) -> Result<String, SceneSdkError> {
+        let _generation = self.active_project_read()?;
+        let made = engine_scene::file_ops::prefabs::create(self, rel_path, space, false)?;
+        self.last_error_banner = None;
+        self.log(LogLevel::Info, format!("Created prefab `{}`.", made.path));
+        self.open_project_file(&made.path);
+        Ok(made.path)
+    }
+
+    /// The browser Studio has no project folder to write a prefab in.
+    #[cfg(target_family = "wasm")]
+    pub fn create_project_prefab(
+        &mut self,
+        rel_path: &str,
+        _space: Space,
+    ) -> Result<String, SceneSdkError> {
+        self.new_prefab_path(rel_path)
+    }
+
     /// The built-in library's **Copy to project**: a new script from `template` in
     /// `behaviors/`, under the template's own name or the first free one after it, opened.
     pub fn copy_built_in_behavior(
@@ -9996,6 +10047,28 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
         let only: Option<Vec<&str>> =
             restrict.map(|only| only.iter().map(|p| p.prefab.as_str()).collect());
         self.prefab_drafts.point_script(old, new, only.as_deref())
+    }
+
+    fn prefab_registry(&mut self) -> Option<&mut PrefabRegistry> {
+        Some(&mut self.prefabs)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn held_prefab_users(&self, id: &str) -> Vec<String> {
+        std::iter::once((self.current_map_path(), &self.doc))
+            .chain(
+                self.parked_maps
+                    .iter()
+                    .map(|(path, map)| (path.clone(), &map.doc)),
+            )
+            .filter(|(_, doc)| engine_scene::file_ops::prefabs::uses_prefab(doc, id))
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn held_prefab_users(&self, _id: &str) -> Vec<String> {
+        Vec::new()
     }
 
     fn reload_prefabs(&mut self) {
@@ -11149,6 +11222,35 @@ mod play_snapshot_tests {
             path.push(at);
         }
         path
+    }
+
+    /// Play cannot draw a 3D map yet. It says so before it switches the view, compiles a
+    /// script or marks anything changed, and its button's preview says the same.
+    #[test]
+    fn play_refuses_a_3d_map_and_changes_nothing() {
+        let mut studio = StudioState::new_with_sample();
+        studio.doc = engine_scene::starter::maps::blank_3d("Yard", &studio.registry).unwrap();
+        studio.view.camera.projection = GridProjection::Isometric2to1;
+        let seen = |s: &StudioState| {
+            (
+                s.doc.clone(),
+                s.undo.revision(),
+                s.undo.is_dirty(),
+                s.view.camera.projection,
+                s.scripts.surface,
+                s.console.len(),
+            )
+        };
+        let before = seen(&studio);
+        let refusals = [studio.preview_start_play(), studio.start_play().map(drop)];
+        for refused in refusals {
+            let Err(SceneSdkError::Space(refused)) = refused else {
+                panic!("{refused:?}");
+            };
+            assert_eq!(refused.code, "scene_space_unsupported");
+        }
+        assert!(studio.pie.is_none());
+        assert!(before == seen(&studio));
     }
 
     /// An agent's edits during Play change the map, not the game being played (ADR-0014 (i)):

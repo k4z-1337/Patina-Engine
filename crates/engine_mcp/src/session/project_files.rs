@@ -5,7 +5,8 @@ use super::{Session, ToolResult, arguments, failure};
 use crate::embed::LentFiles;
 mod maps;
 use engine_scene::SceneSdkError;
-use engine_scene::file_ops::{self, ProjectFileHost};
+use engine_scene::document::Space;
+use engine_scene::file_ops::{self, ProjectFileHost, prefabs};
 use engine_scene::map_creation::MapCreation;
 use engine_scene::project_files::FileUndoRecord;
 use engine_scene::project_files::{
@@ -59,6 +60,8 @@ struct Edit {
     folder: Option<String>,
     /// `create`'s starting template: a `behavior_templates` id from `project_files`.
     template: Option<String>,
+    /// The space maps must have to place the prefab `create` makes; 2D when absent.
+    space: Option<Space>,
 }
 
 impl Edit {
@@ -85,6 +88,7 @@ impl Edit {
             new_name: None,
             folder: None,
             template: None,
+            space: None,
         })
     }
 
@@ -107,8 +111,32 @@ fn behavior_templates() -> Vec<Value> {
         .collect()
 }
 
+/// Whether `a` creates a prefab, by the ending of its path.
+fn creates_prefab(a: &Edit) -> bool {
+    matches!(a.op, Op::Create)
+        && a.path
+            .as_deref()
+            .is_some_and(|p| p.trim().to_ascii_lowercase().ends_with(prefabs::SUFFIX))
+}
+
 /// The template `create` starts from: `template` (Talking character when absent).
 fn template_for(a: &Edit) -> Result<engine_script::cards::BehaviorTemplateKind, Value> {
+    if a.space.is_some() && !creates_prefab(a) {
+        return Err(failure(
+            "invalid_arguments",
+            "Only new_scene and creating a prefab choose a space.",
+            "space",
+            "Leave space out, or create a prefab with a path that ends in .prefab.json.",
+        ));
+    }
+    if a.template.is_some() && creates_prefab(a) {
+        return Err(failure(
+            "invalid_arguments",
+            "A new prefab starts with a name and a transform, not from a template.",
+            "template",
+            "Leave template out, then add components with prefab_edit.",
+        ));
+    }
     if a.template.is_some() && !matches!(a.op, Op::Create) {
         return Err(failure(
             "invalid_arguments",
@@ -398,6 +426,18 @@ impl ProjectFileHost for Session {
     }
 
     // The files' problems were reported when the session opened.
+    fn prefab_registry(&mut self) -> Option<&mut engine_scene::PrefabRegistry> {
+        Some(&mut self.prefabs)
+    }
+
+    fn held_prefab_users(&self, id: &str) -> Vec<String> {
+        file_ops::prefabs::uses_prefab(&self.doc, id)
+            .then(|| self.active_map())
+            .into_iter()
+            .chain(self.retained_prefab_user(id))
+            .collect()
+    }
+
     fn reload_prefabs(&mut self) {
         let _ = self.prefabs.load_project_prefabs(&self.root);
     }
@@ -892,6 +932,16 @@ fn file_action<H: ProjectFileHost + ?Sized>(
     let template = template_for(a)?;
     Ok(match a.op {
         Op::Map(ref command) => maps::create(host, command, a.dry_run)?,
+        Op::Create if creates_prefab(a) => {
+            let path = required(a.path.as_ref(), "path")?;
+            let space = a.space.unwrap_or(Space::TwoD);
+            let made =
+                prefabs::create(host, path, space, a.dry_run).map_err(|e| refusal(&e, "path"))?;
+            (
+                "Create prefab",
+                json!({"path": made.path, "prefab_id": made.prefab_id, "space": space}),
+            )
+        }
         Op::Create => {
             let path = required(a.path.as_ref(), "path")?;
             let norm = file_ops::new_script_path(path).map_err(|e| refusal(&e, "path"))?;
@@ -1031,6 +1081,12 @@ impl ProjectFileHost for AgentFiles<'_> {
         restrict: Option<&[engine_scene::project_files::PrefabReferences]>,
     ) -> Vec<String> {
         self.inner.relocated_prefabs(old, new, restrict)
+    }
+    fn prefab_registry(&mut self) -> Option<&mut engine_scene::PrefabRegistry> {
+        self.inner.prefab_registry()
+    }
+    fn held_prefab_users(&self, id: &str) -> Vec<String> {
+        self.inner.held_prefab_users(id)
     }
     fn reload_prefabs(&mut self) {
         self.inner.reload_prefabs();

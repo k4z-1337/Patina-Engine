@@ -40,6 +40,8 @@ use serde_json::Value;
 
 #[cfg(not(target_family = "wasm"))]
 pub mod maps;
+#[cfg(not(target_family = "wasm"))]
+pub mod prefabs;
 
 /// Largest map or prefab file a script rename reads to re-point its references, in bytes: the
 /// size MCP opens a scene at, and the size prefabs are loaded at. A policy limit; a larger file
@@ -130,6 +132,10 @@ pub trait ProjectFileHost {
         new: &str,
         restrict: Option<&[PrefabReferences]>,
     ) -> Vec<String>;
+    /// The prefabs the host's maps are made from.
+    fn prefab_registry(&mut self) -> Option<&mut PrefabRegistry>;
+    /// Every map the host holds in memory with an entity made from prefab `id`.
+    fn held_prefab_users(&self, id: &str) -> Vec<String>;
     /// Prefab files were rewritten on disk: load the project's prefabs again, so instances
     /// resolve what the files now say.
     fn reload_prefabs(&mut self);
@@ -1647,6 +1653,11 @@ pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>,
             .entries
             .get(new_rel)
             .map_or(ProjectItemKind::Folder, |e| e.kind),
+        Some(FileUndoRecord::Created { rel_path, .. }) => host
+            .files()
+            .entries
+            .get(rel_path)
+            .map_or(ProjectItemKind::Script, |e| e.kind),
         _ => ProjectItemKind::Script,
     };
     let undone = undo_record(host);
@@ -1654,6 +1665,46 @@ pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>,
         rescan_prefabs(host, kind);
     }
     undone
+}
+
+/// Whether undoing the creation of `rel_path`, written as `source`, would lose anything. Undo
+/// removes only what was created: a script or prefab edited since (in the host or on disk) is
+/// the user's work, and stays.
+fn check_created<H: ProjectFileHost + ?Sized>(
+    host: &mut H,
+    rel_path: &str,
+    wrote_disk: bool,
+    source: &str,
+) -> Result<(), SceneSdkError> {
+    #[cfg(not(target_family = "wasm"))]
+    if rel_path.ends_with(prefabs::SUFFIX) {
+        return prefabs::check_undo(host, rel_path, source);
+    }
+    let kept = |why: &str| {
+        Err(SceneSdkError::Io(format!(
+            "Not undoing the creation of `{rel_path}`: {why}. Move it to Trash instead."
+        )))
+    };
+    if host
+        .script_source(rel_path)
+        .is_some_and(|open| open != source)
+    {
+        return kept("it has been edited");
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if wrote_disk && let Some(root) = host.files().project_root.as_ref() {
+        let full = crate::project_path::confined_join(root, rel_path).map_err(SceneSdkError::Io)?;
+        match std::fs::read(&full) {
+            Ok(bytes) if bytes != source.as_bytes() => return kept("the file changed on disk"),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(SceneSdkError::Io(e.to_string()));
+            }
+            _ => {}
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    let _ = wrote_disk;
+    Ok(())
 }
 
 fn undo_record<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>, SceneSdkError> {
@@ -1685,40 +1736,19 @@ fn undo_record<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<Strin
             wrote_disk,
             source,
         } => {
-            // Undo removes only the untouched template: a script edited since (in Studio or on
-            // disk) is the user's work, and stays.
-            let edited = host
-                .script_source(&rel_path)
-                .is_some_and(|open| open != source);
+            let removed = check_created(host, &rel_path, wrote_disk, &source);
             #[cfg(not(target_family = "wasm"))]
-            let removed = if edited {
-                Err(SceneSdkError::Io(format!(
-                    "Not undoing the creation of `{rel_path}`: it has been edited. Move it to Trash instead."
-                )))
-            } else if wrote_disk && let Some(root) = host.files().project_root.clone() {
-                crate::project_path::confined_join(&root, &rel_path)
+            let removed = removed.and_then(|()| match host.files().project_root.clone() {
+                Some(root) if wrote_disk => crate::project_path::confined_join(&root, &rel_path)
                     .map_err(SceneSdkError::Io)
-                    .and_then(|full| match std::fs::read(&full) {
-                        Ok(bytes) if bytes != source.as_bytes() => Err(SceneSdkError::Io(format!(
-                            "Not undoing the creation of `{rel_path}`: the file changed on disk. Move it to Trash instead."
-                        ))),
-                        Ok(_) => {
-                            std::fs::remove_file(&full).map_err(|e| SceneSdkError::Io(e.to_string()))
+                    .and_then(|full| match std::fs::remove_file(&full) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                            Err(SceneSdkError::Io(e.to_string()))
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                        Err(e) => Err(SceneSdkError::Io(e.to_string())),
-                    })
-            } else {
-                Ok(())
-            };
-            #[cfg(target_family = "wasm")]
-            let removed: Result<(), SceneSdkError> = if edited {
-                Err(SceneSdkError::Io(format!(
-                    "Not undoing the creation of `{rel_path}`: it has been edited."
-                )))
-            } else {
-                Ok(())
-            };
+                        _ => Ok(()),
+                    }),
+                _ => Ok(()),
+            });
             if let Err(error) = removed {
                 host.refused(error.to_string());
                 host.files_mut()
@@ -1732,6 +1762,16 @@ fn undo_record<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<Strin
             }
             host.removed(&rel_path);
             host.files_mut().entries.remove(&rel_path);
+            #[cfg(not(target_family = "wasm"))]
+            if rel_path.ends_with(prefabs::SUFFIX) {
+                if let Some(drafts) = host.prefab_drafts() {
+                    drafts.close(&rel_path);
+                }
+                // A scan only adds prefabs, and one with no file must not be placed.
+                if let Some(prefabs) = host.prefab_registry() {
+                    prefabs.forget_project_prefab(&rel_path);
+                }
+            }
             Ok(Some(format!("Undo create `{rel_path}`")))
         }
         FileUndoRecord::RenamedOrMoved {
@@ -2072,6 +2112,12 @@ mod tests {
             _new: &str,
             _restrict: Option<&[PrefabReferences]>,
         ) -> Vec<String> {
+            Vec::new()
+        }
+        fn prefab_registry(&mut self) -> Option<&mut PrefabRegistry> {
+            None
+        }
+        fn held_prefab_users(&self, _id: &str) -> Vec<String> {
             Vec::new()
         }
         fn reload_prefabs(&mut self) {}

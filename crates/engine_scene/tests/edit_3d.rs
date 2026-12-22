@@ -635,3 +635,89 @@ fn validation_judges_a_3d_scene_as_3d() {
         ]
     );
 }
+
+/// What New Scene makes in 3D, the same from Studio and MCP and on every target.
+#[cfg(feature = "mesh3d")]
+#[test]
+fn a_new_3d_map_holds_a_camera_a_light_and_a_box() {
+    let registry = ComponentRegistry::with_engine_defaults();
+    let doc = engine_scene::starter::maps::blank_3d(" Yard ", &registry).unwrap();
+    assert_eq!(doc.name, "Yard");
+    assert_eq!(doc.space().unwrap(), Space::ThreeD);
+    let made: Vec<_> = doc
+        .entities
+        .values()
+        .map(|e| {
+            let all = e
+                .resolve_components_in(Space::ThreeD, &registry, &PrefabRegistry::new())
+                .unwrap();
+            (
+                all["engine.name"]["value"].as_str().unwrap().to_owned(),
+                all[TRANSFORM]["xy"].clone(),
+                all[TRANSFORM]["z"].clone(),
+                e.components.keys().cloned().collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let entity = |name: &str, x: f64, y: f64, z: f64, component: &str| {
+        let mut components = vec![component.to_owned(), "engine.name".into(), TRANSFORM.into()];
+        components.sort();
+        (name.to_owned(), json!([x, y]), json!(z), components)
+    };
+    assert_eq!(
+        made,
+        [
+            entity("Camera", 0.0, 1.5, 5.0, "engine.camera3d"),
+            entity("Light", 2.5, 4.0, 2.0, "engine.light3d"),
+            entity("Box", 0.0, 0.5, 0.0, "engine.mesh3d"),
+        ]
+    );
+    assert_eq!(
+        validate_scene(
+            &doc,
+            &registry,
+            &PrefabRegistry::new(),
+            &[&StarterSceneValidator]
+        ),
+        []
+    );
+    let text = doc.to_json_pretty().unwrap();
+    assert_eq!(SceneDocument::from_json(&text).unwrap(), doc);
+    assert_eq!(
+        engine_core::digest::sha256_hex(text.as_bytes()),
+        "65c3aa2276f8fe6513b0024e188ad04664b68c9a9b3b7f4d145c6c1a3ef6644f",
+        "{text}"
+    );
+}
+
+/// A recovery copy never changes the open map's space, whoever read it.
+#[test]
+fn a_map_is_recovered_only_from_a_copy_of_its_own_space() {
+    for (open, copy, code) in [
+        (Space::ThreeD, Space::TwoD, Some("scene_space_mismatch")),
+        (Space::TwoD, Space::ThreeD, Some("scene_space_unsupported")),
+        (Space::ThreeD, Space::ThreeD, None),
+        (Space::TwoD, Space::TwoD, None),
+    ] {
+        let mut map = Map::new(open);
+        let mut recovered = Map::new(copy).doc;
+        recovered.name = "Recovered".into();
+        let before = map.doc.clone();
+        let done = map.history.execute(
+            &mut map.doc,
+            &map.registry,
+            &map.prefabs,
+            engine_scene::RecoverMapCommand::new(recovered),
+        );
+        match (done, code) {
+            (Ok(()), None) => assert_eq!(map.doc.name, "Recovered"),
+            (Err(engine_scene::SceneSdkError::Space(refused)), Some(code)) => {
+                assert_eq!(refused.code, code);
+                assert_eq!(refused.path, "/properties/space");
+                assert_eq!(map.doc, before);
+                assert!(map.history.next_undo_id().is_none());
+            }
+            other => panic!("{open} from {copy}: {other:?}"),
+        }
+    }
+}

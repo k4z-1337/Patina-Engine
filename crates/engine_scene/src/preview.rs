@@ -4,7 +4,7 @@ use engine_core::{App, AppConfig, JobCancelToken, World};
 use std::collections::{BTreeMap, BTreeSet};
 use web_time::Instant;
 
-use crate::document::{InstantiatedScene, PrefabRegistry, SceneDocument, SceneEntityId, Space};
+use crate::document::{InstantiatedScene, PrefabRegistry, SceneDocument, SceneEntityId};
 use crate::registry::{ComponentRegistry, SceneSdkError};
 
 /// Isolated Play-In-Editor (PIE) runtime forked from an authoring `SceneDocument` (`S4`).
@@ -603,7 +603,7 @@ impl SceneValidator for BuiltInSceneValidator {
         // Bodies and hinges judged together, as the solver stands them. They are 2D: one in a 3D
         // scene is refused above.
         #[cfg(feature = "dynamic-physics")]
-        let dynamics = if space == Space::TwoD {
+        let dynamics = if space == crate::document::Space::TwoD {
             crate::dynamics::findings(doc, registry, prefabs)
         } else {
             Vec::new()

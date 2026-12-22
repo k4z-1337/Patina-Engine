@@ -1,7 +1,11 @@
 //! New Scene, starter templates and their project-relative map names.
 
 use super::templates;
-use crate::{ComponentRegistry, EditorCommand, PlaceEntityCommand, PrefabRegistry, SceneDocument};
+use crate::document::Space;
+use crate::{
+    ComponentRegistry, EditorCommand, PlaceEntityCommand, PrefabRegistry, SceneDocument,
+    SceneSdkError,
+};
 
 /// A new or imported map's file stem. Each non-ASCII-alphanumeric character becomes one underscore.
 pub fn map_slug(name: &str) -> String {
@@ -47,6 +51,42 @@ pub fn blank(
     let mut spawn = PlaceEntityCommand::from_prefab("player.spawn", [0.0, 0.0]);
     let _ = spawn.apply(&mut doc, registry, prefabs);
     doc
+}
+
+/// Build the 3D map New Scene starts from: a camera looking at a 1 m box that stands on the
+/// ground, and a light. Studio and MCP both create this one.
+///
+/// # Errors
+/// When `registry` lacks the 3D components (the `mesh3d` feature).
+pub fn blank_3d(name: &str, registry: &ComponentRegistry) -> Result<SceneDocument, SceneSdkError> {
+    let mut doc = SceneDocument::new_3d(scene_name(name));
+    let light = serde_json::json!({"direction": [0.48, 0.8, 0.36]});
+    for (label, component, position, set) in [
+        ("Camera", "engine.camera3d", [0.0, 1.5, 5.0], None),
+        ("Light", "engine.light3d", [2.5, 4.0, 2.0], Some(light)),
+        ("Box", "engine.mesh3d", [0.0, 0.5, 0.0], None),
+    ] {
+        let mut stored = registry
+            .get(component)
+            .map_or_else(|| serde_json::json!({}), |d| d.default_for(Space::ThreeD));
+        if let (Some(stored), Some(serde_json::Value::Object(set))) = (stored.as_object_mut(), set)
+        {
+            stored.extend(set);
+        }
+        let components = [
+            (
+                "engine.name".to_owned(),
+                serde_json::json!({"value": label}),
+            ),
+            (component.to_owned(), stored),
+        ];
+        PlaceEntityCommand::custom(label, position, components.into()).apply(
+            &mut doc,
+            registry,
+            &PrefabRegistry::new(),
+        )?;
+    }
+    Ok(doc)
 }
 
 /// Refuse any occupied leaf, including a directory or broken symlink. The caller resolves

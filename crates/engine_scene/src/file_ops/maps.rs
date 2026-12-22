@@ -30,7 +30,7 @@ pub struct MapFileIssue {
     pub hint: &'static str,
 }
 
-fn issue(
+pub(super) fn issue(
     code: &'static str,
     path: &str,
     expected: impl Into<String>,
@@ -81,7 +81,7 @@ fn incomplete(rel: &str, cause: impl std::fmt::Display, failures: String) -> Sce
     )
 }
 
-fn project(host: &(impl ProjectFileHost + ?Sized)) -> Result<&Path, SceneSdkError> {
+pub(super) fn project(host: &(impl ProjectFileHost + ?Sized)) -> Result<&Path, SceneSdkError> {
     host.files().project_root.as_deref().ok_or_else(|| {
         issue(
             "file_operation_refused",
@@ -95,7 +95,12 @@ fn project(host: &(impl ProjectFileHost + ?Sized)) -> Result<&Path, SceneSdkErro
 
 // Refuse links even within the project. Two names for one folder must not bypass
 // the open-document checks or redirect an undo to a different folder.
-fn path(root: &Path, rel: &str, suffix: &str, new_map: bool) -> Result<PathBuf, SceneSdkError> {
+pub(super) fn path(
+    root: &Path,
+    rel: &str,
+    suffix: &str,
+    new_map: bool,
+) -> Result<PathBuf, SceneSdkError> {
     let outside = |reason: String| {
         issue(
             "path_outside_project",
@@ -168,7 +173,7 @@ pub fn read_ldtk(root: &Path, rel: &str) -> Result<String, SceneSdkError> {
     })
 }
 
-fn no_recovery(target: &Path, rel: &str) -> Result<(), SceneSdkError> {
+pub(super) fn no_recovery(target: &Path, rel: &str) -> Result<(), SceneSdkError> {
     let recovery = format!("{rel}{}", engine_upgrade::RECOVERY_COPY_SUFFIX);
     match fs::symlink_metadata(autosave_path_for(target)) {
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
@@ -183,7 +188,7 @@ fn no_recovery(target: &Path, rel: &str) -> Result<(), SceneSdkError> {
     }
 }
 
-fn check_held(
+pub(super) fn check_held(
     host: &(impl ProjectFileHost + ?Sized),
     root: &Path,
     rel: &str,
@@ -368,11 +373,10 @@ pub fn create_with_report(
 }
 
 fn owned_path(root: &Path, rel: &str) -> Result<PathBuf, SceneSdkError> {
-    let suffix = if rel.ends_with(".pscript") {
-        ".pscript"
-    } else {
-        ".scene.json"
-    };
+    let suffix = [".pscript", super::prefabs::SUFFIX]
+        .into_iter()
+        .find(|suffix| rel.ends_with(suffix))
+        .unwrap_or(".scene.json");
     let full = path(root, rel, suffix, false)?;
     no_recovery(&full, rel)?;
     Ok(full)
@@ -401,7 +405,7 @@ fn prune_folders(root: &Path, folders: &mut Vec<CreatedFolder>) {
     }
 }
 
-fn write_new(
+pub(super) fn write_new(
     root: &Path,
     rel: &str,
     text: &str,
@@ -527,13 +531,22 @@ fn verify(
     Ok(())
 }
 
-/// Check a pending map creation without consuming the action or changing disk.
+/// Check that undoing the last action, when it made a file, would lose nothing, without
+/// consuming the action or changing disk.
 pub fn check_undo(host: &mut (impl ProjectFileHost + ?Sized)) -> Result<(), SceneSdkError> {
-    let Some(FileUndoRecord::CreatedMap {
-        rel_path, files, ..
-    }) = host.files().file_undo_stack.last()
-    else {
-        return Ok(());
+    let (rel_path, files) = match host.files().file_undo_stack.last() {
+        Some(FileUndoRecord::CreatedMap {
+            rel_path, files, ..
+        }) => (rel_path, files),
+        Some(FileUndoRecord::Created {
+            rel_path,
+            wrote_disk,
+            source,
+        }) => {
+            let (rel, wrote_disk, source) = (rel_path.clone(), *wrote_disk, source.clone());
+            return super::check_created(host, &rel, wrote_disk, &source);
+        }
+        _ => return Ok(()),
     };
     verify(host, files)?;
     // A companion may have acquired new users since creation. Reuse the

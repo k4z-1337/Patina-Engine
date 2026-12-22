@@ -470,6 +470,28 @@ impl SceneDocument {
         Owner::Scene.require_2d(self.space()?)
     }
 
+    /// Refuses a scene that cannot stand in for an open one in `space`, as its crash-recovery
+    /// copy does: a scene never changes space. A 3D one is refused in 2D as
+    /// [`Self::require_2d`] refuses it, and a 2D one in 3D with `scene_space_mismatch`.
+    ///
+    /// # Errors
+    /// For a scene of the other space, or as [`Self::space`].
+    pub fn require_space(&self, space: Space) -> Result<(), SceneSdkError> {
+        if space == Space::TwoD {
+            return self.require_2d();
+        }
+        if self.space()? == space {
+            return Ok(());
+        }
+        Err(SceneSdkError::Space(Box::new(SpaceRefusal {
+            code: "scene_space_mismatch",
+            path: Owner::Scene.path().into(),
+            expected: "\"3d\"",
+            got: Value::from("2d"),
+            hint: "This is a 2D map, and the open one is 3D. A map's space is chosen when it is created. Open the 2D map on its own instead.",
+        })))
+    }
+
     /// The schema version a content fingerprint records for this scene. Version 4 only added
     /// the space, and a 2D scene plays as its version 3 equivalent did, so fingerprints taken
     /// before it still match. A 3D scene, or any other version, records its own.

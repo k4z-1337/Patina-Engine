@@ -8,6 +8,7 @@ use egui::{
     ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, WidgetInfo, vec2,
 };
 
+use engine_scene::document::Space;
 use engine_scene::viewport::studio::{FileFocus, StudioPatch};
 
 use crate::project_files::{
@@ -221,6 +222,11 @@ fn new_behavior_input_id() -> Id {
     Id::unique("patina_files_new_behavior_input")
 }
 
+/// The new prefab card's name box.
+fn new_prefab_input_id() -> Id {
+    Id::unique("patina_files_new_prefab_input")
+}
+
 /// The new behavior card's library name box.
 fn library_input_id() -> Id {
     Id::unique("patina_files_new_library_input")
@@ -249,6 +255,10 @@ fn open_file_dialog(ctx: &egui::Context, studio: &mut StudioState, dialog: Pendi
             // The first thing to do is name it.
             ctx.memory_mut(|m| m.request_focus(new_behavior_input_id()));
             Some(new_behavior_input_id())
+        }
+        PendingFileDialog::NewPrefab { .. } => {
+            ctx.memory_mut(|m| m.request_focus(new_prefab_input_id()));
+            Some(new_prefab_input_id())
         }
     };
     if let Some(id) = input {
@@ -299,6 +309,9 @@ pub fn draw_files_panel_contents(
                 template,
                 place,
             }) => draw_new_behavior(ui, studio, name, template, place),
+            Some(PendingFileDialog::NewPrefab { name, space }) => {
+                draw_new_prefab(ui, studio, name, space);
+            }
             Some(dialog) => draw_file_confirmation(ui, studio, dialog),
             None => {}
         }
@@ -548,14 +561,27 @@ fn file_toolbar(ui: &mut Ui, studio: &StudioState, action: &mut Option<FileInten
                             *action = Some(new_behavior(BehaviorPlace::NewLibrary(String::new())));
                             ui.close();
                         }
+                        if ui
+                            .button("New prefab…")
+                            .on_hover_text("An object to set up once and place in maps as often as you like")
+                            .clicked()
+                        {
+                            // For the kind of map that is open, unless changed in the card.
+                            let space = studio.doc.space().unwrap_or(Space::TwoD);
+                            *action = Some(FileIntent::Dialog(PendingFileDialog::NewPrefab {
+                                name: String::new(),
+                                space,
+                            }));
+                            ui.close();
+                        }
                     },
                 )
                 .response;
             create.widget_info(|| {
-                WidgetInfo::labeled(Role::Button, true, "Create a behavior or library")
+                WidgetInfo::labeled(Role::Button, true, "Create a behavior, library or prefab")
             });
             paint_focus_ring(ui, &create, studio.theme);
-            create.on_hover_text("New behavior or library");
+            create.on_hover_text("New behavior, library or prefab");
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 // Keep this count in the fixed-height heading. Inserting a
                 // row on the first edit moves every file and can start a
@@ -856,7 +882,9 @@ fn draw_file_confirmation(ui: &mut Ui, studio: &mut StudioState, mut dialog: Pen
                 PendingFileDialog::Rename { old_rel, .. } => (old_rel, "Rename"),
                 PendingFileDialog::Move { old_rel, .. } => (old_rel, "Move"),
                 PendingFileDialog::ConfirmTrash { rel_path, .. } => (rel_path, "Move to Trash"),
-                PendingFileDialog::NewBehavior { .. } => return,
+                PendingFileDialog::NewBehavior { .. } | PendingFileDialog::NewPrefab { .. } => {
+                    return;
+                }
             };
             let destructive = matches!(dialog, PendingFileDialog::ConfirmTrash { .. });
             let title = if destructive {
@@ -901,7 +929,9 @@ fn draw_file_confirmation(ui: &mut Ui, studio: &mut StudioState, mut dialog: Pen
                             );
                         });
                 }
-                PendingFileDialog::ConfirmTrash { .. } | PendingFileDialog::NewBehavior { .. } => {}
+                PendingFileDialog::ConfirmTrash { .. }
+                | PendingFileDialog::NewBehavior { .. }
+                | PendingFileDialog::NewPrefab { .. } => {}
             }
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().button_padding.x = 6.;
@@ -925,7 +955,9 @@ fn draw_file_confirmation(ui: &mut Ui, studio: &mut StudioState, mut dialog: Pen
                 PendingFileDialog::ConfirmTrash { rel_path, .. } => {
                     studio.trash_project_file(rel_path).is_ok()
                 }
-                PendingFileDialog::NewBehavior { .. } => false,
+                PendingFileDialog::NewBehavior { .. } | PendingFileDialog::NewPrefab { .. } => {
+                    false
+                }
             };
     if completed {
         studio.files.pending_file_dialog = None;
@@ -1048,13 +1080,11 @@ fn draw_new_behavior(
                         .size(12.)
                         .color(p.text_tertiary),
                 ),
-                Err(error) => {
-                    let words = match error {
-                        engine_scene::SceneSdkError::Io(words) => words.clone(),
-                        other => other.to_string(),
-                    };
-                    ui.label(RichText::new(words).size(12.).color(p.text_secondary))
-                }
+                Err(error) => ui.label(
+                    RichText::new(plain_words(error))
+                        .size(12.)
+                        .color(p.text_secondary),
+                ),
             };
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().button_padding.x = 6.;
@@ -1088,6 +1118,79 @@ fn draw_new_behavior(
             template,
             place,
         });
+    }
+}
+
+/// The **+ New** prefab card: its name and the maps it is for, made with the same command as
+/// MCP's `project_file_edit` `create`.
+fn draw_new_prefab(ui: &mut Ui, studio: &mut StudioState, mut name: String, mut space: Space) {
+    let p = palette_for(studio.theme);
+    let mut confirm = false;
+    let mut cancel = false;
+    let shown = studio.new_prefab_path(&name);
+    Frame::NONE
+        .fill(p.bg_raised)
+        .corner_radius(5.)
+        .inner_margin(Margin::symmetric(7, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(semibold("New prefab", 14.).color(p.text_primary));
+            confirm |= edit_file_target(
+                ui,
+                new_prefab_input_id(),
+                &mut name,
+                "Prefab name, for example Old lamp",
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("For").size(13.).color(p.text_secondary));
+                ui.radio_value(&mut space, Space::TwoD, "2D maps");
+                ui.radio_value(&mut space, Space::ThreeD, "3D maps");
+            });
+            ui.label(
+                RichText::new("This cannot be changed later.")
+                    .size(12.)
+                    .color(p.text_secondary),
+            );
+            match &shown {
+                Ok(path) => ui.label(
+                    RichText::new(format!("Creates {path}"))
+                        .size(12.)
+                        .color(p.text_tertiary),
+                ),
+                Err(error) => ui.label(
+                    RichText::new(plain_words(error))
+                        .size(12.)
+                        .color(p.text_secondary),
+                ),
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().button_padding.x = 6.;
+                confirm |= ui
+                    .add_enabled(
+                        shown.is_ok(),
+                        egui::Button::new(RichText::new("Create").size(13.).color(p.accent_text)),
+                    )
+                    .clicked();
+                cancel = ui.button(RichText::new("Cancel").size(13.)).clicked();
+            });
+        });
+    // From what the box holds now: a key typed with Enter in one frame counts.
+    let created = confirm
+        && match studio
+            .new_prefab_path(&name)
+            .and_then(|path| studio.create_project_prefab(&path, space))
+        {
+            Ok(_) => true,
+            Err(error) => {
+                report(studio, &error);
+                false
+            }
+        };
+    if cancel || created {
+        studio.files.pending_file_dialog = None;
+        studio.files.request_tree_focus = cancel;
+    } else {
+        studio.files.pending_file_dialog = Some(PendingFileDialog::NewPrefab { name, space });
     }
 }
 
@@ -2888,11 +2991,14 @@ fn built_in_behaviors(ui: &mut Ui, studio: &mut StudioState) {
 /// Shows why a create was refused, unless the refusal already said so.
 fn report(studio: &mut StudioState, error: &engine_scene::SceneSdkError) {
     if studio.last_error_banner.is_none() {
-        let words = match error {
-            engine_scene::SceneSdkError::Io(words) => words.clone(),
-            other => other.to_string(),
-        };
-        studio.last_error_banner = Some(words);
+        studio.last_error_banner = Some(plain_words(error));
+    }
+}
+
+fn plain_words(error: &engine_scene::SceneSdkError) -> String {
+    match error {
+        engine_scene::SceneSdkError::Io(words) => words.clone(),
+        other => other.to_string(),
     }
 }
 

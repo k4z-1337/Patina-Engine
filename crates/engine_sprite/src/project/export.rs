@@ -3,7 +3,7 @@
 //! from any OS.
 mod issue;
 mod projection;
-pub use projection::check_projection;
+pub use projection::{check_projection, check_space};
 pub(crate) mod tile_filters;
 use super::{SpriteDocument, files};
 pub use issue::{ExportFieldRefusal, ExportIssue};
