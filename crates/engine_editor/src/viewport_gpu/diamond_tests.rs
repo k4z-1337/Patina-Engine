@@ -30,7 +30,7 @@ fn effect(
 ) -> engine_scene::SceneEntityId {
     let id = studio.doc.next_placement_id().unwrap();
     engine_scene::command_bus::SceneEdit::SpawnEntity {
-        position,
+        position: position.into(),
         name: None,
         prefab: None,
         components: std::collections::BTreeMap::from([(component.to_owned(), values)]),

@@ -3,6 +3,7 @@ use engine_scene::{
     ComponentRegistry, ConflictPath, PrefabRegistry, SceneDocument, SceneEntityId, SceneSdkError,
     UndoStack,
     command_bus::{SceneEdit, SceneTransaction, TransactionError},
+    document::Space,
     drafts::UnsavedDraft,
     registry::FieldDetail,
     tier::Tier,
@@ -175,17 +176,34 @@ fn at_axis(value: &Value, index: Option<u32>) -> Value {
 
 /// For a refused `entity.spawn` whose component data a field check refused: the path of that
 /// field in the edit the agent sent (`components.<component>.<field>`, or `position` for the
-/// transform position it sets), with `[k]` for an axis, and the raw JSON there.
+/// transform position it sets, whose third axis is the transform's `z` in a 3D scene), with
+/// `[k]` for an axis, and the raw JSON there.
 fn spawn_refusal(
     edit: &SceneEdit,
     source: &SceneSdkError,
     sent: &Value,
 ) -> Option<(String, Value)> {
-    let SceneEdit::SpawnEntity { .. } = edit else {
+    let SceneEdit::SpawnEntity { position, .. } = edit else {
         return None;
     };
     let at = source.field_location()?;
-    let (mut path, value) = if at.component == "engine.transform" && at.field == "xy" {
+    // Sent beside the position, in the components.
+    let twice = source
+        .field_refusal()
+        .is_some_and(|r| matches!(r.detail, FieldDetail::DuplicatePosition));
+    let mut index = at.index;
+    let from_position = at.component == engine_scene::commands::SPAWN_OP
+        || (at.component == "engine.transform"
+            && !twice
+            && match at.field {
+                "xy" => true,
+                "z" if position.space() == Space::ThreeD => {
+                    index = Some(2);
+                    true
+                }
+                _ => false,
+            });
+    let (mut path, value) = if from_position {
         ("position".to_owned(), &sent["position"])
     } else if at.field.is_empty() {
         // A refusal of the whole component.
@@ -199,10 +217,22 @@ fn spawn_refusal(
             &sent["components"][at.component][at.field],
         )
     };
-    if let Some(k) = at.index {
+    if let Some(k) = index {
         path.push_str(&format!("[{k}]"));
     }
-    Some((path, at_axis(value, at.index)))
+    Some((path, at_axis(value, index)))
+}
+
+/// The refusal of edit `index`, whose op edits what the map's space does not have
+/// ([`SceneEdit::check_space`]).
+fn op_refused(index: u32, source: &SceneSdkError) -> Value {
+    let path = format!("edits[{index}].op");
+    let mut error = failure("invalid_edit", source, &path, "");
+    error["index"] = json!(index);
+    if let Some(refusal) = source.field_refusal() {
+        field_invalid(&mut error, refusal, path, refusal.got.clone());
+    }
+    error
 }
 
 /// For a refused `entities.move` or `entities.delete`: the field the agent sent that the refusal is about
@@ -228,6 +258,16 @@ fn group_refusal(
                 "an entity of the open map",
             ))
         }
+        // As many numbers as the map's space has axes.
+        SceneSdkError::FieldInvalid(refusal)
+            if refusal.component == op && refusal.field == "delta" =>
+        {
+            Some((
+                refusal.field.clone(),
+                json!(delta),
+                "one number for each axis of the map's space",
+            ))
+        }
         // A moved position past the f32 range, or the entity's own stored data refused by a
         // field's typed check: the entity's place in the list (the axis is the refusal's index).
         SceneSdkError::FieldInvalid(refusal) if refusal.component == op => {
@@ -251,7 +291,11 @@ fn group_refusal(
             component, field, ..
         } if component == op => {
             if field == "delta" {
-                return Some((field.clone(), json!(delta), "two finite numbers"));
+                let expected = match delta.map(engine_scene::Coords::space) {
+                    Some(Space::ThreeD) => "three finite numbers",
+                    _ => "two finite numbers",
+                };
+                return Some((field.clone(), json!(delta), expected));
             }
             if field == "entities" {
                 let listed = entities
@@ -2213,6 +2257,18 @@ impl Session {
                 };
             }
         }
+        // Before an edit's files or layers are looked at.
+        let space = self.doc.space().map_err(|e| {
+            failure(
+                "invalid_scene",
+                e,
+                "scene",
+                "Restore the scene's space from a known good copy.",
+            )
+        })?;
+        if let Err((index, source)) = SceneEdit::check_spaces(&a.edits, space) {
+            return Err(op_refused(index, &source));
+        }
         for (i, edit) in a.edits.iter().enumerate() {
             let valid = match edit {
                 SceneEdit::PlaceSprite { sprite, .. } => {
@@ -2329,7 +2385,7 @@ impl Session {
                 error["index"] = json!(index);
                 let i = usize::try_from(index).expect("bounded batch");
                 if let SceneSdkError::Space(refused) = &source {
-                    // A placed prefab that is not a 2D one: the prefab file's own refusal.
+                    // A placed prefab made for the other space: the prefab file's own refusal.
                     error["path"] = json!(format!("edits[{i}].prefab"));
                     error["detail"] = json!({"code": refused.code, "path": refused.path});
                     error["expected"] = json!(refused.expected);
@@ -2382,7 +2438,7 @@ impl Session {
                         SceneSdkError::ValidationFailed { .. } => self
                             .registry
                             .get(component)
-                            .and_then(|c| c.effective_field(engine_scene::document::Space::TwoD, field))
+                            .and_then(|c| c.effective_field(space, field))
                             .is_some_and(|(_, kind)| kind != engine_scene::FieldKind::Quat),
                         _ => false,
                     }

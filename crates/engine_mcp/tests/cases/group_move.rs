@@ -84,6 +84,32 @@ fn an_agent_moves_a_group_as_studio_does() {
             "{refused}"
         );
     }
+    // A third number is a 3D scene's: refused where it was sent, in a preview too.
+    for (edit, field, got) in [
+        (
+            json!({"op":"entities.move","entities":[ids[0]],"delta":[0.0,0.0,1.0]}),
+            "delta",
+            json!([0.0, 0.0, 1.0]),
+        ),
+        (
+            json!({"op":"entity.spawn","position":[1.0,2.0,3.0]}),
+            "position",
+            json!([1.0, 2.0, 3.0]),
+        ),
+    ] {
+        for dry_run in [true, false] {
+            let refused = tx(&mut c, json!([edit]), dry_run, false);
+            assert_eq!(
+                (&refused["path"], &refused["got"], &refused["detail"]),
+                (
+                    &json!(format!("edits[0].{field}")),
+                    &got,
+                    &json!({"code":"position_arity","space":"2d","count":2})
+                ),
+                "{refused}"
+            );
+        }
+    }
     // A zero move is refused for the same reasons, never accepted unchecked.
     let zero = tx(
         &mut c,

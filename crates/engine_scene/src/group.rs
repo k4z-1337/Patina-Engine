@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 
 use crate::commands::EditorCommand;
+use crate::coords::{Coords, TRANSFORM, axes, position_fields};
 use crate::document::{EntityRecord, PrefabRegistry, SceneDocument, SceneEntityId, Space};
 use crate::registry::{ComponentRegistry, FieldDetail, FieldKind, FieldRefusal, SceneSdkError};
 
@@ -12,29 +13,33 @@ use crate::registry::{ComponentRegistry, FieldDetail, FieldKind, FieldRefusal, S
 /// Their `field` is the edit's field at fault: `entities`, `entities[k]` (the `k`th listed
 /// entity, whose own data the move cannot keep valid) or `delta`. A moved position past the
 /// `f32` range is a [`SceneSdkError::FieldInvalid`] `non_finite` on `entities[k]`, its axis the
-/// index. An entity whose own data a field's typed check refuses (a stored position already
+/// index; a delta with the wrong number of axes for the scene is one on `delta`. An entity whose own data a field's typed check refuses (a stored position already
 /// past the `f32` range) is a `FieldInvalid` on `entities[k]` with that check's detail and the
 /// stored field's refusal as its `cause`, in the words the legacy refusal gave.
 pub const MOVE_OP: &str = "entities.move";
 
-/// Moves every listed entity by `delta`, as one undo entry: each one's effective transform
-/// position (its own, or its prefab's) plus `delta`, written to the entity. Consecutive moves
+/// Moves every listed entity by `delta`, `[x, y]` in a 2D scene and `[x, y, z]` in a 3D one, as
+/// one undo entry: each one's effective transform position (its own, or its prefab's) plus
+/// `delta`, written to the entity. Consecutive moves
 /// in one drag gesture merge into a single entry.
 pub struct MoveEntitiesCommand {
     ids: Vec<SceneEntityId>,
-    delta: [f32; 2],
+    delta: Coords,
     gesture: Option<u64>,
+    /// The scene's space, read by the first apply.
+    space: Space,
     /// Filled by the first apply; empty until then.
     before: Vec<EntityRecord>,
     after: Vec<EntityRecord>,
 }
 
 impl MoveEntitiesCommand {
-    pub fn new(ids: Vec<SceneEntityId>, delta: [f32; 2], gesture: Option<u64>) -> Self {
+    pub fn new(ids: Vec<SceneEntityId>, delta: impl Into<Coords>, gesture: Option<u64>) -> Self {
         Self {
             ids,
-            delta,
+            delta: delta.into(),
             gesture,
+            space: Space::TwoD,
             before: Vec::new(),
             after: Vec::new(),
         }
@@ -72,17 +77,23 @@ impl MoveEntitiesCommand {
         if self.ids.is_empty() {
             return Err(Self::refuse("list at least one entity".into()));
         }
-        if !self.delta.iter().all(|d| d.is_finite()) {
+        let space = doc.space()?;
+        self.delta.check_arity(space, MOVE_OP, "delta")?;
+        let delta = self.delta.as_slice();
+        if !delta.iter().all(|d| d.is_finite()) {
             return Err(SceneSdkError::ValidationFailed {
                 component: MOVE_OP.into(),
                 field: "delta".into(),
-                reason: "the delta must be two finite numbers".into(),
+                reason: match space {
+                    Space::TwoD => "the delta must be two finite numbers".into(),
+                    Space::ThreeD => "the delta must be three finite numbers".into(),
+                },
             });
         }
         let mut seen = BTreeSet::new();
         let transform = registry
-            .get("engine.transform")
-            .ok_or_else(|| SceneSdkError::UnknownComponent("engine.transform".into()))?;
+            .get(TRANSFORM)
+            .ok_or_else(|| SceneSdkError::UnknownComponent(TRANSFORM.into()))?;
         let mut before = Vec::with_capacity(self.ids.len());
         let mut after = Vec::with_capacity(self.ids.len());
         for (k, &id) in self.ids.iter().enumerate() {
@@ -101,7 +112,10 @@ impl MoveEntitiesCommand {
                     SceneSdkError::FieldInvalid(Box::new(FieldRefusal {
                         component: MOVE_OP.into(),
                         field: format!("entities[{k}]"),
-                        index: cause.index,
+                        // The Z of a 3D position is a field of its own: the third axis here.
+                        index: cause.index.or_else(|| {
+                            (space == Space::ThreeD && cause.field == "z").then_some(2)
+                        }),
                         kind: cause.kind,
                         detail: cause.detail,
                         got: json!(id.0.to_string()),
@@ -115,55 +129,64 @@ impl MoveEntitiesCommand {
                 },
             };
             let resolved = record
-                .resolve_components(registry, prefabs)
+                .resolve_components_in(space, registry, prefabs)
                 .map_err(at_entity)?;
-            let [x, y] = xy(&resolved);
-            if !(x.is_finite() && y.is_finite()) {
+            let mut pos = position(&resolved);
+            if !pos[..axes(space)].iter().all(|p| p.is_finite()) {
                 // The stored position is past the f32 range already: its own refusal.
-                if let Some(stored) = resolved.get("engine.transform") {
-                    transform.validate_object(stored).map_err(at_entity)?;
+                if let Some(stored) = resolved.get(TRANSFORM) {
+                    transform
+                        .validate_object_in(space, stored)
+                        .map_err(at_entity)?;
                 }
             }
-            let pos = [x + self.delta[0], y + self.delta[1]];
+            for (p, d) in pos.iter_mut().zip(delta) {
+                *p += d;
+            }
             // A computed position past the f32 range: named by the entity's place in the list
             // and the axis (`non_finite`, raised only for computed values).
-            if let Some(axis) = pos.iter().position(|p| !p.is_finite()) {
+            if let Some(axis) = pos[..axes(space)].iter().position(|p| !p.is_finite()) {
                 return Err(SceneSdkError::FieldInvalid(Box::new(FieldRefusal {
                     component: MOVE_OP.into(),
                     field: format!("entities[{k}]"),
-                    index: Some(u32::try_from(axis).expect("axis of a 2D position")),
-                    kind: transform.field("xy").map_or(FieldKind::Vec2, |f| f.kind),
+                    index: Some(u32::try_from(axis).expect("one of three axes")),
+                    kind: transform
+                        .effective_field(space, "xy")
+                        .map_or(FieldKind::Vec2, |(_, kind)| kind),
                     detail: FieldDetail::NonFinite,
                     got: json!(id.0.to_string()),
                     cause: None,
                 })));
             }
-            // The refusal's cause shows the position the entity has, not the one computed.
-            let stored = resolved
-                .get("engine.transform")
-                .and_then(|tf| tf.get("xy"))
-                .cloned()
-                .unwrap_or_else(|| json!([x, y]));
-            transform
-                .check_set(
-                    Space::TwoD,
-                    "xy",
-                    record.components.get("engine.transform"),
-                    &stored,
-                )
-                .map_err(at_entity)?;
+            for &field in position_fields(space) {
+                // The refusal's cause shows the position the entity has, not the one computed.
+                let stored = resolved
+                    .get(TRANSFORM)
+                    .and_then(|tf| tf.get(field))
+                    .cloned()
+                    .or_else(|| transform.field(field).map(|spec| (spec.default_value)()))
+                    .unwrap_or_default();
+                transform
+                    .check_set(space, field, record.components.get(TRANSFORM), &stored)
+                    .map_err(at_entity)?;
+            }
             let mut edited = record.clone();
             let tf = edited
                 .components
-                .entry("engine.transform".into())
+                .entry(TRANSFORM.into())
                 .or_insert_with(|| json!({}));
             let fields = tf.as_object_mut().ok_or_else(|| {
                 at_entity(SceneSdkError::Io(
                     "its engine.transform is not an object".into(),
                 ))
             })?;
-            fields.insert("xy".into(), json!(pos));
-            transform.validate_object(tf).map_err(at_entity)?;
+            let [x, y, z] = pos;
+            match space {
+                Space::TwoD => Coords::Xy([x, y]),
+                Space::ThreeD => Coords::Xyz([x, y, z]),
+            }
+            .write(fields);
+            transform.validate_object_in(space, tf).map_err(at_entity)?;
             before.push(record.clone());
             after.push(edited);
         }
@@ -171,20 +194,19 @@ impl MoveEntitiesCommand {
     }
 }
 
-/// An entity's effective position (`engine.transform.xy`), `[0, 0]` when it has none.
-fn xy(resolved: &std::collections::BTreeMap<String, Value>) -> [f32; 2] {
-    let xy = resolved
-        .get("engine.transform")
-        .and_then(|v| v.get("xy"))
-        .and_then(Value::as_array);
+/// An entity's effective position (`engine.transform`'s `xy` and `z`), 0 on an axis it has none
+/// for. A 2D scene's `z` is its depth, which no move changes.
+fn position(resolved: &std::collections::BTreeMap<String, Value>) -> [f32; 3] {
+    let transform = resolved.get(TRANSFORM);
+    let xy = transform.and_then(|v| v.get("xy"));
     // Positions are authored as f32 and read back from JSON as f64; narrowing returns them.
     #[allow(clippy::cast_possible_truncation)]
-    let at = |i: usize| {
-        xy.and_then(|a| a.get(i))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0) as f32
-    };
-    [at(0), at(1)]
+    let number = |v: Option<&Value>| v.and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    [
+        number(xy.and_then(|xy| xy.get(0))),
+        number(xy.and_then(|xy| xy.get(1))),
+        number(transform.and_then(|v| v.get("z"))),
+    ]
 }
 
 /// Writes each entity's position as `from` holds it, and nothing else of the entity: exactly
@@ -197,7 +219,7 @@ fn put_positions(
     before: &[EntityRecord],
     from: &[EntityRecord],
 ) -> Result<(), SceneSdkError> {
-    const TRANSFORM: &str = "engine.transform";
+    let position = position_fields(doc.space()?);
     for b in before {
         let record = doc
             .entities
@@ -231,10 +253,12 @@ fn put_positions(
             .get_mut(TRANSFORM)
             .and_then(Value::as_object_mut)
         {
-            match source.and_then(|tf| tf.get("xy")) {
-                Some(xy) => fields.insert("xy".into(), xy.clone()),
-                None => fields.remove("xy"),
-            };
+            for &field in position {
+                match source.and_then(|tf| tf.get(field)) {
+                    Some(value) => fields.insert(field.into(), value.clone()),
+                    None => fields.remove(field),
+                };
+            }
         }
     }
     Ok(())
@@ -253,6 +277,7 @@ impl EditorCommand for MoveEntitiesCommand {
     ) -> Result<(), SceneSdkError> {
         if self.before.is_empty() {
             (self.before, self.after) = self.plan(doc, registry, prefabs)?;
+            self.space = doc.space()?;
         }
         put_positions(doc, &self.before, &self.after)
     }
@@ -270,11 +295,11 @@ impl EditorCommand for MoveEntitiesCommand {
     fn touched(&self) -> Vec<String> {
         self.before
             .iter()
-            .map(|r| {
-                if r.components.contains_key("engine.transform") {
-                    crate::history_path::field(r.id, "engine.transform", "xy")
+            .flat_map(|r| {
+                if r.components.contains_key(TRANSFORM) {
+                    position_paths(r.id, self.space)
                 } else {
-                    crate::history_path::component(r.id, "engine.transform")
+                    vec![crate::history_path::component(r.id, TRANSFORM)]
                 }
             })
             .collect()
@@ -295,6 +320,14 @@ impl EditorCommand for MoveEntitiesCommand {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+}
+
+/// The history paths of an entity's position in a scene in `space`.
+pub(crate) fn position_paths(id: SceneEntityId, space: Space) -> Vec<String> {
+    position_fields(space)
+        .iter()
+        .map(|field| crate::history_path::field(id, TRANSFORM, field))
+        .collect()
 }
 
 /// The op name group-delete refusals carry as their `component`; their `field` is `entities`.

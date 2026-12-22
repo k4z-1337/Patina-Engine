@@ -65,7 +65,7 @@ mod tests {
         let mut comps = BTreeMap::new();
         comps.insert(COMPONENT.to_owned(), json!({"settings": puppet}));
         let spawn = SceneEdit::SpawnEntity {
-            position: [120.0, 96.0],
+            position: [120.0, 96.0].into(),
             name: Some("LanternKeeper".into()),
             prefab: None,
             components: comps,
