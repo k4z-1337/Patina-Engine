@@ -19,6 +19,7 @@ mod prefab;
 mod progress;
 mod project;
 mod protocol;
+pub mod renderer3d;
 mod schema;
 mod script;
 mod session;

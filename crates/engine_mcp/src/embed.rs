@@ -191,6 +191,28 @@ pub fn studio_play_step_unavailable(got: &str) -> Value {
     })
 }
 
+/// Validated 3D screenshot capture parameters dispatched through [`LentFiles::capture_3d`].
+#[derive(Clone, Copy, Debug)]
+pub struct Capture3dCall<'a> {
+    pub size: [u32; 2],
+    pub crop: Option<[u32; 4]>,
+    pub glb: Option<&'a str>,
+    pub camera_patch: Option<engine_scene::viewport::Camera3dPatch>,
+}
+
+/// Structured refusal when no hardware/software 3D GPU renderer is available for `capture_3d`.
+pub fn capture_3d_unavailable(got: &str) -> Value {
+    json!({
+        "code": "capture_3d_unavailable",
+        "path": "capture_3d",
+        "mutated": false,
+        "message": "3D screenshot capture is unavailable in this session.",
+        "expected": "a usable hardware or software wgpu 3D renderer",
+        "got": got,
+        "hint": "Run Studio with a GPU or provide a usable Vulkan, Metal, Direct3D 12 or OpenGL adapter (e.g. Mesa lavapipe or llvmpipe)."
+    })
+}
+
 /// The Comments dock's Verify replay of a pin an agent's `debug_session` recorded
 /// (`isolated_preview_v1`): the same check `debug_pins` `verify_replay` runs, against `doc`,
 /// `registry` and `prefabs` (the map an agent attached to it would see) under `project_root`.
@@ -386,6 +408,23 @@ pub trait LentFiles {
     /// running `PlayRecorder` so live debug pins still replay.
     fn step_play(&mut self, _call: LivePlayStep<'_>) -> Result<Value, Value> {
         Err(studio_play_step_unavailable("host without Studio Play"))
+    }
+
+    /// Capture an offscreen M7 3D PNG screenshot of the hosted map's 3D Viewport Stage (or of a
+    /// project `.glb` asset when `call.glb` is set) using the host's live GPU renderer without
+    /// changing Studio's active tab, camera, selection, `renderer_3d_status`, undo history or
+    /// revision.
+    fn capture_3d(
+        &mut self,
+        _call: Capture3dCall<'_>,
+    ) -> Result<
+        (
+            crate::renderer3d::Capture3dRaw,
+            engine_scene::viewport::Camera3dState,
+        ),
+        Value,
+    > {
+        Err(capture_3d_unavailable("host without 3D capture"))
     }
 
     /// Return the original absolute spelling of a held target, including aliases.

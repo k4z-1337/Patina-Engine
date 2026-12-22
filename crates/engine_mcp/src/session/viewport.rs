@@ -2,14 +2,23 @@
 //! session cannot substitute a headless view for the one its lender displays.
 use super::{Disk, Session, ToolResult, decimal, failure};
 use crate::embed::{
-    LentFiles, LentLayers, LivePlayStep, MAX_PLAY_STEP_TICKS, TabReturn, ViewEdit,
+    Capture3dCall, LentFiles, LentLayers, LivePlayStep, MAX_GAME_FRAME_METADATA_BYTES,
+    MAX_GAME_FRAME_PNG_BYTES, MAX_PLAY_STEP_TICKS, TabReturn, ViewEdit, capture_3d_unavailable,
     studio_play_step_unavailable,
 };
+use crate::renderer3d::{
+    Capture3dRaw, DARK_CLEAR_RGBA8, DEFAULT_CAPTURE_3D_SIZE, MAX_CAPTURE_3D_DIM,
+    MIN_CAPTURE_3D_DIM, PreviewRenderer3d, PreviewSceneInputs3d, PreviewTarget3d,
+    apply_ephemeral_camera_3d_patch, frame_camera_for_glb, validate_project_glb_for_capture,
+};
+use base64::Engine as _;
 use engine_scene::{
     ComponentRegistry,
+    project_path::MAX_PROJECT_PATH_BYTES,
     tier::Tier,
     viewport::{
-        MAX_OPS, MAX_VIEW_LAYERS, ViewError, ViewStatus, ViewportOp, layers::COLLISION_LAYER,
+        Camera3dFrameTarget, Camera3dPatch, Camera3dState, MAX_OPS, MAX_VIEW_LAYERS, ViewError,
+        ViewStatus, ViewportOp, gizmo3d::frame_camera_3d_target, layers::COLLISION_LAYER,
     },
 };
 use glam::{DVec2, IVec2, Vec2};
@@ -85,6 +94,224 @@ fn direct_viewport_edit_requires_named_arguments() {
 #[serde(deny_unknown_fields)]
 struct Pick {
     pick: [f32; 2],
+}
+
+#[derive(Clone, Debug)]
+struct Capture3dArgs {
+    size: [u32; 2],
+    crop: Option<[u32; 4]>,
+    glb: Option<String>,
+    camera_patch: Option<Camera3dPatch>,
+}
+
+fn capture_error(
+    code: &str,
+    path: &str,
+    message: &str,
+    expected: impl Into<Value>,
+    got: impl Into<Value>,
+    hint: &str,
+) -> Value {
+    let mut err = failure(code, message, path, hint);
+    err["expected"] = expected.into();
+    err["got"] = got.into();
+    err["mutated"] = json!(false);
+    err
+}
+
+impl Capture3dArgs {
+    fn parse(args: &Value) -> Result<Self, Value> {
+        let Some(top) = args.as_object() else {
+            return Err(capture_error(
+                "invalid_arguments",
+                "arguments",
+                "Expected a JSON object for viewport arguments.",
+                "{\"capture_3d\": {...}} alone",
+                "non-object arguments",
+                "Send capture_3d alone with optional size, crop, glb and camera_3d.",
+            ));
+        };
+        if top.len() != 1 {
+            let mut keys: Vec<_> = top.keys().cloned().collect();
+            keys.sort();
+            return Err(capture_error(
+                "invalid_arguments",
+                "arguments",
+                "Send capture_3d alone without other viewport fields.",
+                "{\"capture_3d\": {...}} alone",
+                keys.join(", "),
+                "Send capture_3d alone without pick, play, ops or revision fields.",
+            ));
+        }
+        let Some(cap) = top.get("capture_3d").and_then(Value::as_object) else {
+            return Err(capture_error(
+                "invalid_arguments",
+                "capture_3d",
+                "Expected capture_3d to be a JSON object.",
+                "an object with optional size, crop, glb and camera_3d",
+                top.get("capture_3d").cloned().unwrap_or(Value::Null),
+                "Read tool_search or docs_search for viewport capture_3d options.",
+            ));
+        };
+        for key in cap.keys() {
+            if !matches!(key.as_str(), "size" | "crop" | "glb" | "camera_3d") {
+                return Err(capture_error(
+                    "invalid_arguments",
+                    &format!("capture_3d.{key}"),
+                    "Unknown field in viewport capture_3d object.",
+                    "an object with optional size, crop, glb and camera_3d",
+                    key.as_str(),
+                    "Read tool_search or docs_search for viewport capture_3d options.",
+                ));
+            }
+        }
+        let size = match cap.get("size") {
+            None => DEFAULT_CAPTURE_3D_SIZE,
+            Some(v) => {
+                let Some(arr) = v.as_array().filter(|a| a.len() == 2) else {
+                    return Err(capture_error(
+                        "invalid_arguments",
+                        "capture_3d.size",
+                        "size must be a two-integer [width, height] array.",
+                        format!(
+                            "[width, height] integers each in {MIN_CAPTURE_3D_DIM}..={MAX_CAPTURE_3D_DIM}"
+                        ),
+                        v.clone(),
+                        "Pass size as [width, height] in 64..=2048 (default [640, 360]).",
+                    ));
+                };
+                let mut out = [0_u32; 2];
+                for (i, item) in arr.iter().enumerate() {
+                    let Some(dim) = item
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|&n| (MIN_CAPTURE_3D_DIM..=MAX_CAPTURE_3D_DIM).contains(&n))
+                    else {
+                        return Err(capture_error(
+                            "invalid_arguments",
+                            &format!("capture_3d.size[{i}]"),
+                            "Each 3D capture dimension must be an integer in 64..=2048.",
+                            format!("an integer in {MIN_CAPTURE_3D_DIM}..={MAX_CAPTURE_3D_DIM}"),
+                            item.clone(),
+                            "Pass size as [width, height] with each edge in 64..=2048.",
+                        ));
+                    };
+                    out[i] = dim;
+                }
+                out
+            }
+        };
+        let crop = match cap.get("crop") {
+            None => None,
+            Some(v) => {
+                let Some(arr) = v.as_array().filter(|a| a.len() == 4) else {
+                    return Err(capture_error(
+                        "invalid_arguments",
+                        "capture_3d.crop",
+                        "crop must be a four-integer [x, y, width, height] array.",
+                        format!(
+                            "[x, y, width, height] non-empty rectangle inside [0, 0, {}, {}]",
+                            size[0], size[1]
+                        ),
+                        v.clone(),
+                        "Pass crop as [x, y, width, height] within capture_3d.size.",
+                    ));
+                };
+                let mut rect = [0_u32; 4];
+                for (i, item) in arr.iter().enumerate() {
+                    let Some(px) = item.as_u64().and_then(|n| u32::try_from(n).ok()) else {
+                        return Err(capture_error(
+                            "invalid_arguments",
+                            &format!("capture_3d.crop[{i}]"),
+                            "Crop coordinates must be non-negative u32 integers.",
+                            "a non-negative u32 integer",
+                            item.clone(),
+                            "Pass crop as [x, y, width, height] within capture_3d.size.",
+                        ));
+                    };
+                    rect[i] = px;
+                }
+                let [x, y, w, h] = rect;
+                if w == 0
+                    || h == 0
+                    || x.checked_add(w).is_none_or(|end| end > size[0])
+                    || y.checked_add(h).is_none_or(|end| end > size[1])
+                {
+                    return Err(capture_error(
+                        "invalid_arguments",
+                        "capture_3d.crop",
+                        "crop must describe a non-empty rectangle inside capture_3d.size.",
+                        format!(
+                            "width >= 1, height >= 1, x + width <= {} and y + height <= {}",
+                            size[0], size[1]
+                        ),
+                        v.clone(),
+                        "Keep crop width and height >= 1 and within the capture size.",
+                    ));
+                }
+                Some(rect)
+            }
+        };
+        let glb = match cap.get("glb") {
+            None => None,
+            Some(v) => {
+                let Some(s) = v.as_str() else {
+                    return Err(capture_error(
+                        "invalid_arguments",
+                        "capture_3d.glb",
+                        "glb must be a project-relative .glb path string.",
+                        "a non-empty string ending in .glb",
+                        v.clone(),
+                        "Pass a project-relative .glb path or omit glb to capture viewport_3d.",
+                    ));
+                };
+                let trimmed = s.trim();
+                if trimmed.is_empty() || trimmed.len() > MAX_PROJECT_PATH_BYTES {
+                    return Err(capture_error(
+                        "invalid_arguments",
+                        "capture_3d.glb",
+                        "glb must be a non-empty project-relative path within MAX_PROJECT_PATH_BYTES.",
+                        format!("1..={MAX_PROJECT_PATH_BYTES} UTF-8 bytes"),
+                        s,
+                        "Pass a valid project-relative .glb path inside the project.",
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+        };
+        let camera_patch = match cap.get("camera_3d") {
+            None => None,
+            Some(v) => {
+                if !v.is_object() {
+                    return Err(capture_error(
+                        "invalid_arguments",
+                        "capture_3d.camera_3d",
+                        "camera_3d must be a Camera3dPatch object.",
+                        "an object with optional focus_m, yaw_rad, pitch_rad, distance_m and frame_selection",
+                        v.clone(),
+                        "Follow camera_3d_schema from viewport {} or omit camera_3d.",
+                    ));
+                }
+                let patch = serde_json::from_value::<Camera3dPatch>(v.clone()).map_err(|e| {
+                    capture_error(
+                        "invalid_camera_3d",
+                        "capture_3d.camera_3d",
+                        &format!("Invalid capture_3d.camera_3d patch: {e}"),
+                        "fields matching camera_3d_schema",
+                        v.clone(),
+                        "Follow camera_3d_schema from viewport {} or omit camera_3d.",
+                    )
+                })?;
+                Some(patch)
+            }
+        };
+        Ok(Self {
+            size,
+            crop,
+            glb,
+            camera_patch,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -389,6 +616,10 @@ impl Session {
                 "Use Studio or a standalone session for projection commands.",
             )
         };
+        if args.get("capture_3d").is_some() {
+            let cap = Capture3dArgs::parse(&args)?;
+            return self.capture_viewport_3d(cap, files);
+        }
         let play = if args.get("play").is_some() {
             Some(PlayStepArgs::parse(&args)?)
         } else {
@@ -740,5 +971,192 @@ impl Session {
             }
         }
         Ok(result)
+    }
+
+    fn capture_viewport_3d(
+        &mut self,
+        cap: Capture3dArgs,
+        mut files: Option<&mut dyn LentFiles>,
+    ) -> ToolResult {
+        let history = files.as_ref().map_or(&self.history, |host| host.history());
+        let revision = history.revision();
+        let origin = history.origin();
+        let scene = self.scene_path();
+        let holds_display = files
+            .as_ref()
+            .is_some_and(|host| self.holds_display_map(*host));
+
+        let (raw, used_cam, renderer_3d_settings, view_rev): (
+            Capture3dRaw,
+            Camera3dState,
+            engine_scene::viewport::Renderer3dState,
+            u64,
+        ) = match (&mut self.disk, &mut files) {
+            (Disk::Baseline { viewport, .. }, None) => {
+                let projection = self.doc.game_projection().map_err(super::scene_error)?;
+                viewport.follow_game_projection(projection);
+                let status = viewport.status(Vec2::ZERO).map_err(refusal)?;
+                let used_cam = if let Some(rel_path) = cap.glb.as_deref() {
+                    let report =
+                        validate_project_glb_for_capture(&self.root, rel_path).map_err(|f| {
+                            capture_error(
+                                f.code,
+                                &f.path,
+                                &f.message,
+                                f.expected.as_ref(),
+                                f.got.as_ref(),
+                                f.hint,
+                            )
+                        })?;
+                    let base_cam = frame_camera_for_glb(&report);
+                    if let Some(patch) = cap.camera_patch {
+                        let frame_target = (patch.frame_selection == Some(true)).then(|| {
+                            report.scene_bounds.as_ref().map_or(
+                                Camera3dFrameTarget::DefaultPose,
+                                |b| Camera3dFrameTarget::Sphere {
+                                    center_m: [
+                                        f64::from(b.center_m[0]),
+                                        f64::from(b.center_m[1]),
+                                        f64::from(b.center_m[2]),
+                                    ],
+                                    radius_m: glam::DVec3::new(
+                                        f64::from(b.size_m[0]) * 0.5,
+                                        f64::from(b.size_m[1]) * 0.5,
+                                        f64::from(b.size_m[2]) * 0.5,
+                                    )
+                                    .length()
+                                    .max(0.4),
+                                },
+                            )
+                        });
+                        apply_ephemeral_camera_3d_patch(base_cam, patch, frame_target)?
+                    } else {
+                        base_cam
+                    }
+                } else if let Some(patch) = cap.camera_patch {
+                    let frame_target = (patch.frame_selection == Some(true)).then(|| {
+                        frame_camera_3d_target(&self.doc, &self.registry, &self.prefabs, &[])
+                    });
+                    apply_ephemeral_camera_3d_patch(status.camera_3d, patch, frame_target)?
+                } else {
+                    status.camera_3d
+                };
+
+                let root = self.root.clone();
+                let doc = &self.doc;
+                let registry = &self.registry;
+                let prefabs = &self.prefabs;
+                let settings = status.renderer_3d;
+                let size = cap.size;
+                let crop = cap.crop;
+                let glb_ref = cap.glb.as_deref();
+                let raw = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut preview = PreviewRenderer3d::open_offscreen(size[0], size[1])
+                        .map_err(|reason| capture_3d_unavailable(&reason))?;
+                    let target = match glb_ref {
+                        Some(rel_path) => PreviewTarget3d::GlbInspector { rel_path },
+                        None => PreviewTarget3d::ViewportStage {
+                            doc,
+                            registry,
+                            prefabs,
+                            selected: &[],
+                        },
+                    };
+                    let inputs = PreviewSceneInputs3d {
+                        project_root: &root,
+                        settings: &settings,
+                        lens: used_cam.into(),
+                        clear_rgba8: DARK_CLEAR_RGBA8,
+                        target,
+                    };
+                    preview.capture_scene_png(&inputs, size, crop).map_err(|f| {
+                        capture_error(f.code, f.path, &f.message, f.expected, f.got, f.hint)
+                    })
+                }))
+                .unwrap_or_else(|_| {
+                    Err(capture_error(
+                        "capture_3d_failed",
+                        "capture_3d",
+                        "Offscreen 3D renderer stopped during capture.",
+                        "a valid 3D screenshot PNG",
+                        "renderer panic during standalone capture_3d",
+                        "Check graphics driver availability and retry viewport capture_3d.",
+                    ))
+                })?;
+                (raw, used_cam, status.renderer_3d, status.revision)
+            }
+            (Disk::Lent { lent: false, .. }, Some(host)) if holds_display => {
+                let (view_rev, settings) = {
+                    let view = host.viewport(None).map_err(refusal)?;
+                    (view.status.revision, view.status.renderer_3d)
+                };
+                let (raw, used_cam) = host.capture_3d(Capture3dCall {
+                    size: cap.size,
+                    crop: cap.crop,
+                    glb: cap.glb.as_deref(),
+                    camera_patch: cap.camera_patch,
+                })?;
+                (raw, used_cam, settings, view_rev)
+            }
+            _ => return Err(capture_3d_unavailable("no shared display")),
+        };
+
+        let png_bytes = u64::try_from(raw.png.len()).unwrap_or(u64::MAX);
+        if png_bytes > MAX_GAME_FRAME_PNG_BYTES {
+            return Err(capture_error(
+                "capture_3d_too_large",
+                "capture_3d.image",
+                "Captured 3D PNG exceeds the 1 MiB MCP image limit.",
+                format!("at most {MAX_GAME_FRAME_PNG_BYTES} PNG bytes before base64"),
+                png_bytes,
+                "Request a smaller capture_3d.size or a narrower capture_3d.crop.",
+            ));
+        }
+
+        let pose = used_cam.pose();
+        let mut data = json!({
+            "scene": scene,
+            "origin": origin.to_string(),
+            "revision": revision.to_string(),
+            "view_revision": view_rev.to_string(),
+            "surface": if cap.glb.is_some() { "glb_inspector" } else { "viewport_3d" },
+            "glb": cap.glb,
+            "size": raw.size,
+            "crop": raw.crop,
+            "width": raw.crop[2],
+            "height": raw.crop[3],
+            "backend": raw.backend,
+            "adapter": raw.adapter,
+            "sha256": raw.sha256,
+            "pose_3d": {
+                "position_m": pose.position_m,
+                "rotation_xyzw": pose.rotation_xyzw,
+                "focus_m": used_cam.focus_m,
+                "yaw_rad": used_cam.yaw_rad,
+                "pitch_rad": used_cam.pitch_rad,
+                "distance_m": used_cam.distance_m,
+            },
+            "renderer_3d": renderer_3d_settings,
+            "renderer_3d_status": raw.status.wire(),
+        });
+
+        let meta_bytes = u64::try_from(data.to_string().len()).unwrap_or(u64::MAX);
+        if meta_bytes > MAX_GAME_FRAME_METADATA_BYTES {
+            return Err(capture_error(
+                "capture_3d_too_large",
+                "capture_3d",
+                "Captured 3D metadata exceeds the 64 KiB MCP metadata limit.",
+                format!("at most {MAX_GAME_FRAME_METADATA_BYTES} UTF-8 bytes"),
+                meta_bytes,
+                "Shorten scene/glb paths and retry.",
+            ));
+        }
+
+        data["image"] = json!({
+            "type": "image",
+            "mimeType": "image/png",
+            "data": base64::engine::general_purpose::STANDARD.encode(&raw.png),
+        });
+        Ok(data)
     }
 }

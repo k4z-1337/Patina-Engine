@@ -18,11 +18,13 @@ base64 = "0.22"
 getrandom = "0.2"
 png.workspace = true
 engine_core.workspace = true
+engine_assets.workspace = true
 engine_debug.workspace = true
 engine_destruction.workspace = true
 engine_destruction_2d = { workspace = true, features = ["ecs", "art-files"] }
 engine_ecs.workspace = true
 engine_mesh.workspace = true
+engine_render = { workspace = true, features = ["materials", "mesh3d"] }
 engine_sprite = { workspace = true, features = ["import-authoring", "animator", "sprite-import", "destruction", "dynamics", "sound-loop"] }
 engine_ui = { workspace = true, features=["accessibility"] }
 engine_ai = { workspace = true, features = ["town-example"] }
@@ -36,14 +38,15 @@ engine_session.workspace = true
 engine_save.workspace = true
 engine_script = { workspace = true, features = ["drafts"] }
 glam.workspace = true
+libm.workspace = true
+pollster.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+wgpu.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 egui.workspace = true
 tempfile = "3"
 engine_session.workspace = true
 engine_editor.workspace = true
-engine_render.workspace = true
 engine_sprite_import.workspace = true
-pollster.workspace = true

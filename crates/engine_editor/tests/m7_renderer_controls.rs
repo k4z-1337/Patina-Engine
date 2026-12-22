@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use egui::{Id, Pos2, Rect, vec2};
-use engine_editor::renderer3d_gpu::StudioRenderer3d;
+use engine_editor::renderer3d_gpu::{StudioRenderer3d, record_studio_renderer_3d_status};
 use engine_editor::renderer3d_ui::{
     Renderer3dUiState, apply_renderer3d_patch, draw_renderer3d_controls_contents,
 };
@@ -627,4 +627,1190 @@ fn studio_embedded_m7_gpu_renderer_executes_all_controls_and_reports_runtime_sta
     let wire = st_glb.wire();
     assert_eq!(wire["surface"], "glb_inspector");
     assert!(wire["shadow_atlas_bytes"].is_string());
+}
+
+fn build_colored_box_glb(
+    center: [f32; 3],
+    half: f32,
+    rgba: [f32; 4],
+    pad_spaces: usize,
+) -> Vec<u8> {
+    let [cx, cy, cz] = center;
+    let positions: [[f32; 3]; 8] = [
+        [cx - half, cy - half, cz + half],
+        [cx + half, cy - half, cz + half],
+        [cx + half, cy + half, cz + half],
+        [cx - half, cy + half, cz + half],
+        [cx - half, cy - half, cz - half],
+        [cx + half, cy - half, cz - half],
+        [cx + half, cy + half, cz - half],
+        [cx - half, cy + half, cz - half],
+    ];
+    let indices: [u16; 36] = [
+        0, 1, 2, 0, 2, 3, // +Z
+        1, 5, 6, 1, 6, 2, // +X
+        5, 4, 7, 5, 7, 6, // -Z
+        4, 0, 3, 4, 3, 7, // -X
+        3, 2, 6, 3, 6, 7, // +Y
+        4, 5, 1, 4, 1, 0, // -Y
+    ];
+    let mut bin = Vec::new();
+    for p in positions {
+        for c in p {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let pos_bytes = bin.len();
+    let idx_offset = bin.len();
+    for idx in indices {
+        bin.extend_from_slice(&idx.to_le_bytes());
+    }
+    let idx_bytes = bin.len() - idx_offset;
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+
+    let root = json!({
+        "asset": { "version": "2.0", "generator": "patina-m7-alignment-test" },
+        "scene": 0,
+        "scenes": [{ "nodes": [0] }],
+        "nodes": [{ "name": "MarkerCube", "mesh": 0 }],
+        "meshes": [{
+            "name": "MarkerCubeMesh",
+            "primitives": [{
+                "attributes": { "POSITION": 0 },
+                "indices": 1,
+                "material": 0
+            }]
+        }],
+        "materials": [{
+            "name": "MarkerCyan",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": rgba,
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.9
+            },
+            "emissiveFactor": [rgba[0] * 0.6, rgba[1] * 0.6, rgba[2] * 0.6]
+        }],
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": 0, "byteLength": pos_bytes },
+            { "buffer": 0, "byteOffset": idx_offset, "byteLength": idx_bytes }
+        ],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 8,
+                "type": "VEC3",
+                "min": [cx - half, cy - half, cz - half],
+                "max": [cx + half, cy + half, cz + half]
+            },
+            {
+                "bufferView": 1,
+                "componentType": 5123,
+                "count": 36,
+                "type": "SCALAR"
+            }
+        ]
+    });
+
+    let mut json_bytes = serde_json::to_vec(&root).unwrap();
+    json_bytes.extend(std::iter::repeat_n(b' ', pad_spaces * 4));
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(&0x4654_6C67_u32.to_le_bytes());
+    glb.extend_from_slice(&2_u32.to_le_bytes());
+    glb.extend_from_slice(&u32::try_from(total_len).unwrap().to_le_bytes());
+    glb.extend_from_slice(&u32::try_from(json_bytes.len()).unwrap().to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534A_u32.to_le_bytes());
+    glb.extend_from_slice(&json_bytes);
+    glb.extend_from_slice(&u32::try_from(bin.len()).unwrap().to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942_u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+    glb
+}
+
+fn cyan_centroid(rgba8: &[u8], width: u32, height: u32) -> Option<(f64, f64, u32)> {
+    let mut sum_x = 0.0_f64;
+    let mut sum_y = 0.0_f64;
+    let mut count = 0_u32;
+    let w_usize = usize::try_from(width).unwrap();
+    for y in 0..height {
+        let row = usize::try_from(y).unwrap() * w_usize;
+        for x in 0..width {
+            let idx = (row + usize::try_from(x).unwrap()) * 4;
+            let r = i32::from(rgba8[idx]);
+            let g = i32::from(rgba8[idx + 1]);
+            let b = i32::from(rgba8[idx + 2]);
+            if b - r > 45 && g - r > 35 {
+                sum_x += f64::from(x) + 0.5;
+                sum_y += f64::from(y) + 0.5;
+                count += 1;
+            }
+        }
+    }
+    (count > 0).then(|| (sum_x / f64::from(count), sum_y / f64::from(count), count))
+}
+
+fn srgb_u8_to_linear(c: u8) -> f64 {
+    let s = f64::from(c) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        libm::pow((s + 0.055) / 1.055, 2.4)
+    }
+}
+
+#[test]
+fn studio_ui_m7_sliders_coalesce_move_plus_release_and_typing_and_ignore_unedited_blur() {
+    use egui::accesskit::Role;
+    use egui::{Event, Key, Modifiers, PointerButton};
+
+    let mut studio = StudioState::new_with_sample();
+    studio.execute_command_action(CommandAction::ToggleView3d);
+    studio.execute_command_action(CommandAction::ToggleRenderer3dResolution);
+    assert_eq!(
+        studio.renderer_3d().resolution,
+        Renderer3dResolution::Native
+    );
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut r3d_ui = Renderer3dUiState::default();
+    r3d_ui.open = true;
+
+    let run_frame = |events: Vec<Event>,
+                     studio: &mut StudioState,
+                     r3d_ui: &mut Renderer3dUiState|
+     -> Option<egui::accesskit::TreeUpdate> {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 1100.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |root_ui| {
+            egui::CentralPanel::default().show(root_ui, |ui| {
+                draw_renderer3d_controls_contents(ui, studio, r3d_ui);
+            });
+        });
+        out.textures_delta.clear();
+        out.platform_output.accesskit_update
+    };
+
+    // Frame 0: lay out controls and extract the first slider rail (`Scale factor`) and number box
+    // (`Scale factor` SpinButton) plus the second slider's number box (`Exposure` SpinButton)
+    // directly from the AccessKit tree.
+    let tree = run_frame(Vec::new(), &mut studio, &mut r3d_ui).expect("accesskit tree");
+    let mut sliders = Vec::new();
+    let mut spin_buttons = Vec::new();
+    for (_, node) in &tree.nodes {
+        if let Some(b) = node.bounds() {
+            let rect = Rect::from_min_max(
+                Pos2::new(b.x0 as f32, b.y0 as f32),
+                Pos2::new(b.x1 as f32, b.y1 as f32),
+            );
+            if node.role() == Role::Slider {
+                sliders.push(rect);
+            } else if matches!(node.role(), Role::SpinButton | Role::NumberInput) {
+                spin_buttons.push(rect);
+            }
+        }
+    }
+    sliders.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+    spin_buttons.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+    assert!(
+        sliders.len() >= 2 && spin_buttons.len() >= 2,
+        "expected slider rails and number boxes in AccessKit tree (sliders={}, spins={})",
+        sliders.len(),
+        spin_buttons.len()
+    );
+    let scale_rail = sliders[0];
+    let exposure_box = spin_buttons[1];
+
+    // 1. Should-fix 6: real pointer drag where final `PointerMoved` AND `PointerButton(pressed: false)`
+    //    arrive in the SAME release frame must still coalesce into ONE undo entry!
+    let y = scale_rail.center().y;
+    let p1 = Pos2::new(scale_rail.left() + scale_rail.width() * 0.20, y);
+    let p2 = Pos2::new(scale_rail.left() + scale_rail.width() * 0.55, y);
+    let p3 = Pos2::new(scale_rail.left() + scale_rail.width() * 0.88, y);
+
+    run_frame(
+        vec![
+            Event::PointerMoved(p1),
+            Event::PointerButton {
+                pos: p1,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        &mut studio,
+        &mut r3d_ui,
+    );
+    let after_p1 = studio.renderer_3d().scale_factor;
+    assert!(
+        (after_p1 - 1.0).abs() > 0.05,
+        "press on rail moved scale_factor: {after_p1}"
+    );
+
+    run_frame(vec![Event::PointerMoved(p2)], &mut studio, &mut r3d_ui);
+    let after_p2 = studio.renderer_3d().scale_factor;
+    assert!(after_p2 > after_p1 + 0.05, "{after_p2} > {after_p1}");
+
+    // Same-frame move + release!
+    run_frame(
+        vec![
+            Event::PointerMoved(p3),
+            Event::PointerButton {
+                pos: p3,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        &mut studio,
+        &mut r3d_ui,
+    );
+    let after_p3 = studio.renderer_3d().scale_factor;
+    assert!(
+        after_p3 > after_p2 + 0.05,
+        "release-frame PointerMoved applied final value: {after_p3} > {after_p2}"
+    );
+
+    // One single `ViewportOp::Undo` must revert ALL three frames (including the move+release frame)
+    // back to `1.0`!
+    let rev = studio.view_revision();
+    studio
+        .apply_viewport(&[ViewportOp::Undo {}], rev, false)
+        .unwrap();
+    assert!(
+        (studio.renderer_3d().scale_factor - 1.0).abs() < 1e-9,
+        "one undo must restore pre-drag scale_factor 1.0, got {}",
+        studio.renderer_3d().scale_factor
+    );
+
+    // 2. Minor 1a: leaving an unedited focused number box must NOT write its 4-decimal rounded text!
+    let rev = studio.view_revision();
+    studio
+        .apply_viewport(
+            &[ViewportOp::SetRenderer3d {
+                renderer: Renderer3dPatch {
+                    exposure: Some(1.123_456),
+                    ..Default::default()
+                },
+            }],
+            rev,
+            false,
+        )
+        .unwrap();
+    let rev_exact = studio.view_revision();
+    let box_pos = exposure_box.center();
+
+    // Click to enter keyboard-edit mode on Exposure's number box.
+    run_frame(
+        vec![
+            Event::PointerMoved(box_pos),
+            Event::PointerButton {
+                pos: box_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos: box_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        &mut studio,
+        &mut r3d_ui,
+    );
+    // Leave focus via Tab + 3 idle frames (covering egui's 2-frame `lost_focus` window).
+    run_frame(
+        vec![Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        &mut studio,
+        &mut r3d_ui,
+    );
+    for _ in 0..3 {
+        run_frame(Vec::new(), &mut studio, &mut r3d_ui);
+    }
+    assert_eq!(
+        studio.renderer_3d().exposure,
+        1.123_456,
+        "unedited blur must preserve exact f64 bit-for-bit"
+    );
+    assert_eq!(
+        studio.view_revision(),
+        rev_exact,
+        "unedited blur must record zero viewport edits"
+    );
+
+    // 3. Minor 1b: typing a multi-character value across frames coalesces into ONE undo entry!
+    run_frame(
+        vec![
+            Event::PointerMoved(box_pos),
+            Event::PointerButton {
+                pos: box_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos: box_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        &mut studio,
+        &mut r3d_ui,
+    );
+    for ch in ["2", ".", "7", "5"] {
+        run_frame(vec![Event::Text(ch.into())], &mut studio, &mut r3d_ui);
+    }
+    run_frame(
+        vec![Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        &mut studio,
+        &mut r3d_ui,
+    );
+    assert!(
+        (studio.renderer_3d().exposure - 2.75).abs() < 1e-6,
+        "typed exposure took effect: {}",
+        studio.renderer_3d().exposure
+    );
+    let rev_typed = studio.view_revision();
+    studio
+        .apply_viewport(&[ViewportOp::Undo {}], rev_typed, false)
+        .unwrap();
+    assert_eq!(
+        studio.renderer_3d().exposure,
+        1.123_456,
+        "multi-keystroke number typing must undo in ONE step"
+    );
+}
+
+#[test]
+fn studio_m7_gpu_projection_alignment_light_linearity_glb_eviction_and_status_lifecycle() {
+    use engine_scene::{SceneDocument, SceneEntityId};
+    use glam::DVec3;
+
+    let _gpu_lock = hold_headless_gpu();
+    let expected_backend = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
+    let required = expected_backend.is_some()
+        || std::env::var("ENGINE_GPU_TESTS")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    let (instance, adapter, device, queue) = match offscreen_device_with_instance() {
+        Ok(t) => t,
+        Err(err) => {
+            assert!(!required, "GPU required for M7 alignment test: {err}");
+            eprintln!("skipped: no headless GPU adapter ({err})");
+            return;
+        }
+    };
+    let info = adapter.get_info();
+    if let Some(exp) = expected_backend {
+        assert!(
+            info.backend.to_str().eq_ignore_ascii_case(&exp),
+            "expected GPU backend {exp}, got {:?} ({})",
+            info.backend,
+            info.name
+        );
+    }
+
+    let project = tempfile::tempdir().unwrap();
+    let sessions_dir = tempfile::tempdir().unwrap();
+    let sessions = sessions_dir.path().join("s");
+    let root = project.path();
+    let mut seed = StudioState::new_with_sample();
+    seed.bootstrap_and_open_sample_project(root).unwrap();
+    drop(seed);
+    fs::create_dir_all(root.join("models")).unwrap();
+    let glb_center = [1.35_f32, 0.85_f32, -0.45_f32];
+    fs::write(
+        root.join("models/marker.glb"),
+        build_colored_box_glb(glb_center, 0.25, [0.05, 0.95, 1.0, 1.0], 0),
+    )
+    .unwrap();
+
+    let mut studio = StudioState::new_with_sample();
+    studio.open_project_directory(root).unwrap();
+    studio.execute_command_action(CommandAction::ToggleView3d);
+
+    let set = |studio: &mut StudioState, patch: Renderer3dPatch| {
+        let rev = studio.view_revision();
+        studio
+            .apply_viewport(&[ViewportOp::SetRenderer3d { renderer: patch }], rev, false)
+            .unwrap();
+    };
+
+    // Place a single off-center bright cyan sphere entity in the map so its rendered pixel
+    // centroid can be compared directly against `rig_3d().view3d_bounds(...).world_to_screen(...)`
+    // at non-16:9 / non-320x180-multiple sizes (`1100x700` and `600x340`) in BOTH routes!
+    let marker_pos = [-3.2_f64, 2.35_f64, -1.4_f64];
+    let marker_id = SceneEntityId(77);
+    let mut components = std::collections::BTreeMap::new();
+    components.insert(
+        "engine.transform".into(),
+        json!({
+            "xy": [marker_pos[0], marker_pos[1]],
+            "z": marker_pos[2],
+            "rotation_xyzw": [0.0, 0.0, 0.0, 1.0],
+            "scale_xy": [0.55, 0.55],
+            "scale_z": 0.55
+        }),
+    );
+    components.insert(
+        "engine.mesh3d".into(),
+        json!({
+            "source": "sphere",
+            "glb": "",
+            "tint": [0.02, 0.95, 1.0, 1.0],
+            "cast_shadows": false,
+            "receive_shadows": false
+        }),
+    );
+    let mut doc_3d = SceneDocument::new_3d("Alignment3d");
+    doc_3d.entities.insert(
+        marker_id,
+        engine_scene::EntityRecord {
+            id: marker_id,
+            prefab: None,
+            components,
+            extra: Default::default(),
+        },
+    );
+    studio.doc = doc_3d;
+
+    let rev = studio.view_revision();
+    studio
+        .apply_viewport(
+            &[ViewportOp::SetCamera3d {
+                camera: engine_scene::viewport::Camera3dPatch {
+                    focus_m: Some([0.0, 1.0, 0.0]),
+                    yaw_rad: Some(0.32),
+                    pitch_rad: Some(-0.28),
+                    distance_m: Some(9.5),
+                    frame_selection: None,
+                },
+            }],
+            rev,
+            false,
+        )
+        .unwrap();
+
+    set(
+        &mut studio,
+        Renderer3dPatch {
+            sky_dome: Some(false),
+            shadows: Some(false),
+            height_fog: Some(false),
+            bloom: Some(false),
+            grade: Some(false),
+            vignette: Some(false),
+            tonemap: Some(Renderer3dTonemap::None),
+            exposure: Some(1.6),
+            ..Default::default()
+        },
+    );
+
+    let mut r3d = StudioRenderer3d::new(
+        instance,
+        adapter.clone(),
+        device.clone(),
+        queue.clone(),
+        None,
+        600,
+        340,
+    );
+
+    // 1. Blocker 1: Verify `viewport_3d` projection-to-pixel alignment at `1100x700` and `600x340`
+    //    in BOTH `PixelArt` and `Native` routes (would fail by 45..105 px under `ScalingMode::Letterbox`!).
+    for (route, max_err_px) in [
+        (Renderer3dResolution::PixelArt, 4.0_f64),
+        (Renderer3dResolution::Native, 2.5_f64),
+    ] {
+        set(
+            &mut studio,
+            Renderer3dPatch {
+                resolution: Some(route),
+                scale_factor: Some(1.0),
+                msaa_samples: Some(1),
+                ..Default::default()
+            },
+        );
+        for [w, h] in [[1100_u32, 700_u32], [600_u32, 340_u32]] {
+            let st = r3d.render_studio_3d(None, &studio, [w, h], None);
+            assert!(st.active, "route={route:?} {w}x{h}: {st:?}");
+            assert_eq!(st.output_size_px, [w, h]);
+            let rgba = r3d.readback_rgba8().unwrap();
+            let (cx, cy, count) = cyan_centroid(&rgba, w, h)
+                .unwrap_or_else(|| panic!("cyan marker missing at {w}x{h} in {route:?}"));
+            assert!(count >= 12, "marker pixel count={count} at {w}x{h}");
+            let view = studio
+                .rig_3d()
+                .view3d_bounds(0.0, 0.0, f64::from(w), f64::from(h));
+            let expected = view
+                .world_to_screen(DVec3::from_array(marker_pos))
+                .unwrap()
+                .expect("marker inside frustum");
+            let dx = (cx - expected.x).abs();
+            let dy = (cy - expected.y).abs();
+            assert!(
+                dx <= max_err_px && dy <= max_err_px,
+                "viewport_3d {route:?} {w}x{h}: shaded centroid ({cx:.2}, {cy:.2}) != projected ({:.2}, {:.2}), err=({dx:.2}, {dy:.2}) > {max_err_px}",
+                expected.x,
+                expected.y
+            );
+        }
+
+        // Also verify `.glb` Inspector alignment at `600x340` and `600x150`!
+        let mut glb_rig = CameraRig3d::default();
+        glb_rig.apply_state(engine_scene::viewport::Camera3dState {
+            focus_m: [0.0, 0.5, 0.0],
+            yaw_rad: 0.25,
+            pitch_rad: -0.22,
+            distance_m: 5.5,
+        });
+        for [w, h] in [[600_u32, 340_u32], [600_u32, 150_u32]] {
+            let st =
+                r3d.render_studio_3d(None, &studio, [w, h], Some(("models/marker.glb", glb_rig)));
+            assert!(st.active);
+            assert_eq!(st.surface, Some("glb_inspector"));
+            let rgba = r3d.readback_rgba8().unwrap();
+            let (cx, cy, count) = cyan_centroid(&rgba, w, h)
+                .unwrap_or_else(|| panic!(".glb cyan marker missing at {w}x{h} in {route:?}"));
+            assert!(count >= 8);
+            let view = glb_rig.view3d_bounds(0.0, 0.0, f64::from(w), f64::from(h));
+            let expected = view
+                .world_to_screen(DVec3::new(
+                    f64::from(glb_center[0]),
+                    f64::from(glb_center[1]),
+                    f64::from(glb_center[2]),
+                ))
+                .unwrap()
+                .expect(".glb marker inside frustum");
+            let dx = (cx - expected.x).abs();
+            let dy = (cy - expected.y).abs();
+            assert!(
+                dx <= max_err_px && dy <= max_err_px,
+                "glb_inspector {route:?} {w}x{h}: shaded centroid ({cx:.2}, {cy:.2}) != projected ({:.2}, {:.2}), err=({dx:.2}, {dy:.2}) > {max_err_px}",
+                expected.x,
+                expected.y
+            );
+        }
+    }
+
+    // 2. Minor 3: 2D map entity at `y = 0` centers vertically on `world_to_screen` (no +0.5*scale.y jump)!
+    let mut doc_2d = SceneDocument::new_template("Alignment2d", 32);
+    let ent_2d = SceneEntityId(5);
+    let mut comps_2d = std::collections::BTreeMap::new();
+    comps_2d.insert(
+        "engine.transform".into(),
+        json!({
+            "xy": [-25.0, 0.0],
+            "z": 0.0,
+            "rotation_deg": 0.0,
+            "scale_xy": [1.0, 1.0]
+        }),
+    );
+    doc_2d.entities.insert(
+        ent_2d,
+        engine_scene::EntityRecord {
+            id: ent_2d,
+            prefab: None,
+            components: comps_2d,
+            extra: Default::default(),
+        },
+    );
+    studio.doc = doc_2d;
+    studio.selected_entity = Some(ent_2d);
+    let rev = studio.view_revision();
+    studio
+        .apply_viewport(
+            &[ViewportOp::SetCamera3d {
+                camera: engine_scene::viewport::Camera3dPatch {
+                    focus_m: Some([-25.0, 0.0, 0.0]),
+                    yaw_rad: Some(0.0),
+                    pitch_rad: Some(0.0),
+                    distance_m: Some(5.0),
+                    frame_selection: None,
+                },
+            }],
+            rev,
+            false,
+        )
+        .unwrap();
+    let _ = r3d.render_studio_3d(None, &studio, [600, 340], None);
+    let rgba_2d = r3d.readback_rgba8().unwrap();
+    // Selected proxy box uses teal `[102, 198, 184]` (`G - R > 40 && B - R > 30`).
+    let mut sum_y_2d = 0.0_f64;
+    let mut cnt_2d = 0_u32;
+    for y in 0..340_u32 {
+        let row = usize::try_from(y).unwrap() * 600;
+        for x in 0..600_u32 {
+            let idx = (row + usize::try_from(x).unwrap()) * 4;
+            let r = i32::from(rgba_2d[idx]);
+            let g = i32::from(rgba_2d[idx + 1]);
+            let b = i32::from(rgba_2d[idx + 2]);
+            if g - r > 35 && b - r > 25 {
+                sum_y_2d += f64::from(y) + 0.5;
+                cnt_2d += 1;
+            }
+        }
+    }
+    assert!(cnt_2d >= 50, "selected 2D proxy box visible ({cnt_2d} px)");
+    let cy_2d = sum_y_2d / f64::from(cnt_2d);
+    let exp_2d = studio
+        .rig_3d()
+        .view3d_bounds(0.0, 0.0, 600.0, 340.0)
+        .world_to_screen(DVec3::new(-25.0, 0.0, 0.0))
+        .unwrap()
+        .unwrap();
+    assert!(
+        (cy_2d - exp_2d.y).abs() <= 3.5,
+        "2D entity at y=0 vertical centroid {cy_2d:.2} must align with outline center {:.2} (not shifted half-height above)",
+        exp_2d.y
+    );
+
+    // 3. Should-fix 4: `local_light_intensity` scales linearly (`2.0 -> ~2x`, `0.5 -> ~0.5x`), NOT quadratically!
+    studio.doc.entities.clear();
+    studio.selected_entity = None;
+    let rev = studio.view_revision();
+    studio
+        .apply_viewport(
+            &[ViewportOp::SetCamera3d {
+                camera: engine_scene::viewport::Camera3dPatch {
+                    focus_m: Some([1.8, 0.0, 1.5]),
+                    yaw_rad: Some(0.0),
+                    pitch_rad: Some(-0.95),
+                    distance_m: Some(4.5),
+                    frame_selection: None,
+                },
+            }],
+            rev,
+            false,
+        )
+        .unwrap();
+    let sample_ground_linear_luma =
+        |studio: &mut StudioState, r3d: &mut StudioRenderer3d, mult: f64| -> f64 {
+            let rev = studio.view_revision();
+            studio
+                .apply_viewport(
+                    &[ViewportOp::SetRenderer3d {
+                        renderer: Renderer3dPatch {
+                            resolution: Some(Renderer3dResolution::Native),
+                            time_of_day_hours: Some(0.0),
+                            exposure: Some(0.18),
+                            tonemap: Some(Renderer3dTonemap::None),
+                            shading: Some(Renderer3dShading::Pbr),
+                            local_lights: Some(true),
+                            local_light_intensity: Some(mult),
+                            sky_dome: Some(false),
+                            shadows: Some(false),
+                            bloom: Some(false),
+                            grade: Some(false),
+                            vignette: Some(false),
+                            ..Default::default()
+                        },
+                    }],
+                    rev,
+                    false,
+                )
+                .unwrap();
+            let _ = r3d.render_studio_3d(None, studio, [320, 180], None);
+            let px = r3d.readback_rgba8().unwrap();
+            // Sample 9x9 patch around screen center (looking straight at ground under the fill light at `(1.8, 1.6, 1.5)`).
+            let mut acc = 0.0_f64;
+            for dy in -4_i32..=4 {
+                for dx in -4_i32..=4 {
+                    let x = usize::try_from(160 + dx).unwrap();
+                    let y = usize::try_from(90 + dy).unwrap();
+                    let idx = (y * 320 + x) * 4;
+                    acc += 0.2126 * srgb_u8_to_linear(px[idx])
+                        + 0.7152 * srgb_u8_to_linear(px[idx + 1])
+                        + 0.0722 * srgb_u8_to_linear(px[idx + 2]);
+                }
+            }
+            acc / 81.0
+        };
+    let l_zero = sample_ground_linear_luma(&mut studio, &mut r3d, 0.0);
+    let l_half = sample_ground_linear_luma(&mut studio, &mut r3d, 0.5);
+    let l_one = sample_ground_linear_luma(&mut studio, &mut r3d, 1.0);
+    let l_two = sample_ground_linear_luma(&mut studio, &mut r3d, 2.0);
+    let d_half = l_half - l_zero;
+    let d_one = l_one - l_zero;
+    let d_two = l_two - l_zero;
+    assert!(
+        d_one > 1e-4,
+        "local light delta must be measurable: l0={l_zero}, l1={l_one}"
+    );
+    let ratio_two = d_two / d_one;
+    let ratio_half = d_half / d_one;
+    assert!(
+        (1.75..=2.25).contains(&ratio_two),
+        "local_light_intensity 2.0 must give ~2x linear contribution (not 4x): ratio={ratio_two:.3}"
+    );
+    assert!(
+        (0.38..=0.62).contains(&ratio_half),
+        "local_light_intensity 0.5 must give ~0.5x linear contribution (not 0.25x): ratio={ratio_half:.3}"
+    );
+
+    // 4. Should-fix 5: `.glb` reload evicts old assets from `AssetServer` & GPU caches without leak!
+    set(
+        &mut studio,
+        Renderer3dPatch {
+            shading: Some(Renderer3dShading::StylizedBanded),
+            exposure: Some(1.4),
+            ..Default::default()
+        },
+    );
+    let mut glb_rig = CameraRig3d::default();
+    glb_rig.apply_state(engine_scene::viewport::Camera3dState {
+        focus_m: [0.0, 0.5, 0.0],
+        yaw_rad: 0.2,
+        pitch_rad: -0.2,
+        distance_m: 5.5,
+    });
+    let _ = r3d.render_studio_3d(
+        None,
+        &studio,
+        [320, 180],
+        Some(("models/marker.glb", glb_rig)),
+    );
+    assert_eq!(r3d.inner_preview().cached_glb_count(), 1);
+    assert_eq!(r3d.inner_preview().cached_glb_override_material_count(), 1);
+
+    // Perform reload #1 to reach steady-state after initial pipeline warmup, then 4 more reloads.
+    fs::write(
+        root.join("models/marker.glb"),
+        build_colored_box_glb([-1.1, 0.85, -0.45], 0.25, [0.05, 0.95, 1.0, 1.0], 1),
+    )
+    .unwrap();
+    let _ = r3d.render_studio_3d(
+        None,
+        &studio,
+        [320, 180],
+        Some(("models/marker.glb", glb_rig)),
+    );
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+    let report_after_1 = r3d.inner_renderer().gpu().instance.generate_report();
+
+    for step in 2..=5_usize {
+        #[allow(clippy::cast_precision_loss)]
+        let x_pos = -1.1_f32 + (step as f32) * 0.45;
+        fs::write(
+            root.join("models/marker.glb"),
+            build_colored_box_glb([x_pos, 0.85, -0.45], 0.25, [0.05, 0.95, 1.0, 1.0], step),
+        )
+        .unwrap();
+        let _ = r3d.render_studio_3d(
+            None,
+            &studio,
+            [320, 180],
+            Some(("models/marker.glb", glb_rig)),
+        );
+        assert_eq!(r3d.inner_preview().cached_glb_count(), 1);
+        assert_eq!(r3d.inner_preview().cached_glb_override_material_count(), 1);
+    }
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+    if let (Some(r1), Some(r5)) = (
+        report_after_1,
+        r3d.inner_renderer().gpu().instance.generate_report(),
+    ) {
+        assert!(
+            r5.hub.buffers.num_kept_from_user <= r1.hub.buffers.num_kept_from_user,
+            "GPU user buffers leaked across .glb reloads: {} -> {}",
+            r1.hub.buffers.num_kept_from_user,
+            r5.hub.buffers.num_kept_from_user
+        );
+        assert!(
+            r5.hub.textures.num_kept_from_user <= r1.hub.textures.num_kept_from_user,
+            "GPU user textures leaked across .glb reloads: {} -> {}",
+            r1.hub.textures.num_kept_from_user,
+            r5.hub.textures.num_kept_from_user
+        );
+        assert!(
+            r5.hub.bind_groups.num_kept_from_user <= r1.hub.bind_groups.num_kept_from_user,
+            "GPU user bind_groups leaked across .glb reloads: {} -> {}",
+            r1.hub.bind_groups.num_kept_from_user,
+            r5.hub.bind_groups.num_kept_from_user
+        );
+    }
+
+    // 5. Minor 2 (`vignette_active` honors quality tier clamping) + Should-fix 3 & Minor 6
+    //    (`inactive_status()` clears active sizes/errors and publishes over hosted MCP!).
+    for (q, expect_vig) in [
+        (Renderer3dQuality::High, true),
+        (Renderer3dQuality::Medium, true),
+        (Renderer3dQuality::Low, false),
+        (Renderer3dQuality::Off, false),
+    ] {
+        set(
+            &mut studio,
+            Renderer3dPatch {
+                resolution: Some(Renderer3dResolution::Native),
+                quality: Some(q),
+                gl_quality_cap: Some(Renderer3dQuality::High),
+                vignette: Some(true),
+                vignette_opacity: Some(0.6),
+                ..Default::default()
+            },
+        );
+        let st_q = r3d.render_studio_3d(None, &studio, [320, 180], None);
+        assert_eq!(
+            st_q.vignette_active, expect_vig,
+            "vignette_active mismatch at quality={q:?}: {st_q:?}"
+        );
+    }
+
+    // Verify active -> inactive transition published on `display.studio.viewport.renderer_3d_status`
+    // over hosted MCP!
+    let snapshot_for = |studio: &StudioState, frame_id: u64| engine_debug::studio_stats::Snapshot {
+        version: 1,
+        frame_id,
+        captured_unix_ms: 0,
+        scene: studio.doc.name.clone(),
+        playing: false,
+        adapter: engine_debug::studio_stats::Adapter {
+            name: info.name.clone(),
+            driver: None,
+            driver_info: None,
+            backend: info.backend.to_str().to_owned(),
+        },
+        resolution: engine_debug::studio_stats::Resolution {
+            window_px: [1280, 720],
+            viewport_px: Some([600, 340]),
+        },
+        frame: Default::default(),
+        cpu: Default::default(),
+        gpu: Default::default(),
+        memory: Default::default(),
+        render: Default::default(),
+        world: Default::default(),
+        network: Default::default(),
+    };
+    let active_st = r3d.render_studio_3d(None, &studio, [600, 340], None);
+    record_studio_renderer_3d_status(&mut studio, active_st);
+    let ui_inter = StudioUiInteraction::default();
+    studio.publish_display(snapshot_for(&studio, 1), &ui_inter);
+
+    studio
+        .start_sharing(Some(&sessions), Arc::new(|| {}))
+        .unwrap();
+    let mut agent = SharedBridgeClient::connect(&mut studio, &sessions, "m7-status-agent", false);
+    let v_live = agent.call(&mut studio, "viewport", json!({}), true);
+    assert_eq!(
+        v_live["display"]["studio"]["viewport"]["renderer_3d_status"]["active"],
+        true
+    );
+    assert_eq!(
+        v_live["display"]["studio"]["viewport"]["renderer_3d_status"]["surface"],
+        "viewport_3d"
+    );
+    assert_eq!(
+        v_live["display"]["studio"]["viewport"]["renderer_3d_status"]["output_size_px"],
+        json!([600, 340])
+    );
+
+    // Leave 3D (`!show_3d` -> `inactive_status()`): active, surface, sizes, and errors clear!
+    record_studio_renderer_3d_status(&mut studio, r3d.inactive_status());
+    studio.publish_display(snapshot_for(&studio, 2), &ui_inter);
+    let v_inactive = agent.call(&mut studio, "viewport", json!({}), true);
+    let st_wire = &v_inactive["display"]["studio"]["viewport"]["renderer_3d_status"];
+    assert_eq!(st_wire["active"], false);
+    assert!(st_wire["surface"].is_null());
+    assert_eq!(st_wire["output_size_px"], json!([0, 0]));
+    assert_eq!(st_wire["native_size_px"], json!([0, 0]));
+    assert!(st_wire["native_target_error"].is_null());
+    assert_eq!(st_wire["backend"], info.backend.to_str());
+    assert!(st_wire["max_texture_dimension_2d"].as_u64().unwrap() >= 2048);
+
+    agent.close(&mut studio);
+}
+
+fn pump_with_gpu<T>(
+    studio: &mut StudioState,
+    vp2d: &mut engine_editor::viewport_gpu::WgpuViewportRenderer,
+    r3d: &mut StudioRenderer3d,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mut ready: impl FnMut() -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(v) = ready() {
+            return v;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "shared Studio GPU host timed out"
+        );
+        assert!(
+            !studio
+                .pump_shared_session_with_renderers(vp2d, r3d, None, device, queue)
+                .unwrap()
+                .closed
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn hosted_mcp_capture_3d_uses_studio_renderer_supports_parked_maps_and_refuses_no_renderer_pump() {
+    use engine_editor::viewport_gpu::{StudioAtlasData, WgpuViewportRenderer};
+
+    let _gpu_lock = hold_headless_gpu();
+    let expected_backend = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
+    let required = expected_backend.is_some()
+        || std::env::var("ENGINE_GPU_TESTS")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    let (instance, adapter, device, queue) = match offscreen_device_with_instance() {
+        Ok(t) => t,
+        Err(err) => {
+            assert!(
+                !required,
+                "GPU required for hosted M7 capture_3d test: {err}"
+            );
+            eprintln!("skipped: no headless GPU adapter ({err})");
+            return;
+        }
+    };
+    let info = adapter.get_info();
+    if let Some(exp) = expected_backend {
+        assert!(
+            info.backend.to_str().eq_ignore_ascii_case(&exp),
+            "expected GPU backend {exp}, got {:?} ({})",
+            info.backend,
+            info.name
+        );
+    }
+
+    let project = tempfile::tempdir().unwrap();
+    let sessions_dir = tempfile::tempdir().unwrap();
+    let sessions = sessions_dir.path().join("s");
+    let root = project.path();
+
+    let mut seed = StudioState::new_with_sample();
+    seed.bootstrap_and_open_sample_project(root).unwrap();
+    drop(seed);
+    fs::create_dir_all(root.join("models")).unwrap();
+    fs::write(root.join("models/monolith.glb"), build_test_box_glb()).unwrap();
+
+    // Save a second map in the project so we can park the shared map behind it!
+    let mut second_doc = engine_scene::SceneDocument::new_template("SecondMap", 32);
+    second_doc.entities.clear();
+    let second_path = root.join("scenes/second.scene.json");
+    fs::create_dir_all(second_path.parent().unwrap()).unwrap();
+    second_doc.save_to_path(&second_path).unwrap();
+
+    let mut studio = StudioState::new_with_sample();
+    studio.open_project_directory(root).unwrap();
+    let shared_scene_path = studio.scene_path.clone();
+
+    // Give the shared map a distinctive 3D camera yaw & Native M7 setting.
+    let rev = studio.view_revision();
+    studio
+        .apply_viewport(
+            &[
+                ViewportOp::SetCamera3d {
+                    camera: engine_scene::viewport::Camera3dPatch {
+                        yaw_rad: Some(1.23),
+                        distance_m: Some(14.5),
+                        ..Default::default()
+                    },
+                },
+                ViewportOp::SetRenderer3d {
+                    renderer: Renderer3dPatch {
+                        resolution: Some(Renderer3dResolution::Native),
+                        exposure: Some(1.45),
+                        ..Default::default()
+                    },
+                },
+            ],
+            rev,
+            false,
+        )
+        .unwrap();
+    let shared_view_rev = studio.view_revision();
+    let shared_doc_rev = studio.undo.revision();
+
+    let mut vp2d = WgpuViewportRenderer::new(&device, &queue, &StudioAtlasData::build());
+    let mut r3d = StudioRenderer3d::new(
+        instance,
+        adapter,
+        device.clone(),
+        queue.clone(),
+        None,
+        320,
+        180,
+    );
+    let initial_status = r3d.inactive_status();
+    record_studio_renderer_3d_status(&mut studio, initial_status.clone());
+
+    studio
+        .start_sharing(Some(&sessions), Arc::new(|| {}))
+        .unwrap();
+    let mut reader = SharedBridgeClient::connect(&mut studio, &sessions, "m7-hosted-cap", false);
+
+    // 1. Bare `pump_shared_session()` (no renderer in pump) returns `capture_3d_unavailable`!
+    let unavail = reader.call(&mut studio, "viewport", json!({"capture_3d": {}}), false);
+    assert_eq!(unavail["code"], "capture_3d_unavailable", "{unavail}");
+    assert_eq!(unavail["got"], "no renderer in this pump");
+    assert_eq!(unavail["mutated"], false);
+
+    // 2. Pumping with Studio's own renderers (`pump_shared_session_with_renderers`) captures the
+    //    shared map's 3D Viewport Stage and `.glb` Inspector without disturbing `r3d.target_size()`,
+    //    `studio.renderer_3d_status()`, `view_revision`, or `revision`!
+    let mut rpc_gpu = |reader: &mut SharedBridgeClient,
+                       studio: &mut StudioState,
+                       r3d: &mut StudioRenderer3d,
+                       args: Value|
+     -> Value {
+        reader.id += 1;
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": reader.id,
+            "method": "tools/call",
+            "params": { "name": "viewport", "arguments": args }
+        });
+        writeln!(reader.input, "{req}").unwrap();
+        reader.input.flush().unwrap();
+        let reply = pump_with_gpu(studio, &mut vp2d, r3d, &device, &queue, || {
+            reader.replies.try_recv().ok()
+        });
+        assert_eq!(reply["id"], reader.id);
+        reply["result"].clone()
+    };
+
+    let active_cap = rpc_gpu(
+        &mut reader,
+        &mut studio,
+        &mut r3d,
+        json!({"capture_3d": {"size": [440, 260], "crop": [40, 20, 200, 120]}}),
+    );
+    assert_eq!(active_cap["isError"], false, "{active_cap}");
+    assert_eq!(active_cap["structuredContent"]["surface"], "viewport_3d");
+    assert_eq!(active_cap["structuredContent"]["width"], 200);
+    assert_eq!(active_cap["structuredContent"]["height"], 120);
+    assert!(
+        (active_cap["structuredContent"]["pose_3d"]["yaw_rad"]
+            .as_f64()
+            .unwrap()
+            - 1.23)
+            .abs()
+            < 1e-6
+    );
+    assert_eq!(active_cap["content"][1]["type"], "image");
+    assert_eq!(active_cap["content"][1]["mimeType"], "image/png");
+    assert_eq!(
+        r3d.target_size(),
+        [320, 180],
+        "hosted capture_3d must use a separate capture texture, leaving Studio's egui target untouched"
+    );
+    assert_eq!(
+        studio.renderer_3d_status(),
+        Some(&initial_status),
+        "hosted capture_3d must not overwrite Studio's live panel runtime status"
+    );
+    assert_eq!(studio.view_revision(), shared_view_rev);
+    assert_eq!(studio.undo.revision(), shared_doc_rev);
+
+    // `.glb` Inspector capture through Studio's hosted renderer!
+    let glb_cap = rpc_gpu(
+        &mut reader,
+        &mut studio,
+        &mut r3d,
+        json!({"capture_3d": {"size": [280, 180], "glb": "models/monolith.glb"}}),
+    );
+    assert_eq!(glb_cap["isError"], false, "{glb_cap}");
+    assert_eq!(glb_cap["structuredContent"]["surface"], "glb_inspector");
+    assert!(
+        glb_cap["structuredContent"]["renderer_3d_status"]["drawn_submeshes"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+
+    // 3. Parked shared map test (Condition 1 in #5533): open `scenes/second.scene.json` in a new
+    //    active Studio tab with a different camera (`yaw_rad: 2.8`), parking the shared map.
+    //    `capture_3d` must still draw the PARKED shared map with its own `yaw_rad: 1.23` and
+    //    `exposure: 1.45`, while keeping Studio's active tab on `scenes/second.scene.json`!
+    studio.open_project_file("scenes/second.scene.json");
+    assert_ne!(studio.scene_path, shared_scene_path);
+    let second_rev = studio.view_revision();
+    studio
+        .apply_viewport(
+            &[ViewportOp::SetCamera3d {
+                camera: engine_scene::viewport::Camera3dPatch {
+                    yaw_rad: Some(2.8),
+                    ..Default::default()
+                },
+            }],
+            second_rev,
+            false,
+        )
+        .unwrap();
+    let second_after_cam_rev = studio.view_revision();
+
+    let parked_cap = rpc_gpu(
+        &mut reader,
+        &mut studio,
+        &mut r3d,
+        json!({"capture_3d": {"size": [440, 260], "crop": [40, 20, 200, 120]}}),
+    );
+    assert_eq!(parked_cap["isError"], false, "{parked_cap}");
+    assert!(
+        (parked_cap["structuredContent"]["pose_3d"]["yaw_rad"]
+            .as_f64()
+            .unwrap()
+            - 1.23)
+            .abs()
+            < 1e-6,
+        "parked shared map capture must use the parked map's own 3D camera"
+    );
+    assert_eq!(
+        parked_cap["structuredContent"]["renderer_3d"]["exposure"],
+        1.45
+    );
+    assert_eq!(
+        parked_cap["structuredContent"]["sha256"], active_cap["structuredContent"]["sha256"],
+        "parked shared map capture produces byte-identical PNG to active shared map capture"
+    );
+    assert_eq!(
+        studio.scene_path,
+        second_path.canonicalize().unwrap_or(second_path),
+        "Studio's active tab remained on second.scene.json"
+    );
+    assert_eq!(studio.view_revision(), second_after_cam_rev);
+    assert!((studio.rig_3d().yaw_rad - 2.8).abs() < 1e-6);
+
+    reader.close(&mut studio);
 }

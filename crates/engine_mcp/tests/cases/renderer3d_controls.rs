@@ -239,3 +239,310 @@ fn m7_renderer_3d_controls_discover_read_preview_validate_commit_reset_and_undo_
         "history_list records 3D renderer settings: {hist}"
     );
 }
+
+fn minimal_test_glb() -> Vec<u8> {
+    let positions: [[f32; 3]; 3] = [[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let indices: [u16; 3] = [0, 1, 2];
+    let mut bin = Vec::new();
+    for p in positions {
+        for c in p {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let idx_offset = bin.len();
+    for i in indices {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let root = json!({
+        "asset": { "version": "2.0" },
+        "scene": 0,
+        "scenes": [{ "nodes": [0] }],
+        "nodes": [{ "name": "Tri", "mesh": 0 }],
+        "meshes": [{
+            "primitives": [{
+                "attributes": { "POSITION": 0 },
+                "indices": 1
+            }]
+        }],
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+            { "buffer": 0, "byteOffset": idx_offset, "byteLength": 6 }
+        ],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3",
+                "min": [-0.5, 0.0, 0.0],
+                "max": [0.5, 1.0, 0.0]
+            },
+            {
+                "bufferView": 1,
+                "componentType": 5123,
+                "count": 3,
+                "type": "SCALAR"
+            }
+        ]
+    });
+    let mut json_bytes = serde_json::to_vec(&root).unwrap();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(&0x4654_6C67_u32.to_le_bytes());
+    glb.extend_from_slice(&2_u32.to_le_bytes());
+    glb.extend_from_slice(&u32::try_from(total_len).unwrap().to_le_bytes());
+    glb.extend_from_slice(&u32::try_from(json_bytes.len()).unwrap().to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534A_u32.to_le_bytes());
+    glb.extend_from_slice(&json_bytes);
+    glb.extend_from_slice(&u32::try_from(bin.len()).unwrap().to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942_u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+    glb
+}
+
+fn png_ihdr_dimensions(png_bytes: &[u8]) -> [u32; 2] {
+    assert!(
+        png_bytes.len() >= 24
+            && &png_bytes[0..8] == b"\x89PNG\r\n\x1a\n"
+            && &png_bytes[12..16] == b"IHDR",
+        "valid PNG signature and IHDR header"
+    );
+    let w = u32::from_be_bytes(png_bytes[16..20].try_into().unwrap());
+    let h = u32::from_be_bytes(png_bytes[20..24].try_into().unwrap());
+    [w, h]
+}
+
+#[test]
+fn m7_capture_3d_validates_bounds_survives_headless_without_gpu_and_captures_png_over_mcp() {
+    use base64::Engine as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    initial()
+        .save_to_path(&root.join("map.scene.json"))
+        .unwrap();
+    std::fs::create_dir_all(root.join("models")).unwrap();
+    std::fs::write(root.join("models/tri.glb"), minimal_test_glb()).unwrap();
+
+    // 1. Condition 4 (#5533): A `patina-mcp` process with NO usable graphics adapter
+    //    (`WGPU_BACKEND=browser-webgpu`) still starts cleanly, serves `session_info`, `viewport {}`,
+    //    and `viewport.set_renderer_3d`, and returns structured `capture_3d_unavailable` on
+    //    `capture_3d` without panicking!
+    let mut no_gpu_cmd = command(root, "map.scene.json", true);
+    no_gpu_cmd.env("WGPU_BACKEND", "browser-webgpu");
+    let mut no_gpu = Client::with_capabilities(no_gpu_cmd, "no-gpu-m7", json!({}));
+
+    let info = no_gpu.call("session_info", json!({}), true);
+    assert_eq!(info["permission"], "write");
+    let v0 = no_gpu.call("viewport", json!({}), true);
+    let edited = no_gpu.call(
+        "viewport",
+        json!({
+            "expected_revision": v0["revision"],
+            "expected_view_revision": v0["view_revision"],
+            "dry_run": false,
+            "ops": [{
+                "op": "viewport.set_renderer_3d",
+                "renderer": { "resolution": "native", "exposure": 1.25 }
+            }]
+        }),
+        true,
+    );
+    assert_eq!(edited["renderer_3d"]["resolution"], "native");
+
+    // Pre-GPU validation errors (mixed args, size, crop, glb, camera_3d) are returned with exact
+    // structured paths before touching the GPU!
+    for (bad_args, expected_code, expected_path) in [
+        (
+            json!({"capture_3d": {}, "pick": [0.0, 0.0]}),
+            "invalid_arguments",
+            "arguments",
+        ),
+        (
+            json!({"capture_3d": "not_an_object"}),
+            "invalid_arguments",
+            "capture_3d",
+        ),
+        (
+            json!({"capture_3d": {"unknown_key": true}}),
+            "invalid_arguments",
+            "capture_3d.unknown_key",
+        ),
+        (
+            json!({"capture_3d": {"size": [32, 180]}}),
+            "invalid_arguments",
+            "capture_3d.size[0]",
+        ),
+        (
+            json!({"capture_3d": {"size": [4096, 360]}}),
+            "invalid_arguments",
+            "capture_3d.size[0]",
+        ),
+        (
+            json!({"capture_3d": {"size": [320, 180], "crop": [0, 0, 0, 100]}}),
+            "invalid_arguments",
+            "capture_3d.crop",
+        ),
+        (
+            json!({"capture_3d": {"size": [320, 180], "crop": [200, 0, 140, 100]}}),
+            "invalid_arguments",
+            "capture_3d.crop",
+        ),
+        (
+            json!({"capture_3d": {"glb": "../escape.glb"}}),
+            "path_outside_project",
+            "../escape.glb",
+        ),
+        (
+            json!({"capture_3d": {"glb": "models/not_a_model.png"}}),
+            "not_a_glb_file",
+            "models/not_a_model.png",
+        ),
+        (
+            json!({"capture_3d": {"glb": "models/missing.glb"}}),
+            "glb_not_found",
+            "models/missing.glb",
+        ),
+        (
+            json!({"capture_3d": {"camera_3d": {"distance_m": 0.01}}}),
+            "invalid_camera_3d",
+            "capture_3d.camera_3d.distance_m",
+        ),
+    ] {
+        let err = no_gpu.call("viewport", bad_args.clone(), false);
+        assert_eq!(err["code"], expected_code, "bad_args={bad_args}: got {err}");
+        assert_eq!(err["path"], expected_path, "bad_args={bad_args}: got {err}");
+        assert_eq!(err["mutated"], false, "bad_args={bad_args}: got {err}");
+        assert!(err["expected"].is_string() || err["expected"].is_object());
+        assert!(!err["hint"].as_str().unwrap_or("").is_empty());
+    }
+
+    // Valid `capture_3d` on the adapter-less session returns structured `capture_3d_unavailable`,
+    // and the server continues answering normal calls afterwards!
+    let unavail = no_gpu.call("viewport", json!({"capture_3d": {}}), false);
+    assert_eq!(unavail["code"], "capture_3d_unavailable", "{unavail}");
+    assert_eq!(unavail["path"], "capture_3d");
+    assert_eq!(unavail["mutated"], false);
+    let still_alive = no_gpu.call("viewport", json!({}), true);
+    assert_eq!(still_alive["view_revision"], edited["view_revision"]);
+    drop(no_gpu);
+
+    // 2. Real standalone headless GPU `capture_3d` (fails closed when `ENGINE_GPU_TESTS=1` or
+    //    `PATINA_EXPECT_GPU_BACKEND` is set and no adapter can open):
+    let expected_backend = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
+    let gpu_required = expected_backend.is_some()
+        || std::env::var("ENGINE_GPU_TESTS")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    match engine_mcp::renderer3d::open_offscreen_gpu() {
+        Ok((_, adapter, _, _)) => {
+            if let Some(exp) = &expected_backend {
+                let info = adapter.get_info();
+                assert!(
+                    info.backend.to_str().eq_ignore_ascii_case(exp),
+                    "expected GPU backend {exp}, got {:?} ({})",
+                    info.backend,
+                    info.name
+                );
+            }
+        }
+        Err(err) => {
+            assert!(
+                !gpu_required,
+                "GPU required for standalone M7 capture_3d test: {err}"
+            );
+            return;
+        }
+    }
+    let mut ro = Client::with_capabilities(
+        command(root, "map.scene.json", false),
+        "ro-cap3d",
+        json!({}),
+    );
+
+    let hit = ro.call("docs_search", json!({"query": "capture_3d"}), true);
+    assert!(
+        hit["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["tool"] == "viewport"),
+        "docs_search(capture_3d) matches viewport: {hit}"
+    );
+
+    let raw_env = ro.rpc(
+        "tools/call",
+        json!({
+            "name": "viewport",
+            "arguments": {
+                "capture_3d": {
+                    "size": [320, 180],
+                    "crop": [20, 10, 160, 90],
+                    "camera_3d": { "yaw_rad": 1.1 }
+                }
+            }
+        }),
+    );
+    let raw_reply = &raw_env["result"];
+    assert_eq!(raw_reply["isError"], false, "{raw_env}");
+    assert!(
+        raw_reply["structuredContent"].get("image").is_none(),
+        "PNG base64 must be popped into content[1], never duplicated in structuredContent"
+    );
+    let sc = &raw_reply["structuredContent"];
+    assert_eq!(sc["surface"], "viewport_3d");
+    assert_eq!(sc["size"], json!([320, 180]));
+    assert_eq!(sc["crop"], json!([20, 10, 160, 90]));
+    assert_eq!(sc["width"], 160);
+    assert_eq!(sc["height"], 90);
+    assert_eq!(sc["view_revision"], "0");
+    assert!((sc["pose_3d"]["yaw_rad"].as_f64().unwrap() - 1.1).abs() < 1e-6);
+    assert_eq!(sc["renderer_3d_status"]["active"], true);
+
+    let content = raw_reply["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["mimeType"], "image/png");
+    let png1 = base64::engine::general_purpose::STANDARD
+        .decode(content[1]["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(png_ihdr_dimensions(&png1), [160, 90]);
+
+    // Ephemeral `camera_3d` in `capture_3d` must NOT mutate stored `camera_3d` or `view_revision`!
+    let after_ro = ro.call("viewport", json!({}), true);
+    assert_eq!(after_ro["view_revision"], "0");
+    assert!((after_ro["camera_3d"]["yaw_rad"].as_f64().unwrap() - 0.65).abs() < 1e-6);
+
+    // `.glb` Inspector capture over standalone MCP!
+    let glb_env = ro.rpc(
+        "tools/call",
+        json!({
+            "name": "viewport",
+            "arguments": {
+                "capture_3d": {
+                    "size": [240, 160],
+                    "glb": "models/tri.glb"
+                }
+            }
+        }),
+    );
+    let glb_reply = &glb_env["result"];
+    assert_eq!(glb_reply["isError"], false, "{glb_env}");
+    assert_eq!(glb_reply["structuredContent"]["surface"], "glb_inspector");
+    assert_eq!(glb_reply["structuredContent"]["glb"], "models/tri.glb");
+    let png_glb = base64::engine::general_purpose::STANDARD
+        .decode(glb_reply["content"][1]["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(png_ihdr_dimensions(&png_glb), [240, 160]);
+    assert_ne!(
+        glb_reply["structuredContent"]["sha256"], sc["sha256"],
+        "glb_inspector capture produces distinct PNG from cropped viewport_3d capture"
+    );
+}

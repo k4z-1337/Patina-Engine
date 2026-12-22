@@ -1,0 +1,2033 @@
+//! Shared desktop/offscreen M7 3D GPU preview and screenshot renderer (`#5507`, `#5528`).
+//!
+//! Used identically by Patina Studio (`StudioRenderer3d`, rendering into an `egui`-registered
+//! offscreen texture and servicing hosted `viewport {"capture_3d": ...}` requests) and by
+//! standalone headless `patina-mcp` (`viewport {"capture_3d": ...}` on an offscreen `wgpu` device).
+//!
+//! Guarantees 100% Studio/MCP render & read parity across:
+//! - Route A (`pixel_art`, `ScalingMode::Expand` with `internal_size = 320×180.min(target_size)`)
+//!   and Route B (`native`, `scale_factor` `0.25..=2.0`, `1×`/`4×` MSAA with fallback negotiation),
+//!   filling 100% of the requested target with zero pillarbox/letterbox bars so 3D gizmos,
+//!   wireframe outlines, picking, and shaded pixels align 1:1 across arbitrary viewport ratios.
+//! - M4 stabilized directional cascades, M6 procedural sky dome & analytical height fog, and M7
+//!   bloom, 3D-LUT colour grading, vignette, tone-mapping, and PBR / stylized-banded shading.
+//! - Explicit `AssetServer::unload` + event pump/drain eviction when `.glb` files change on disk.
+#![warn(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::cast_lossless
+)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use engine_assets::{AssetEvent, AssetServer, Handle, ImageAsset};
+use engine_core::digest::sha256_hex;
+use engine_core::world_space::{self, PixelsPerMeter};
+use engine_core::{
+    Color, Environment, Events, Resources, ScalingMode, Transform, ViewportConfig, WeatherState,
+    World, WorldClock, WorldTime,
+};
+use engine_debug::RgbaImage;
+use engine_mesh::authored_mesh::{AuthoredMesh3d, AuthoredMeshSource3d};
+use engine_mesh::gltf_loader::{
+    GlbInspectFailure, GlbInspectionReport, MAX_GLB_FILE_BYTES, check_glb_file_bytes,
+    inspect_authored_glb_with_document, load_glb_from_bytes,
+};
+use engine_mesh::light3d::{AuthoredLight3d, Light3d, LightKind3d};
+use engine_mesh::{
+    Camera3d, DirectionalShadowConfig3d, GltfSceneAsset, HeightFogSettings3d, Mesh3d, MeshAsset,
+    Projection3d, RenderResolution3d, ShadingModel3d, ShadowCascadeCount3d, SkyDomeSettings3d,
+    SkyMode3d, StandardMaterial3d, box_mesh, plane, uv_sphere,
+};
+use engine_render::mesh3d::{
+    DirectionalShadowSettings3d, Tonemap3d, extract_mesh3d, spawn_gltf_scene,
+    yup_meters_to_ground_light,
+};
+use engine_render::{
+    BloomSettings, DirectionalLight, ExternalTarget, GRADE_LUT_DEFAULT_SIZE, GpuContext,
+    GradeSettings, LightSettings, LookQuality, LookSettings, PointLight2d, Renderer, SkyLight,
+    SpotLight, VignetteSettings, extract_lighting, extract_look, extract_sprites,
+    extract_view_zoom, grade_lut_from_fn, meadow_day_rgb, read_texture_rgba8,
+};
+use engine_scene::project_path::confined_join;
+use engine_scene::viewport::gizmo3d::{document_space, resolve_entity_transform_3d};
+use engine_scene::viewport::{
+    CAMERA_3D_DEFAULT_FOV_Y_RAD, CAMERA_3D_FOCUS_LIMIT_M, CAMERA_3D_MAX_DISTANCE_M,
+    CAMERA_3D_MIN_DISTANCE_M, CAMERA_3D_PITCH_LIMIT_RAD, Camera3dFrameTarget, Camera3dPatch,
+    Camera3dState, Renderer3dQuality, Renderer3dResolution, Renderer3dRuntimeStatus,
+    Renderer3dShading, Renderer3dState, Renderer3dTonemap,
+};
+use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument, SceneEntityId};
+use glam::{DVec3, Quat, UVec2, Vec2, Vec3};
+
+/// Pixel-art base grid (`320×180`), expanded proportionally via `ScalingMode::Expand` so non-16:9
+/// editor panels render wall-to-wall without pillarbox or letterbox bars.
+pub const INTERNAL_PIXEL_ART_SIZE: UVec2 = UVec2::new(320, 180);
+
+/// Default 3D capture dimensions (`[width, height]` in pixels), matching `GAME_FRAME_SIZE`.
+pub const DEFAULT_CAPTURE_3D_SIZE: [u32; 2] = [640, 360];
+
+/// Minimum 3D capture edge in pixels.
+pub const MIN_CAPTURE_3D_DIM: u32 = 64;
+
+/// Maximum 3D capture edge in pixels.
+pub const MAX_CAPTURE_3D_DIM: u32 = 2048;
+
+/// Dark theme clear colour (`PatinaDark` & headless standalone default).
+pub const DARK_CLEAR_RGBA8: [u8; 4] = [18, 23, 29, 255];
+
+/// Light theme clear colour (`PatinaLight`).
+pub const LIGHT_CLEAR_RGBA8: [u8; 4] = [226, 224, 216, 255];
+
+/// Lossy `f64 -> f32` helper for finite numbers already clamped to `[lo, hi]` within `f32` range.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn bounded_f32(v: f64, lo: f64, hi: f64, fallback: f32) -> f32 {
+    if !v.is_finite() {
+        return fallback;
+    }
+    let clamped = v.clamp(lo, hi);
+    let out = clamped as f32;
+    if out.is_finite() { out } else { fallback }
+}
+
+/// Perspective lens + orbit camera state rendered by [`PreviewRenderer3d`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PreviewLens3d {
+    pub camera: Camera3dState,
+    pub fov_y_rad: f64,
+    pub near_m: f64,
+    pub far_m: f64,
+}
+
+impl From<Camera3dState> for PreviewLens3d {
+    fn from(camera: Camera3dState) -> Self {
+        Self {
+            camera,
+            fov_y_rad: CAMERA_3D_DEFAULT_FOV_Y_RAD,
+            near_m: 0.05,
+            far_m: 2_000.0,
+        }
+    }
+}
+
+/// What 3D content [`PreviewRenderer3d`] populates into the temporary render world.
+pub enum PreviewTarget3d<'a> {
+    /// Open/shared scene 3D Viewport Stage (`surface = "viewport_3d"`).
+    ViewportStage {
+        doc: &'a SceneDocument,
+        registry: &'a ComponentRegistry,
+        prefabs: &'a PrefabRegistry,
+        selected: &'a [SceneEntityId],
+    },
+    /// Project `.glb` 3D Model Inspector preview (`surface = "glb_inspector"`).
+    GlbInspector { rel_path: &'a str },
+}
+
+impl PreviewTarget3d<'_> {
+    #[must_use]
+    pub const fn surface_label(&self) -> &'static str {
+        match self {
+            Self::ViewportStage { .. } => "viewport_3d",
+            Self::GlbInspector { .. } => "glb_inspector",
+        }
+    }
+}
+
+/// Complete scene/view inputs for one M7 3D preview or screenshot render.
+pub struct PreviewSceneInputs3d<'a> {
+    pub project_root: &'a Path,
+    pub settings: &'a Renderer3dState,
+    pub lens: PreviewLens3d,
+    pub clear_rgba8: [u8; 4],
+    pub target: PreviewTarget3d<'a>,
+}
+
+/// Structured failure returned by [`PreviewRenderer3d::capture_scene_png`].
+#[derive(Debug, Clone)]
+pub struct Capture3dFailure {
+    pub code: &'static str,
+    pub path: &'static str,
+    pub message: String,
+    pub expected: String,
+    pub got: String,
+    pub hint: &'static str,
+}
+
+/// Raw PNG + GPU telemetry returned by [`PreviewRenderer3d::capture_scene_png`].
+#[derive(Debug, Clone)]
+pub struct Capture3dRaw {
+    pub png: Vec<u8>,
+    pub sha256: String,
+    pub size: [u32; 2],
+    pub crop: [u32; 4],
+    pub backend: String,
+    pub adapter: String,
+    pub status: Renderer3dRuntimeStatus,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct GlbStamp {
+    full_path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+}
+
+impl GlbStamp {
+    fn from_meta(full_path: PathBuf, meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let dev_ino = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        Self {
+            full_path,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev_ino,
+        }
+    }
+}
+
+struct CachedGlbScene {
+    stamp: GlbStamp,
+    scene: GltfSceneAsset,
+    min_y: f32,
+    last_used_frame: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MaterialCacheKey {
+    rgba8: [u8; 4],
+    metallic_pct: u8,
+    roughness_pct: u8,
+    banded: bool,
+    emissive: bool,
+}
+
+/// Shared `egui`-free M7 3D preview & screenshot GPU renderer.
+pub struct PreviewRenderer3d {
+    renderer: Renderer,
+    backend_name: &'static str,
+    adapter_name: String,
+    max_texture_dimension_2d: u32,
+    assets: AssetServer,
+    sim_resources: Resources,
+    render_world: Resources,
+    lut_handle: Handle<ImageAsset>,
+    box_mesh: Handle<MeshAsset>,
+    plane_mesh: Handle<MeshAsset>,
+    sphere_mesh: Handle<MeshAsset>,
+    material_cache: BTreeMap<MaterialCacheKey, Handle<StandardMaterial3d>>,
+    glb_override_cache: BTreeMap<(u64, bool), Handle<StandardMaterial3d>>,
+    glb_cache: BTreeMap<String, CachedGlbScene>,
+    retired_glb_scenes: Vec<GltfSceneAsset>,
+    frame_index: u64,
+    target_tex: wgpu::Texture,
+    target_view: wgpu::TextureView,
+    target_size: [u32; 2],
+}
+
+impl PreviewRenderer3d {
+    /// Format rendered by `ExternalTarget` (`engine_render` encodes sRGB in shader for `Rgba8Unorm`).
+    pub const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+    /// Initializes the M7 3D preview renderer on an existing `wgpu` `(instance, adapter, device, queue)`.
+    pub fn new(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let info = adapter.get_info();
+        let backend_name = info.backend.to_str();
+        let adapter_name = info.name;
+        let max_texture_dimension_2d = device.limits().max_texture_dimension_2d;
+        let clamped_size = clamp_external_size(max_texture_dimension_2d, width, height);
+        let target_tex = create_target_texture(
+            &device,
+            clamped_size[0],
+            clamped_size[1],
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        );
+        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let vp = viewport_config_for_target(
+            UVec2::new(clamped_size[0], clamped_size[1]),
+            Color::from_rgba8(
+                DARK_CLEAR_RGBA8[0],
+                DARK_CLEAR_RGBA8[1],
+                DARK_CLEAR_RGBA8[2],
+                DARK_CLEAR_RGBA8[3],
+            ),
+        );
+        let gpu = GpuContext {
+            instance,
+            adapter,
+            device,
+            queue,
+        };
+        let renderer = Renderer::new(gpu, None, &vp);
+
+        let mut assets = AssetServer::new("");
+        let lut_handle = assets.insert(grade_lut_from_fn(GRADE_LUT_DEFAULT_SIZE, meadow_day_rgb));
+        let box_mesh = assets.insert(box_mesh(Vec3::ONE));
+        let plane_mesh = assets.insert(plane(Vec2::ONE));
+        let sphere_mesh = assets.insert(uv_sphere(0.5, 24, 16));
+
+        let mut sim_resources = Resources::new();
+        // Flush initial static handles' `Loaded` events once at construction so subsequent `.glb`
+        // reloads share one monotonic `Events<AssetEvent<...>>` cursor stream.
+        assets.pump(&mut sim_resources);
+        drain_asset_event_buffers(&mut sim_resources);
+
+        Self {
+            renderer,
+            backend_name,
+            adapter_name,
+            max_texture_dimension_2d,
+            assets,
+            sim_resources,
+            render_world: Resources::new(),
+            lut_handle,
+            box_mesh,
+            plane_mesh,
+            sphere_mesh,
+            material_cache: BTreeMap::new(),
+            glb_override_cache: BTreeMap::new(),
+            glb_cache: BTreeMap::new(),
+            retired_glb_scenes: Vec::new(),
+            frame_index: 0,
+            target_tex,
+            target_view,
+            target_size: clamped_size,
+        }
+    }
+
+    /// Opens an offscreen headless `wgpu` device (honoring `WGPU_BACKEND` strictly when set, else
+    /// trying primary backends then GL) and constructs a [`PreviewRenderer3d`].
+    pub fn open_offscreen(width: u32, height: u32) -> Result<Self, String> {
+        let (instance, adapter, device, queue) = open_offscreen_gpu()?;
+        Ok(Self::new(instance, adapter, device, queue, width, height))
+    }
+
+    /// Active offscreen display target dimensions `[width, height]` in physical pixels.
+    #[inline]
+    #[must_use]
+    pub const fn target_size(&self) -> [u32; 2] {
+        self.target_size
+    }
+
+    /// View of the primary display target texture (`RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC`).
+    #[inline]
+    #[must_use]
+    pub const fn target_view(&self) -> &wgpu::TextureView {
+        &self.target_view
+    }
+
+    /// Backend identifier (`"vulkan"`, `"metal"`, `"dx12"`, `"gl"`, ...).
+    #[inline]
+    #[must_use]
+    pub const fn backend_name(&self) -> &'static str {
+        self.backend_name
+    }
+
+    /// Adapter display name reported by `wgpu`.
+    #[inline]
+    #[must_use]
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
+    /// Maximum 2D texture edge supported by the active device.
+    #[inline]
+    #[must_use]
+    pub const fn max_texture_dimension_2d(&self) -> u32 {
+        self.max_texture_dimension_2d
+    }
+
+    /// Reference to the underlying [`Renderer`].
+    #[inline]
+    #[must_use]
+    pub const fn inner_renderer(&self) -> &Renderer {
+        &self.renderer
+    }
+
+    /// Number of `.glb` scenes currently resident in `glb_cache` (exposed for cache/eviction tests).
+    #[inline]
+    #[must_use]
+    pub fn cached_glb_count(&self) -> usize {
+        self.glb_cache.len()
+    }
+
+    /// Number of resident `.glb` shading-override materials (exposed for cache/eviction tests).
+    #[inline]
+    #[must_use]
+    pub fn cached_glb_override_material_count(&self) -> usize {
+        self.glb_override_cache.len()
+    }
+
+    /// Deterministic inactive status reported when no 3D surface is actively displayed (e.g. Studio
+    /// is in 2D view, Play mode, or another non-3D tab), preserving known device capabilities
+    /// while clearing active sizes, pass counters, and errors.
+    #[must_use]
+    pub fn inactive_status(&self) -> Renderer3dRuntimeStatus {
+        let msaa4 = self.renderer.msaa4_support();
+        Renderer3dRuntimeStatus {
+            active: false,
+            surface: None,
+            backend: Some(self.backend_name),
+            msaa4_color_resolve: msaa4.color_resolve,
+            msaa4_depth: msaa4.depth,
+            max_texture_dimension_2d: self.max_texture_dimension_2d,
+            ..Renderer3dRuntimeStatus::default()
+        }
+    }
+
+    /// Reads back the latest rendered primary `Rgba8Unorm` frame from the GPU (`width * height * 4` bytes).
+    pub fn readback_rgba8(&self) -> Result<Vec<u8>, String> {
+        read_texture_rgba8(self.renderer.gpu(), &self.target_tex).map_err(|e| e.to_string())
+    }
+
+    /// Ensures the primary display target texture matches `clamp_external_size(..., width, height)`.
+    /// Returns `true` if `target_tex` / `target_view` was reallocated.
+    pub fn ensure_size(&mut self, width: u32, height: u32) -> bool {
+        let next = clamp_external_size(self.max_texture_dimension_2d, width, height);
+        if next == self.target_size {
+            return false;
+        }
+        let device = &self.renderer.gpu().device;
+        self.target_tex = create_target_texture(
+            device,
+            next[0],
+            next[1],
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        );
+        self.target_view = self
+            .target_tex
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.target_size = next;
+        true
+    }
+
+    /// Renders `inputs` into the primary display target texture (`self.target_tex`), resizing it
+    /// if needed. Returns `(status, target_resized)`.
+    pub fn render_to_display_target(
+        &mut self,
+        inputs: &PreviewSceneInputs3d<'_>,
+        requested_output_px: [u32; 2],
+    ) -> (Renderer3dRuntimeStatus, bool) {
+        let resized = self.ensure_size(requested_output_px[0], requested_output_px[1]);
+        let external = ExternalTarget {
+            view: self.target_view.clone(),
+            size: UVec2::new(self.target_size[0], self.target_size[1]),
+            format: Self::TARGET_FORMAT,
+        };
+        let status = self.render_into_target(inputs, &external, inputs.target.surface_label());
+        (status, resized)
+    }
+
+    /// Renders `inputs` into a dedicated offscreen capture texture (never disturbing Studio's
+    /// primary `egui` `target_tex` or `renderer_3d_runtime_status`), reads back RGBA8 pixels,
+    /// crops to `crop` (or the full `[width, height]`), and encodes a bounded PNG + SHA-256 digest.
+    pub fn capture_scene_png(
+        &mut self,
+        inputs: &PreviewSceneInputs3d<'_>,
+        requested_size_px: [u32; 2],
+        crop: Option<[u32; 4]>,
+    ) -> Result<Capture3dRaw, Capture3dFailure> {
+        let [w, h] = requested_size_px;
+        if w > self.max_texture_dimension_2d || h > self.max_texture_dimension_2d {
+            return Err(Capture3dFailure {
+                code: "capture_3d_size_exceeds_device",
+                path: "capture_3d.size",
+                message: format!(
+                    "Requested 3D capture size {w}x{h} exceeds this GPU's {}px 2D texture limit.",
+                    self.max_texture_dimension_2d
+                ),
+                expected: format!(
+                    "width and height in {MIN_CAPTURE_3D_DIM}..={}",
+                    self.max_texture_dimension_2d.min(MAX_CAPTURE_3D_DIM)
+                ),
+                got: format!("[{w}, {h}]"),
+                hint: "Request a smaller capture_3d.size within the device's max_texture_dimension_2d.",
+            });
+        }
+        let crop_rect = crop.unwrap_or([0, 0, w, h]);
+        let capture_tex = create_target_texture(
+            &self.renderer.gpu().device,
+            w,
+            h,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let capture_view = capture_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let external = ExternalTarget {
+            view: capture_view,
+            size: UVec2::new(w, h),
+            format: Self::TARGET_FORMAT,
+        };
+        let status = self.render_into_target(inputs, &external, inputs.target.surface_label());
+        if let Some(err_code) = status.native_target_error {
+            return Err(Capture3dFailure {
+                code: err_code,
+                path: "capture_3d.size",
+                message: format!(
+                    "3D native render target ({}x{} at scale_factor {:.2}) was refused by device limits ({err_code}).",
+                    status.native_size_px[0],
+                    status.native_size_px[1],
+                    inputs.settings.scale_factor
+                ),
+                expected: format!(
+                    "scaled native dimensions <= {}px",
+                    self.max_texture_dimension_2d
+                ),
+                got: format!(
+                    "[{} , {}]",
+                    status.native_size_px[0], status.native_size_px[1]
+                ),
+                hint: "Reduce renderer_3d.scale_factor or capture_3d.size, or switch renderer_3d.resolution to pixel_art.",
+            });
+        }
+        let rgba8 = read_texture_rgba8(self.renderer.gpu(), &capture_tex).map_err(|e| {
+            Capture3dFailure {
+                code: "capture_3d_failed",
+                path: "capture_3d",
+                message: format!("Could not read back 3D capture pixels from GPU: {e}"),
+                expected: format!("a {w}x{h} Rgba8Unorm readback"),
+                got: e.to_string(),
+                hint: "Check GPU availability and retry viewport capture_3d.",
+            }
+        })?;
+        let png =
+            crop_and_encode_png(&rgba8, [w, h], crop_rect).map_err(|reason| Capture3dFailure {
+                code: "capture_3d_failed",
+                path: "capture_3d",
+                message: format!("Could not encode 3D capture PNG: {reason}"),
+                expected: "valid RGBA8 image crop and PNG encoding".into(),
+                got: reason,
+                hint: "Verify capture_3d.size and capture_3d.crop bounds and retry.",
+            })?;
+        let sha256 = sha256_hex(&png);
+        Ok(Capture3dRaw {
+            png,
+            sha256,
+            size: [w, h],
+            crop: crop_rect,
+            backend: self.backend_name.to_owned(),
+            adapter: self.adapter_name.clone(),
+            status,
+        })
+    }
+
+    /// Evaluates [`RenderResolution3d::Native`] directly against an explicit `ExternalTarget`
+    /// texture (used by GPU tests to verify oversized `native_target_too_large` refusal without
+    /// clamping the external target first).
+    pub fn render_minimal_external(
+        &mut self,
+        settings: &Renderer3dState,
+        external: &ExternalTarget,
+    ) -> Renderer3dRuntimeStatus {
+        self.begin_frame();
+        let clear = Color::from_rgba8(
+            DARK_CLEAR_RGBA8[0],
+            DARK_CLEAR_RGBA8[1],
+            DARK_CLEAR_RGBA8[2],
+            DARK_CLEAR_RGBA8[3],
+        );
+        let vp = viewport_config_for_target(external.size, clear);
+        let scale_f32 = bounded_f32(settings.scale_factor, 0.25, 2.0, 1.0);
+        let requested_msaa = if settings.msaa_samples == 4 { 4 } else { 1 };
+        let resolution = match settings.resolution {
+            Renderer3dResolution::PixelArt => RenderResolution3d::PixelArtSceneTarget,
+            Renderer3dResolution::Native => RenderResolution3d::Native {
+                scale_factor: scale_f32,
+                msaa_samples: requested_msaa,
+            },
+        };
+        let mut world = World::new();
+        world.spawn((
+            Camera3d {
+                resolution,
+                ..Camera3d::default()
+            },
+            Transform::from_xyz(0.0, 2.0, 6.0),
+        ));
+
+        self.sim_resources.insert(vp);
+        self.sim_resources.insert(map_tonemap(settings.tonemap));
+        let _ = self.sim_resources.remove::<SkyDomeSettings3d>();
+        let _ = self.sim_resources.remove::<HeightFogSettings3d>();
+        let _ = self.sim_resources.remove::<DirectionalShadowSettings3d>();
+        let _ = self.sim_resources.remove::<LookSettings>();
+
+        self.assets.pump(&mut self.sim_resources);
+        let assets = std::mem::replace(&mut self.assets, AssetServer::new(""));
+        self.sim_resources.insert(assets);
+
+        extract_look(&world, &self.sim_resources, &mut self.render_world);
+        extract_lighting(&world, &self.sim_resources, &mut self.render_world);
+        extract_sprites(&world, &self.sim_resources, &mut self.render_world);
+        extract_view_zoom(&world, &self.sim_resources, &mut self.render_world);
+        extract_mesh3d(&world, &self.sim_resources, &mut self.render_world);
+
+        let frame_stats =
+            self.renderer
+                .render_to_external(&self.render_world, &self.sim_resources, external);
+        self.assets = self
+            .sim_resources
+            .remove::<AssetServer>()
+            .unwrap_or_else(|| AssetServer::new(""));
+        drain_asset_event_buffers(&mut self.sim_resources);
+
+        let mesh_stats = self.renderer.mesh3d_stats();
+        let msaa4 = self.renderer.msaa4_support();
+        let is_native = settings.resolution == Renderer3dResolution::Native;
+        let fog_density = if mesh_stats.active_fog_density.is_finite() {
+            mesh_stats.active_fog_density
+        } else {
+            0.0
+        };
+        Renderer3dRuntimeStatus {
+            active: frame_stats.rendered,
+            surface: Some("external"),
+            backend: Some(self.backend_name),
+            output_size_px: [external.size.x, external.size.y],
+            logical_size_px: [frame_stats.logical_size.x, frame_stats.logical_size.y],
+            native_size_px: [mesh_stats.native_size.x, mesh_stats.native_size.y],
+            native_resampled: mesh_stats.native_resampled,
+            requested_scale: if is_native { scale_f32 } else { 1.0 },
+            requested_msaa_samples: if is_native { requested_msaa } else { 1 },
+            effective_msaa_samples: if frame_stats.native_target_error.is_some() {
+                0
+            } else {
+                mesh_stats.msaa_samples
+            },
+            msaa4_color_resolve: msaa4.color_resolve,
+            msaa4_depth: msaa4.depth,
+            msaa_fallback: mesh_stats.msaa_fallback,
+            native_target_error: frame_stats.native_target_error.map(|e| e.code),
+            max_texture_dimension_2d: self.max_texture_dimension_2d,
+            drawn_submeshes: mesh_stats.drawn_submeshes,
+            culled_submeshes: mesh_stats.culled_submeshes,
+            draw_calls: frame_stats.draw_calls.saturating_add(mesh_stats.draw_calls),
+            shadow_passes: mesh_stats.shadow_passes,
+            shadow_atlas_bytes: mesh_stats.shadow_atlas_bytes,
+            sky_drawn: mesh_stats.sky_drawn,
+            active_fog_density: fog_density,
+            bloom_active: false,
+            bloom_levels: 0,
+            grade_active: false,
+            vignette_active: false,
+        }
+    }
+
+    fn begin_frame(&mut self) {
+        self.frame_index = self.frame_index.saturating_add(1);
+        for scene in self.retired_glb_scenes.drain(..) {
+            unload_gltf_scene(&mut self.assets, &mut self.glb_override_cache, &scene);
+        }
+    }
+
+    fn render_into_target(
+        &mut self,
+        inputs: &PreviewSceneInputs3d<'_>,
+        external: &ExternalTarget,
+        surface_label: &'static str,
+    ) -> Renderer3dRuntimeStatus {
+        self.begin_frame();
+        let settings = inputs.settings;
+        let clear = Color::from_rgba8(
+            inputs.clear_rgba8[0],
+            inputs.clear_rgba8[1],
+            inputs.clear_rgba8[2],
+            inputs.clear_rgba8[3],
+        );
+        let vp = viewport_config_for_target(external.size, clear);
+
+        let mut world = World::new();
+
+        // 1. Active 3D camera (`PixelArtSceneTarget` vs `Native { scale_factor, msaa_samples }`).
+        let scale_f32 = bounded_f32(settings.scale_factor, 0.25, 2.0, 1.0);
+        let requested_msaa = if settings.msaa_samples == 4 { 4 } else { 1 };
+        let resolution = match settings.resolution {
+            Renderer3dResolution::PixelArt => RenderResolution3d::PixelArtSceneTarget,
+            Renderer3dResolution::Native => RenderResolution3d::Native {
+                scale_factor: scale_f32,
+                msaa_samples: requested_msaa,
+            },
+        };
+        let cam_pose = inputs.lens.camera.pose();
+        let cam_tf = Transform {
+            position: Vec3::new(
+                bounded_f32(cam_pose.position_m[0], -100_000.0, 100_000.0, 0.0),
+                bounded_f32(cam_pose.position_m[1], -100_000.0, 100_000.0, 4.0),
+                bounded_f32(cam_pose.position_m[2], -100_000.0, 100_000.0, 10.0),
+            ),
+            rotation: Quat::from_xyzw(
+                bounded_f32(cam_pose.rotation_xyzw[0], -2.0, 2.0, 0.0),
+                bounded_f32(cam_pose.rotation_xyzw[1], -2.0, 2.0, 0.0),
+                bounded_f32(cam_pose.rotation_xyzw[2], -2.0, 2.0, 0.0),
+                bounded_f32(cam_pose.rotation_xyzw[3], -2.0, 2.0, 1.0),
+            )
+            .normalize(),
+            scale: Vec3::ONE,
+        };
+        let near = bounded_f32(inputs.lens.near_m, 0.005, 100.0, 0.05);
+        let far = bounded_f32(inputs.lens.far_m, f64::from(near) + 1.0, 100_000.0, 2_000.0);
+        let cam3d = Camera3d {
+            resolution,
+            projection: Projection3d::Perspective {
+                fov_y_radians: bounded_f32(
+                    inputs.lens.fov_y_rad,
+                    0.1,
+                    2.8,
+                    std::f32::consts::FRAC_PI_4,
+                ),
+                near,
+                far,
+            },
+            sky_mode: SkyMode3d::SolidColor(clear),
+            exposure: bounded_f32(settings.exposure, 0.0001, 64.0, 1.0),
+            ..Camera3d::default()
+        };
+        world.spawn((cam3d, cam_tf));
+
+        // Single local-light intensity scale passed exclusively via `LookSettings.lights.intensity`
+        // (`lamp_scale` in `extract_mesh3d`), never multiplied a second time onto individual lights.
+        let lamp_scale = if settings.local_lights {
+            bounded_f32(settings.local_light_intensity, 0.0, 16.0, 1.0)
+        } else {
+            0.0
+        };
+
+        // 2. Scene / `.glb` geometry & authored lights.
+        let mut has_authored_dir_light = false;
+        let mut has_authored_local_light = false;
+        match &inputs.target {
+            PreviewTarget3d::GlbInspector { rel_path } => {
+                self.populate_glb_preview_world(
+                    &mut world,
+                    inputs.project_root,
+                    rel_path,
+                    settings.shading,
+                );
+            }
+            PreviewTarget3d::ViewportStage {
+                doc,
+                registry,
+                prefabs,
+                selected,
+            } => {
+                let (dir_found, local_found) = self.populate_scene_stage_world(
+                    &mut world,
+                    inputs.project_root,
+                    doc,
+                    registry,
+                    prefabs,
+                    selected,
+                    settings.shading,
+                    settings.shadows,
+                    settings.local_lights && lamp_scale > 0.0,
+                );
+                has_authored_dir_light = dir_found;
+                has_authored_local_light = local_found;
+            }
+        }
+
+        // 3. Diurnal sun/moon + SkyLight + optional local fill light when none authored.
+        let focus_m = inputs.lens.camera.focus_m;
+        let sky_light = spawn_diurnal_lights(
+            &mut world,
+            settings,
+            Vec3::new(
+                bounded_f32(focus_m[0], -100_000.0, 100_000.0, 0.0),
+                bounded_f32(focus_m[1], -100_000.0, 100_000.0, 0.0),
+                bounded_f32(focus_m[2], -100_000.0, 100_000.0, 0.0),
+            ),
+            !has_authored_dir_light,
+            !has_authored_local_light,
+            lamp_scale,
+        );
+
+        // 4. Simulation & M4/M6/M7 resources on persistent `self.sim_resources`.
+        self.sim_resources.insert(vp);
+        self.sim_resources.insert(map_tonemap(settings.tonemap));
+        self.sim_resources.insert(sky_light);
+
+        let clock = WorldClock::new(WorldTime::from_hour(
+            0,
+            settings.time_of_day_hours.clamp(0.0, 24.0),
+        ));
+        let mut weather = WeatherState::CLEAR;
+        weather.fog_density = bounded_f32(settings.fog_density, 0.0, 1.0, 0.0);
+        weather.cloud_cover = bounded_f32(settings.cloud_cover, 0.0, 1.0, 0.0);
+        self.sim_resources
+            .insert(Environment::new(clock.snapshot(), weather));
+
+        if settings.shadows {
+            let cascades = if settings.shadow_cascades == 1 {
+                ShadowCascadeCount3d::One
+            } else {
+                ShadowCascadeCount3d::Two
+            };
+            self.sim_resources.insert(DirectionalShadowSettings3d {
+                enabled: true,
+                config: DirectionalShadowConfig3d {
+                    cascades,
+                    cascade_resolution: settings.shadow_resolution.clamp(256, 2048),
+                    max_distance: bounded_f32(settings.shadow_max_distance_m, 1.0, 10_000.0, 48.0),
+                    pcf_3x3: settings.shadow_pcf_3x3,
+                    ..DirectionalShadowConfig3d::default()
+                },
+            });
+        } else {
+            self.sim_resources
+                .insert(DirectionalShadowSettings3d::disabled());
+        }
+
+        if settings.sky_dome {
+            self.sim_resources.insert(
+                SkyDomeSettings3d::default()
+                    .with_sun_disc_intensity(bounded_f32(
+                        settings.sky_sun_disc_intensity,
+                        0.0,
+                        64.0,
+                        3.2,
+                    ))
+                    .with_star_intensity(bounded_f32(settings.sky_star_intensity, 0.0, 16.0, 0.85)),
+            );
+        } else {
+            let _ = self.sim_resources.remove::<SkyDomeSettings3d>();
+        }
+
+        if settings.height_fog {
+            self.sim_resources.insert(HeightFogSettings3d {
+                enabled: true,
+                max_extinction: bounded_f32(settings.fog_max_extinction, 0.0, 10.0, 0.045),
+                height_falloff_per_m: bounded_f32(
+                    settings.fog_height_falloff_per_m,
+                    0.0,
+                    50.0,
+                    0.18,
+                ),
+                start_distance_m: bounded_f32(settings.fog_start_distance_m, 0.0, 10_000.0, 1.5),
+                max_opacity: bounded_f32(settings.fog_max_opacity, 0.0, 1.0, 0.95),
+                ..HeightFogSettings3d::default()
+            });
+        } else {
+            let _ = self.sim_resources.remove::<HeightFogSettings3d>();
+        }
+
+        let look = LookSettings {
+            quality: map_quality(settings.quality),
+            gl_quality_cap: map_quality(settings.gl_quality_cap),
+            lights: LightSettings {
+                enabled: settings.local_lights,
+                intensity: lamp_scale,
+            },
+            bloom: BloomSettings {
+                enabled: settings.bloom,
+                threshold: bounded_f32(settings.bloom_threshold, 0.0, 4.0, 0.86),
+                intensity: bounded_f32(settings.bloom_intensity, 0.0, 8.0, 0.35),
+                ..BloomSettings::default()
+            },
+            grade: GradeSettings {
+                enabled: settings.grade,
+                lut: Some(self.lut_handle.clone()),
+                strength: bounded_f32(settings.grade_strength, 0.0, 1.0, 1.0),
+                ..GradeSettings::default()
+            },
+            vignette: VignetteSettings {
+                enabled: settings.vignette,
+                edge_opacity: bounded_f32(settings.vignette_opacity, 0.0, 1.0, 0.35),
+                ..VignetteSettings::default()
+            },
+            ..LookSettings::default()
+        };
+        self.sim_resources.insert(look);
+
+        // Flush any `AssetEvent::Loaded` / `AssetEvent::Unloaded` queued on `self.assets` into
+        // `self.sim_resources` before lending `self.assets` for extraction and GPU render.
+        self.assets.pump(&mut self.sim_resources);
+        let assets = std::mem::replace(&mut self.assets, AssetServer::new(""));
+        self.sim_resources.insert(assets);
+
+        extract_look(&world, &self.sim_resources, &mut self.render_world);
+        extract_lighting(&world, &self.sim_resources, &mut self.render_world);
+        extract_sprites(&world, &self.sim_resources, &mut self.render_world);
+        extract_view_zoom(&world, &self.sim_resources, &mut self.render_world);
+        extract_mesh3d(&world, &self.sim_resources, &mut self.render_world);
+
+        let frame_stats =
+            self.renderer
+                .render_to_external(&self.render_world, &self.sim_resources, external);
+
+        self.assets = self
+            .sim_resources
+            .remove::<AssetServer>()
+            .unwrap_or_else(|| AssetServer::new(""));
+        drain_asset_event_buffers(&mut self.sim_resources);
+
+        let mesh_stats = self.renderer.mesh3d_stats();
+        let look_stats = self.renderer.look_stats();
+        let msaa4 = self.renderer.msaa4_support();
+        let is_native = settings.resolution == Renderer3dResolution::Native;
+        let effective_msaa = if frame_stats.native_target_error.is_some() {
+            0
+        } else if is_native {
+            mesh_stats.msaa_samples.max(1)
+        } else {
+            1
+        };
+        let fog_density = if mesh_stats.active_fog_density.is_finite() {
+            mesh_stats.active_fog_density
+        } else {
+            0.0
+        };
+
+        Renderer3dRuntimeStatus {
+            active: frame_stats.rendered,
+            surface: Some(surface_label),
+            backend: Some(self.backend_name),
+            output_size_px: [frame_stats.output_size.x, frame_stats.output_size.y],
+            logical_size_px: [frame_stats.logical_size.x, frame_stats.logical_size.y],
+            native_size_px: [mesh_stats.native_size.x, mesh_stats.native_size.y],
+            native_resampled: mesh_stats.native_resampled,
+            requested_scale: if is_native { scale_f32 } else { 1.0 },
+            requested_msaa_samples: if is_native { requested_msaa } else { 1 },
+            effective_msaa_samples: effective_msaa,
+            msaa4_color_resolve: msaa4.color_resolve,
+            msaa4_depth: msaa4.depth,
+            msaa_fallback: mesh_stats.msaa_fallback,
+            native_target_error: frame_stats.native_target_error.map(|e| e.code),
+            max_texture_dimension_2d: self.max_texture_dimension_2d,
+            drawn_submeshes: mesh_stats.drawn_submeshes,
+            culled_submeshes: mesh_stats.culled_submeshes,
+            draw_calls: frame_stats.draw_calls.saturating_add(mesh_stats.draw_calls),
+            shadow_passes: mesh_stats.shadow_passes,
+            shadow_atlas_bytes: mesh_stats.shadow_atlas_bytes,
+            sky_drawn: mesh_stats.sky_drawn,
+            active_fog_density: fog_density,
+            bloom_active: look_stats.bloom_levels > 0,
+            bloom_levels: look_stats.bloom_levels,
+            grade_active: look_stats.graded,
+            vignette_active: look_stats.post_target_used && look_stats.active.vignette,
+        }
+    }
+
+    fn cached_material(
+        &mut self,
+        rgba8: [u8; 4],
+        metallic_pct: u8,
+        roughness_pct: u8,
+        shading: Renderer3dShading,
+        emissive: bool,
+    ) -> Handle<StandardMaterial3d> {
+        let banded = shading == Renderer3dShading::StylizedBanded;
+        let key = MaterialCacheKey {
+            rgba8,
+            metallic_pct,
+            roughness_pct,
+            banded,
+            emissive,
+        };
+        if let Some(existing) = self.material_cache.get(&key) {
+            return existing.clone();
+        }
+        let base_color = Color::from_rgba8(rgba8[0], rgba8[1], rgba8[2], rgba8[3]);
+        let mut mat = make_surface_material(
+            base_color,
+            f32::from(metallic_pct) / 100.0,
+            f32::from(roughness_pct) / 100.0,
+            shading,
+        );
+        if emissive {
+            mat.emissive = Color::from_rgba8(255, 220, 150, 255);
+            mat.emissive_intensity = 2.4;
+        }
+        let handle = self.assets.insert(mat);
+        self.material_cache.insert(key, handle.clone());
+        handle
+    }
+
+    fn populate_glb_preview_world(
+        &mut self,
+        world: &mut World,
+        project_root: &Path,
+        rel_path: &str,
+        shading_override: Renderer3dShading,
+    ) {
+        let Some((scene, min_y)) = self.load_or_get_cached_glb(project_root, rel_path) else {
+            return;
+        };
+        let spawned = spawn_gltf_scene(world, &scene, Transform::default());
+        apply_shading_override_to_spawned(
+            world,
+            &mut self.assets,
+            &mut self.glb_override_cache,
+            &spawned.mesh_entities,
+            shading_override,
+            Color::WHITE,
+            true,
+            true,
+        );
+
+        // Reference shadow-receiving ground plinth beneath the `.glb` asset's lowest point.
+        let floor_mat = self.cached_material([62, 70, 78, 255], 5, 88, shading_override, false);
+        let mut floor_mesh = Mesh3d::single(self.plane_mesh.clone(), floor_mat);
+        floor_mesh.cast_shadows = false;
+        floor_mesh.receive_shadows = true;
+        world.spawn((
+            Transform {
+                position: Vec3::new(0.0, min_y - 0.02, 0.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::new(24.0, 1.0, 24.0),
+            },
+            floor_mesh,
+        ));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn populate_scene_stage_world(
+        &mut self,
+        world: &mut World,
+        project_root: &Path,
+        doc: &SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+        selected: &[SceneEntityId],
+        shading_override: Renderer3dShading,
+        shadows_enabled: bool,
+        local_lights_active: bool,
+    ) -> (bool, bool) {
+        let space = document_space(doc);
+
+        // Shadow-receiving ground plane so directional shadows, local lights, and height fog
+        // have an immediate, tangible reference surface in Studio's 3D Viewport Stage.
+        let ground_mat = self.cached_material([58, 68, 64, 255], 4, 90, shading_override, false);
+        let mut ground = Mesh3d::single(self.plane_mesh.clone(), ground_mat);
+        ground.cast_shadows = false;
+        ground.receive_shadows = true;
+        world.spawn((
+            Transform {
+                position: Vec3::new(0.0, -0.01, 0.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::new(40.0, 1.0, 40.0),
+            },
+            ground,
+        ));
+
+        // Subtle HDR emissive calibration beacon near the origin so M7 bloom has an explicit
+        // >1.0 HDR highlight even on matte scenes.
+        let beacon_mat = self.cached_material([245, 210, 145, 255], 20, 35, shading_override, true);
+        world.spawn((
+            Transform {
+                position: Vec3::new(0.0, 0.14, 0.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::splat(0.28),
+            },
+            Mesh3d::single(self.sphere_mesh.clone(), beacon_mat),
+        ));
+
+        let mut saw_dir_light = false;
+        let mut saw_local_light = false;
+        let ppm = PixelsPerMeter::DEFAULT;
+
+        for (&id, rec) in &doc.entities {
+            let Some(t) = resolve_entity_transform_3d(doc, registry, prefabs, space, id) else {
+                continue;
+            };
+            // Centered directly on `t.position_m` in both 2D and 3D documents so shaded proxy boxes
+            // and authored meshes match Studio's wireframe outlines, gizmo pivots, and ray picking 1:1.
+            let pos = Vec3::new(
+                bounded_f32(t.position_m.x, -100_000.0, 100_000.0, 0.0),
+                bounded_f32(t.position_m.y, -100_000.0, 100_000.0, 0.0),
+                bounded_f32(t.position_m.z, -100_000.0, 100_000.0, 0.0),
+            );
+            let rot = Quat::from_xyzw(
+                bounded_f32(t.rotation_xyzw[0], -2.0, 2.0, 0.0),
+                bounded_f32(t.rotation_xyzw[1], -2.0, 2.0, 0.0),
+                bounded_f32(t.rotation_xyzw[2], -2.0, 2.0, 0.0),
+                bounded_f32(t.rotation_xyzw[3], -2.0, 2.0, 1.0),
+            )
+            .normalize();
+            let authored_scale = Vec3::new(
+                signed_scale_f32(t.scale.x),
+                signed_scale_f32(t.scale.y),
+                signed_scale_f32(t.scale.z),
+            );
+            let proxy_scale = Vec3::new(
+                bounded_f32(t.scale.x.abs(), 0.15, 500.0, 1.0),
+                bounded_f32(t.scale.y.abs(), 0.15, 500.0, 1.0),
+                bounded_f32(t.scale.z.abs(), 0.15, 500.0, 1.0),
+            );
+
+            // Spawn authored `engine.light3d` if present on this entity.
+            if let Some(raw_light) = rec.components.get(engine_scene::scene3d::LIGHT)
+                && let Ok(authored) = serde_json::from_value::<AuthoredLight3d>(raw_light.clone())
+                && let Ok(light3d) = Light3d::from_authored(authored)
+            {
+                let world_dir = (rot * light3d.local_direction()).normalize_or_zero();
+                let lin = light3d.linear_rgb();
+                match light3d.kind() {
+                    LightKind3d::Directional if world_dir.length_squared() > 0.25 => {
+                        world.spawn((DirectionalLight {
+                            direction: world_space::yup_to_xyh(world_dir),
+                            color: lin,
+                            intensity: light3d.intensity(),
+                            shadows: shadows_enabled && light3d.casts_shadows(),
+                        },));
+                        saw_dir_light = true;
+                    }
+                    LightKind3d::Point if local_lights_active => {
+                        let (tf_2d, height) = yup_meters_to_ground_light(pos, ppm);
+                        let srgb = Color::rgb(
+                            engine_mesh::linear_channel_to_srgb(lin.x),
+                            engine_mesh::linear_channel_to_srgb(lin.y),
+                            engine_mesh::linear_channel_to_srgb(lin.z),
+                        );
+                        world.spawn((
+                            tf_2d,
+                            height,
+                            PointLight2d::new(srgb, light3d.radius_m() * ppm.as_f32())
+                                .with_intensity(light3d.intensity()),
+                        ));
+                        saw_local_light = true;
+                    }
+                    LightKind3d::Spot
+                        if local_lights_active && world_dir.length_squared() > 0.25 =>
+                    {
+                        let (tf_2d, height) = yup_meters_to_ground_light(pos, ppm);
+                        let srgb = Color::rgb(
+                            engine_mesh::linear_channel_to_srgb(lin.x),
+                            engine_mesh::linear_channel_to_srgb(lin.y),
+                            engine_mesh::linear_channel_to_srgb(lin.z),
+                        );
+                        let inner_deg = bounded_f32(light3d.authored().inner_deg, 0.0, 180.0, 15.0);
+                        let outer_deg =
+                            bounded_f32(light3d.authored().outer_deg, 0.01, 180.0, 30.0);
+                        world.spawn((
+                            tf_2d,
+                            height,
+                            SpotLight::new(
+                                srgb,
+                                light3d.radius_m() * ppm.as_f32(),
+                                world_space::yup_to_xyh(world_dir),
+                            )
+                            .with_intensity(light3d.intensity())
+                            .with_cone(inner_deg, outer_deg),
+                        ));
+                        saw_local_light = true;
+                    }
+                    _ => {}
+                }
+            }
+
+            // Spawn authored `engine.mesh3d` or a clean 3D proxy mesh for the entity.
+            let is_selected = selected.contains(&id);
+            let default_rgba8 = if is_selected {
+                [102, 198, 184, 255]
+            } else {
+                entity_palette_rgba8(id.0)
+            };
+
+            if let Some(raw_mesh) = rec.components.get(engine_scene::scene3d::MESH)
+                && let Ok(authored_mesh) =
+                    serde_json::from_value::<AuthoredMesh3d>(raw_mesh.clone())
+                && authored_mesh.validate().is_ok()
+            {
+                let tint = Color::rgba(
+                    bounded_f32(authored_mesh.tint[0], 0.0, 1.0, 1.0),
+                    bounded_f32(authored_mesh.tint[1], 0.0, 1.0, 1.0),
+                    bounded_f32(authored_mesh.tint[2], 0.0, 1.0, 1.0),
+                    bounded_f32(authored_mesh.tint[3], 0.0, 1.0, 1.0),
+                );
+                match authored_mesh.source {
+                    AuthoredMeshSource3d::Glb => {
+                        if let Some((glb_scene, _)) =
+                            self.load_or_get_cached_glb(project_root, &authored_mesh.glb)
+                        {
+                            let spawned = spawn_gltf_scene(
+                                world,
+                                &glb_scene,
+                                Transform {
+                                    position: pos,
+                                    rotation: rot,
+                                    scale: authored_scale,
+                                },
+                            );
+                            apply_shading_override_to_spawned(
+                                world,
+                                &mut self.assets,
+                                &mut self.glb_override_cache,
+                                &spawned.mesh_entities,
+                                shading_override,
+                                tint,
+                                authored_mesh.cast_shadows,
+                                authored_mesh.receive_shadows,
+                            );
+                            continue;
+                        }
+                    }
+                    source => {
+                        let mesh_h = match source {
+                            AuthoredMeshSource3d::Box | AuthoredMeshSource3d::Glb => {
+                                self.box_mesh.clone()
+                            }
+                            AuthoredMeshSource3d::Plane => self.plane_mesh.clone(),
+                            AuthoredMeshSource3d::Sphere => self.sphere_mesh.clone(),
+                        };
+                        let mat_h =
+                            self.cached_material(default_rgba8, 12, 52, shading_override, false);
+                        let mut m = Mesh3d::single(mesh_h, mat_h);
+                        m.tint = tint;
+                        m.cast_shadows = authored_mesh.cast_shadows;
+                        m.receive_shadows = authored_mesh.receive_shadows;
+                        world.spawn((
+                            Transform {
+                                position: pos,
+                                rotation: rot,
+                                scale: authored_scale,
+                            },
+                            m,
+                        ));
+                        continue;
+                    }
+                }
+            }
+
+            let mat_h = self.cached_material(default_rgba8, 15, 48, shading_override, false);
+            world.spawn((
+                Transform {
+                    position: pos,
+                    rotation: rot,
+                    scale: proxy_scale,
+                },
+                Mesh3d::single(self.box_mesh.clone(), mat_h),
+            ));
+        }
+
+        // If the scene has zero entities at all, spawn one centered 1 m reference cube so
+        // creators adjusting M7 renderer controls on an empty canvas still see live shading/shadows.
+        if doc.entities.is_empty() {
+            let mat_h = self.cached_material([186, 152, 112, 255], 18, 42, shading_override, false);
+            world.spawn((
+                Transform::from_xyz(0.0, 0.5, 0.0),
+                Mesh3d::single(self.box_mesh.clone(), mat_h),
+            ));
+        }
+
+        (saw_dir_light, saw_local_light)
+    }
+
+    fn retire_cached_glb(&mut self, old: CachedGlbScene) {
+        if old.last_used_frame < self.frame_index {
+            unload_gltf_scene(&mut self.assets, &mut self.glb_override_cache, &old.scene);
+        } else {
+            self.retired_glb_scenes.push(old.scene);
+        }
+    }
+
+    fn load_or_get_cached_glb(
+        &mut self,
+        project_root: &Path,
+        rel_path: &str,
+    ) -> Option<(GltfSceneAsset, f32)> {
+        let trimmed = rel_path.trim();
+        let evict_stale = |this: &mut Self| {
+            if let Some(old) = this.glb_cache.remove(trimmed) {
+                this.retire_cached_glb(old);
+            }
+        };
+        if !trimmed.to_ascii_lowercase().ends_with(".glb") {
+            return None;
+        }
+        let Ok(full_path) = confined_join(project_root, trimmed) else {
+            evict_stale(self);
+            return None;
+        };
+        let Ok(meta) = fs::symlink_metadata(&full_path) else {
+            evict_stale(self);
+            return None;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            evict_stale(self);
+            return None;
+        }
+        if check_glb_file_bytes(meta.len()).is_err() {
+            evict_stale(self);
+            return None;
+        }
+        let stamp = GlbStamp::from_meta(full_path.clone(), &meta);
+        if let Some(cached) = self.glb_cache.get_mut(trimmed)
+            && cached.stamp == stamp
+        {
+            cached.last_used_frame = self.frame_index;
+            return Some((cached.scene.clone(), cached.min_y));
+        }
+        // Evict stale `.glb` handles immediately before loading the updated file so CPU and GPU
+        // assets are freed even if the new file fails validation.
+        evict_stale(self);
+
+        let file = fs::File::open(&full_path).ok()?;
+        let open_meta = file.metadata().ok()?;
+        if !open_meta.is_file() || !engine_scene::document::same_file(&meta, &open_meta) {
+            return None;
+        }
+        check_glb_file_bytes(open_meta.len()).ok()?;
+        let cap_plus_one = MAX_GLB_FILE_BYTES.saturating_add(1);
+        let initial_cap = usize::try_from(open_meta.len().min(MAX_GLB_FILE_BYTES)).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(initial_cap);
+        file.take(cap_plus_one).read_to_end(&mut bytes).ok()?;
+        check_glb_file_bytes(u64::try_from(bytes.len()).unwrap_or(u64::MAX)).ok()?;
+
+        let (_, report) = inspect_authored_glb_with_document(&bytes).ok()?;
+        let min_y = report.scene_bounds.as_ref().map_or(0.0, |b| b.min_m[1]);
+        let scene = load_glb_from_bytes(&bytes, &mut self.assets).ok()?;
+
+        if self.glb_cache.len() >= 16 {
+            let lru_key = self
+                .glb_cache
+                .iter()
+                .filter(|(_, entry)| entry.last_used_frame < self.frame_index)
+                .min_by_key(|(_, entry)| entry.last_used_frame)
+                .map(|(k, _)| k.clone());
+            if let Some(key) = lru_key
+                && let Some(old) = self.glb_cache.remove(&key)
+            {
+                self.retire_cached_glb(old);
+            }
+        }
+        self.glb_cache.insert(
+            trimmed.to_owned(),
+            CachedGlbScene {
+                stamp,
+                scene: scene.clone(),
+                min_y,
+                last_used_frame: self.frame_index,
+            },
+        );
+        Some((scene, min_y))
+    }
+}
+
+/// Validates and inspects a confined project-relative `.glb` path before a `glb` 3D capture,
+/// returning the exact [`GlbInspectFailure`] codes used by `glb_inspect` and Studio's Inspector.
+pub fn validate_project_glb_for_capture(
+    project_root: &Path,
+    rel_path: &str,
+) -> Result<GlbInspectionReport, GlbInspectFailure> {
+    let full_path = confined_join(project_root, rel_path).map_err(|reason| GlbInspectFailure {
+        code: "path_outside_project",
+        message: format!("Project files stay inside the project: {reason}.").into_boxed_str(),
+        path: rel_path.into(),
+        expected: "a project-relative .glb path inside the project folder".into(),
+        got: rel_path.into(),
+        hint: "Use a project-relative path without `..`, an absolute root or a link out of the project.",
+    })?;
+    if !rel_path.to_ascii_lowercase().ends_with(".glb") {
+        return Err(GlbInspectFailure {
+            code: "not_a_glb_file",
+            message: format!("`{rel_path}` does not have a `.glb` extension.").into_boxed_str(),
+            path: rel_path.into(),
+            expected: "a binary glTF 2.0 path ending in `.glb`".into(),
+            got: rel_path.into(),
+            hint: "Pass a binary glTF 2.0 `.glb` asset path inside the project.",
+        });
+    }
+    let meta = fs::symlink_metadata(&full_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            GlbInspectFailure {
+                code: "glb_not_found",
+                message: format!("No `.glb` file exists at `{rel_path}`.").into_boxed_str(),
+                path: rel_path.into(),
+                expected: "an existing regular `.glb` file inside the project".into(),
+                got: "missing".into(),
+                hint: "Check `project_files` for available `.glb` models in the project.",
+            }
+        } else {
+            GlbInspectFailure {
+                code: "glb_io_error",
+                message: format!("Could not read metadata for `{rel_path}`: {e}.").into_boxed_str(),
+                path: rel_path.into(),
+                expected: "a readable regular `.glb` file".into(),
+                got: e.to_string().into_boxed_str(),
+                hint: "Verify file permissions and retry.",
+            }
+        }
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(GlbInspectFailure {
+            code: "glb_not_regular_file",
+            message: format!("`{rel_path}` is not a regular file.").into_boxed_str(),
+            path: rel_path.into(),
+            expected: "a regular `.glb` file (no symlinks or directories)".into(),
+            got: if meta.file_type().is_symlink() {
+                "symlink"
+            } else {
+                "non-regular file"
+            }
+            .into(),
+            hint: "Copy the `.glb` asset directly into the project directory.",
+        });
+    }
+    check_glb_file_bytes(meta.len()).map_err(|_| GlbInspectFailure {
+        code: "glb_file_too_large",
+        message: format!(
+            "`{rel_path}` ({} bytes) exceeds the {MAX_GLB_FILE_BYTES}-byte `.glb` cap.",
+            meta.len()
+        )
+        .into_boxed_str(),
+        path: rel_path.into(),
+        expected: format!("at most {MAX_GLB_FILE_BYTES} bytes").into_boxed_str(),
+        got: meta.len().to_string().into_boxed_str(),
+        hint: "Reduce texture or mesh payload size so the `.glb` fits within 64 MiB.",
+    })?;
+    let file = fs::File::open(&full_path).map_err(|e| GlbInspectFailure {
+        code: "glb_io_error",
+        message: format!("Could not open `{rel_path}`: {e}.").into_boxed_str(),
+        path: rel_path.into(),
+        expected: "a readable regular `.glb` file".into(),
+        got: e.to_string().into_boxed_str(),
+        hint: "Verify file permissions and retry.",
+    })?;
+    let open_meta = file.metadata().map_err(|e| GlbInspectFailure {
+        code: "glb_io_error",
+        message: format!("Could not stat opened `{rel_path}`: {e}.").into_boxed_str(),
+        path: rel_path.into(),
+        expected: "a readable regular `.glb` file".into(),
+        got: e.to_string().into_boxed_str(),
+        hint: "Verify file permissions and retry.",
+    })?;
+    if !open_meta.is_file() || !engine_scene::document::same_file(&meta, &open_meta) {
+        return Err(GlbInspectFailure {
+            code: "glb_not_regular_file",
+            message: format!("`{rel_path}` changed identity while opening.").into_boxed_str(),
+            path: rel_path.into(),
+            expected: "a stable regular `.glb` file".into(),
+            got: "changed file identity".into(),
+            hint: "Wait for external writes to finish and retry.",
+        });
+    }
+    check_glb_file_bytes(open_meta.len()).map_err(|_| GlbInspectFailure {
+        code: "glb_file_too_large",
+        message: format!(
+            "`{rel_path}` ({} bytes) exceeds the {MAX_GLB_FILE_BYTES}-byte `.glb` cap.",
+            open_meta.len()
+        )
+        .into_boxed_str(),
+        path: rel_path.into(),
+        expected: format!("at most {MAX_GLB_FILE_BYTES} bytes").into_boxed_str(),
+        got: open_meta.len().to_string().into_boxed_str(),
+        hint: "Reduce texture or mesh payload size so the `.glb` fits within 64 MiB.",
+    })?;
+    let cap_plus_one = MAX_GLB_FILE_BYTES.saturating_add(1);
+    let initial_cap = usize::try_from(open_meta.len().min(MAX_GLB_FILE_BYTES)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(cap_plus_one)
+        .read_to_end(&mut bytes)
+        .map_err(|e| GlbInspectFailure {
+            code: "glb_io_error",
+            message: format!("Could not read `{rel_path}`: {e}.").into_boxed_str(),
+            path: rel_path.into(),
+            expected: "readable `.glb` bytes".into(),
+            got: e.to_string().into_boxed_str(),
+            hint: "Verify disk health and retry.",
+        })?;
+    let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    check_glb_file_bytes(actual_len).map_err(|_| GlbInspectFailure {
+        code: "glb_file_too_large",
+        message: format!("`{rel_path}` grew past {MAX_GLB_FILE_BYTES} bytes while reading.")
+            .into_boxed_str(),
+        path: rel_path.into(),
+        expected: format!("at most {MAX_GLB_FILE_BYTES} bytes").into_boxed_str(),
+        got: actual_len.to_string().into_boxed_str(),
+        hint: "Wait for external writes to finish or shrink the `.glb` below 64 MiB.",
+    })?;
+    let (_, report) = inspect_authored_glb_with_document(&bytes)?;
+    Ok(report)
+}
+
+/// Computes the deterministic default orbit [`Camera3dState`] framing `report`, matching Patina
+/// Studio's `.glb` Model Inspector (`fit_rig_to_report`).
+#[must_use]
+pub fn frame_camera_for_glb(report: &GlbInspectionReport) -> Camera3dState {
+    let base = Camera3dState::default();
+    let Some(b) = &report.scene_bounds else {
+        return base;
+    };
+    let c = b.center_m;
+    let half = DVec3::new(
+        f64::from(b.size_m[0]) * 0.5,
+        f64::from(b.size_m[1]) * 0.5,
+        f64::from(b.size_m[2]) * 0.5,
+    );
+    let r = half.length().max(0.4);
+    base.framed_sphere([f64::from(c[0]), f64::from(c[1]), f64::from(c[2])], r)
+}
+
+/// Applies an ephemeral [`Camera3dPatch`] for `viewport {"capture_3d": {"camera_3d": ...}}`
+/// without mutating view history, returning structured `invalid_camera_3d` JSON refusals at
+/// `capture_3d.camera_3d.<field>`.
+pub fn apply_ephemeral_camera_3d_patch(
+    current: Camera3dState,
+    patch: Camera3dPatch,
+    frame_target: Option<Camera3dFrameTarget>,
+) -> Result<Camera3dState, serde_json::Value> {
+    use serde_json::json;
+    let clean_zero = |v: f64| if v == 0.0 { 0.0 } else { v };
+    let err = |field: &str, expected: String, got: String, hint: &str| {
+        json!({
+            "code": "invalid_camera_3d",
+            "path": format!("capture_3d.camera_3d.{field}"),
+            "mutated": false,
+            "message": format!("Invalid 3D capture camera field `{field}`: expected {expected}, got {got}."),
+            "expected": expected,
+            "got": got,
+            "hint": hint,
+        })
+    };
+    if patch.is_empty() {
+        return Err(json!({
+            "code": "invalid_camera_3d",
+            "path": "capture_3d.camera_3d",
+            "mutated": false,
+            "message": "capture_3d.camera_3d must specify at least one camera field or be omitted.",
+            "expected": "at least one of focus_m, yaw_rad, pitch_rad, distance_m or frame_selection",
+            "got": "{}",
+            "hint": "Omit camera_3d to capture from the active 3D camera, or pass at least one camera override field.",
+        }));
+    }
+    let mut next = current;
+    if let Some(frame) = patch.frame_selection {
+        if !frame {
+            return Err(err(
+                "frame_selection",
+                "true".into(),
+                "false".into(),
+                "Set frame_selection to true to frame the selection (or scene/.glb), or omit it.",
+            ));
+        }
+        next = match frame_target.unwrap_or(Camera3dFrameTarget::DefaultPose) {
+            Camera3dFrameTarget::Sphere { center_m, radius_m } => {
+                next.framed_sphere(center_m, radius_m)
+            }
+            Camera3dFrameTarget::DefaultPose => Camera3dState::default(),
+        };
+    }
+    if let Some(focus) = patch.focus_m {
+        if !focus.iter().all(|v| {
+            v.is_finite() && (-CAMERA_3D_FOCUS_LIMIT_M..=CAMERA_3D_FOCUS_LIMIT_M).contains(v)
+        }) {
+            return Err(err(
+                "focus_m",
+                format!(
+                    "3 finite coordinates in [{}, {}]",
+                    -CAMERA_3D_FOCUS_LIMIT_M, CAMERA_3D_FOCUS_LIMIT_M
+                ),
+                format!("{focus:?}"),
+                "Keep 3D camera focus within [-9000, 9000] m on every axis.",
+            ));
+        }
+        next.focus_m = focus.map(clean_zero);
+    }
+    if let Some(yaw) = patch.yaw_rad {
+        if !yaw.is_finite() {
+            return Err(err(
+                "yaw_rad",
+                "a finite yaw angle in radians".into(),
+                yaw.to_string(),
+                "Pass a finite yaw angle in radians.",
+            ));
+        }
+        let wrapped = yaw.rem_euclid(std::f64::consts::TAU);
+        next.yaw_rad = if wrapped >= std::f64::consts::TAU {
+            0.0
+        } else {
+            clean_zero(wrapped)
+        };
+    }
+    if let Some(pitch) = patch.pitch_rad {
+        if !pitch.is_finite()
+            || !(-CAMERA_3D_PITCH_LIMIT_RAD..=CAMERA_3D_PITCH_LIMIT_RAD).contains(&pitch)
+        {
+            return Err(err(
+                "pitch_rad",
+                format!(
+                    "finite pitch radians in [{}, {}]",
+                    -CAMERA_3D_PITCH_LIMIT_RAD, CAMERA_3D_PITCH_LIMIT_RAD
+                ),
+                pitch.to_string(),
+                "Keep 3D camera pitch within [-1.48, 1.48] radians.",
+            ));
+        }
+        next.pitch_rad = clean_zero(pitch);
+    }
+    if let Some(dist) = patch.distance_m {
+        if !dist.is_finite()
+            || !(CAMERA_3D_MIN_DISTANCE_M..=CAMERA_3D_MAX_DISTANCE_M).contains(&dist)
+        {
+            return Err(err(
+                "distance_m",
+                format!(
+                    "finite distance metres in [{CAMERA_3D_MIN_DISTANCE_M}, {CAMERA_3D_MAX_DISTANCE_M}]"
+                ),
+                dist.to_string(),
+                "Keep 3D camera distance within [0.35, 800] m.",
+            ));
+        }
+        next.distance_m = clean_zero(dist);
+    }
+    Ok(next)
+}
+
+/// Proportionally clamps `[width, height]` into `[64, min(max_dim, 4096)]` without distorting
+/// aspect ratio when an unusually large panel exceeds device limits.
+#[must_use]
+pub fn clamp_external_size(max_dim: u32, width: u32, height: u32) -> [u32; 2] {
+    let cap = max_dim.clamp(64, 4096);
+    let w = width.max(64);
+    let h = height.max(64);
+    let longest = w.max(h);
+    if longest <= cap {
+        return [w, h];
+    }
+    let scaled_w = u32::try_from(
+        (u64::from(w) * u64::from(cap) + u64::from(longest) / 2) / u64::from(longest),
+    )
+    .unwrap_or(cap)
+    .clamp(64, cap);
+    let scaled_h = u32::try_from(
+        (u64::from(h) * u64::from(cap) + u64::from(longest) / 2) / u64::from(longest),
+    )
+    .unwrap_or(cap)
+    .clamp(64, cap);
+    [scaled_w, scaled_h]
+}
+
+/// Opens an offscreen `wgpu` `(instance, adapter, device, queue)` honoring `WGPU_BACKEND` strictly
+/// when set and falling back from primary backends to OpenGL otherwise.
+pub fn open_offscreen_gpu()
+-> Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
+    if std::env::var_os("WGPU_BACKEND").is_some() {
+        let desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        return pollster::block_on(async {
+            let instance = offscreen_instance(desc.backends).await;
+            let (adapter, device, queue) = offscreen_device_from_instance(&instance).await?;
+            Ok((instance, adapter, device, queue))
+        });
+    }
+    pollster::block_on(async {
+        let primary_res: Result<
+            (wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue),
+            String,
+        > = async {
+            let instance = offscreen_instance(wgpu::Backends::PRIMARY).await;
+            let (adapter, device, queue) = offscreen_device_from_instance(&instance).await?;
+            Ok((instance, adapter, device, queue))
+        }
+        .await;
+        let primary_err = match primary_res {
+            Ok(gpu) => return Ok(gpu),
+            Err(reason) => reason,
+        };
+        let instance = offscreen_instance(wgpu::Backends::GL).await;
+        offscreen_device_from_instance(&instance)
+            .await
+            .map(|(adapter, device, queue)| (instance, adapter, device, queue))
+            .map_err(|gl_err| {
+                format!(
+                    "No offscreen wgpu adapter could render 3D preview. PRIMARY: {primary_err}. GL: {gl_err}."
+                )
+            })
+    })
+}
+
+async fn offscreen_instance(backends: wgpu::Backends) -> wgpu::Instance {
+    let desc = wgpu::InstanceDescriptor {
+        backends,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    };
+    wgpu::util::new_instance_with_webgpu_detection(desc).await
+}
+
+fn required_offscreen_limits(
+    backend: wgpu::Backend,
+    available: &wgpu::Limits,
+) -> Result<wgpu::Limits, String> {
+    let required = match backend {
+        wgpu::Backend::Gl => {
+            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(available.clone())
+        }
+        _ => wgpu::Limits::default(),
+    };
+    let mut refusal = None;
+    required.check_limits_with_fail_fn(available, true, |name, want, got| {
+        refusal = Some(format!(
+            "device limit {name} requires {want}, adapter offers {got}"
+        ));
+    });
+    match refusal {
+        Some(reason) => Err(reason),
+        None => Ok(required),
+    }
+}
+
+async fn offscreen_device_from_instance(
+    instance: &wgpu::Instance,
+) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
+    let options = wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    };
+    let adapter = match instance.request_adapter(&options).await {
+        Ok(adapter) => adapter,
+        Err(error) => instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: true,
+                ..options
+            })
+            .await
+            .map_err(|fallback| format!("adapter: {error}, software adapter: {fallback}"))?,
+    };
+    let info = adapter.get_info();
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            label: Some("patina_mcp_m7_offscreen_device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: required_offscreen_limits(info.backend, &adapter.limits())?,
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        })
+        .await
+        .map_err(|e| format!("{:?} device: {e}", info.backend))?;
+    Ok((adapter, device, queue))
+}
+
+fn viewport_config_for_target(target_size: UVec2, clear_color: Color) -> ViewportConfig {
+    let clamped_target = target_size.max(UVec2::ONE);
+    ViewportConfig {
+        internal_size: INTERNAL_PIXEL_ART_SIZE.min(clamped_target),
+        scaling_mode: ScalingMode::Expand,
+        scene_density: 1,
+        clear_color,
+        ..ViewportConfig::default()
+    }
+}
+
+fn signed_scale_f32(v: f64) -> f32 {
+    if !v.is_finite() {
+        return 1.0;
+    }
+    let mag = bounded_f32(v.abs(), 0.001, 10_000.0, 1.0);
+    if v.is_sign_negative() { -mag } else { mag }
+}
+
+fn unload_gltf_scene(
+    assets: &mut AssetServer,
+    override_cache: &mut BTreeMap<(u64, bool), Handle<StandardMaterial3d>>,
+    scene: &GltfSceneAsset,
+) {
+    for mat_h in &scene.materials {
+        let raw = mat_h.id().raw();
+        for banded in [false, true] {
+            if let Some(ov_h) = override_cache.remove(&(raw, banded)) {
+                let _ = assets.unload(ov_h.id());
+            }
+        }
+        let _ = assets.unload(mat_h.id());
+    }
+    for mesh_h in &scene.meshes {
+        let _ = assets.unload(mesh_h.id());
+    }
+    for img_h in &scene.images {
+        let _ = assets.unload(img_h.id());
+    }
+}
+
+fn drain_asset_event_buffers(res: &mut Resources) {
+    if let Some(ev) = res.get_mut::<Events<AssetEvent<ImageAsset>>>() {
+        ev.update_buffers();
+        ev.update_buffers();
+    }
+    if let Some(ev) = res.get_mut::<Events<AssetEvent<MeshAsset>>>() {
+        ev.update_buffers();
+        ev.update_buffers();
+    }
+    if let Some(ev) = res.get_mut::<Events<AssetEvent<StandardMaterial3d>>>() {
+        ev.update_buffers();
+        ev.update_buffers();
+    }
+}
+
+fn crop_and_encode_png(
+    rgba8: &[u8],
+    full_size: [u32; 2],
+    crop: [u32; 4],
+) -> Result<Vec<u8>, String> {
+    let [full_w, full_h] = full_size;
+    let [x, y, w, h] = crop;
+    if w == 0 || h == 0 {
+        return Err("crop width and height must be non-zero".into());
+    }
+    let x_end = x
+        .checked_add(w)
+        .filter(|&end| end <= full_w)
+        .ok_or_else(|| "crop exceeds image width".to_owned())?;
+    let y_end = y
+        .checked_add(h)
+        .filter(|&end| end <= full_h)
+        .ok_or_else(|| "crop exceeds image height".to_owned())?;
+    if [x, y, w, h] == [0, 0, full_w, full_h] {
+        return RgbaImage::from_raw(full_w, full_h, rgba8.to_vec())
+            .and_then(|img| img.encode_png())
+            .map_err(|e| e.to_string());
+    }
+    let px_bytes = |pixels: u32| -> Result<usize, String> {
+        usize::try_from(u64::from(pixels) * 4).map_err(|e| e.to_string())
+    };
+    let stride = px_bytes(full_w)?;
+    let start = px_bytes(x)?;
+    let end = px_bytes(x_end)?;
+    let area = w
+        .checked_mul(h)
+        .ok_or_else(|| "crop area overflow".to_owned())?;
+    let mut cropped = Vec::with_capacity(px_bytes(area)?);
+    for row in y..y_end {
+        let base = usize::try_from(row)
+            .map_err(|e| e.to_string())?
+            .checked_mul(stride)
+            .ok_or_else(|| "row stride overflow".to_owned())?;
+        let slice = rgba8
+            .get(base + start..base + end)
+            .ok_or_else(|| "incomplete RGBA8 frame buffer".to_owned())?;
+        cropped.extend_from_slice(slice);
+    }
+    RgbaImage::from_raw(w, h, cropped)
+        .and_then(|img| img.encode_png())
+        .map_err(|e| e.to_string())
+}
+
+fn create_target_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("patina_m7_renderer3d_target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: PreviewRenderer3d::TARGET_FORMAT,
+        usage,
+        view_formats: &[],
+    })
+}
+
+const fn map_quality(q: Renderer3dQuality) -> LookQuality {
+    match q {
+        Renderer3dQuality::High => LookQuality::High,
+        Renderer3dQuality::Medium => LookQuality::Medium,
+        Renderer3dQuality::Low => LookQuality::Low,
+        Renderer3dQuality::Off => LookQuality::Off,
+    }
+}
+
+const fn map_tonemap(t: Renderer3dTonemap) -> Tonemap3d {
+    match t {
+        Renderer3dTonemap::PbrNeutral => Tonemap3d::PbrNeutral,
+        Renderer3dTonemap::AcesFitted => Tonemap3d::AcesFitted,
+        Renderer3dTonemap::None => Tonemap3d::None,
+    }
+}
+
+fn make_surface_material(
+    base_color: Color,
+    metallic: f32,
+    roughness: f32,
+    shading: Renderer3dShading,
+) -> StandardMaterial3d {
+    let shading_model = match shading {
+        Renderer3dShading::Authored | Renderer3dShading::Pbr => ShadingModel3d::Pbr,
+        Renderer3dShading::StylizedBanded => ShadingModel3d::StylizedBanded {
+            bands: 3,
+            wrap: 0.25,
+            rim_strength: 0.22,
+        },
+    };
+    StandardMaterial3d {
+        base_color,
+        metallic,
+        roughness,
+        shading_model,
+        ..StandardMaterial3d::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_shading_override_to_spawned(
+    world: &mut World,
+    assets: &mut AssetServer,
+    override_cache: &mut BTreeMap<(u64, bool), Handle<StandardMaterial3d>>,
+    mesh_entities: &[engine_ecs::Entity],
+    shading_override: Renderer3dShading,
+    tint: Color,
+    cast_shadows: bool,
+    receive_shadows: bool,
+) {
+    for &entity in mesh_entities {
+        let updated = {
+            let Ok(mesh_ref) = world.get::<&Mesh3d>(entity) else {
+                continue;
+            };
+            let mut next_mesh = (*mesh_ref).clone();
+            next_mesh.tint = tint;
+            next_mesh.cast_shadows = cast_shadows;
+            next_mesh.receive_shadows = receive_shadows;
+            if shading_override != Renderer3dShading::Authored {
+                let is_banded = shading_override == Renderer3dShading::StylizedBanded;
+                let target_model = if is_banded {
+                    ShadingModel3d::StylizedBanded {
+                        bands: 3,
+                        wrap: 0.25,
+                        rim_strength: 0.22,
+                    }
+                } else {
+                    ShadingModel3d::Pbr
+                };
+                let mut overridden = Vec::with_capacity(next_mesh.materials.len());
+                for handle in &next_mesh.materials {
+                    let cache_key = (handle.id().raw(), is_banded);
+                    if let Some(cached) = override_cache.get(&cache_key) {
+                        overridden.push(cached.clone());
+                    } else if let Some(existing) = assets.get(handle).cloned() {
+                        let mut cloned = existing;
+                        cloned.shading_model = target_model;
+                        let h = assets.insert(cloned);
+                        override_cache.insert(cache_key, h.clone());
+                        overridden.push(h);
+                    } else {
+                        overridden.push(handle.clone());
+                    }
+                }
+                next_mesh.materials = overridden;
+            }
+            next_mesh
+        };
+        let _ = world.insert_one(entity, updated);
+    }
+}
+
+fn entity_palette_rgba8(entity_id: u64) -> [u8; 4] {
+    const SWATCHES: [[u8; 3]; 6] = [
+        [188, 146, 104],
+        [116, 162, 146],
+        [142, 152, 184],
+        [196, 126, 112],
+        [156, 174, 118],
+        [168, 140, 176],
+    ];
+    let idx = usize::try_from(entity_id % 6).unwrap_or(0);
+    let [r, g, b] = SWATCHES[idx];
+    [r, g, b, 255]
+}
+
+fn spawn_diurnal_lights(
+    world: &mut World,
+    settings: &Renderer3dState,
+    focus_yup: Vec3,
+    spawn_directional: bool,
+    spawn_local: bool,
+    lamp_scale: f32,
+) -> SkyLight {
+    // Smooth diurnal solar arc across `0..=24` hours:
+    // 06:00 sunrise East (+X), 12:00 high noon (+Y, slight South +Z), 18:00 sunset West (-X),
+    // 00:00 cool moonlight from North-West.
+    let hours = settings.time_of_day_hours.clamp(0.0, 24.0);
+    let phase = (hours - 6.0) / 24.0 * std::f64::consts::TAU;
+    let sin_p = libm::sin(phase);
+    let cos_p = libm::cos(phase);
+
+    let (dir_yup, sun_color, sun_intensity, sky_light) = if sin_p >= -0.08 {
+        let elev = (sin_p + 0.12).clamp(0.08, 1.0);
+        let east_west = cos_p;
+        let dir = Vec3::new(
+            bounded_f32(east_west * 0.85, -1.0, 1.0, 0.3),
+            bounded_f32(elev, 0.08, 1.0, 0.75),
+            -0.38,
+        )
+        .normalize();
+        let warmth = bounded_f32((1.0 - elev).clamp(0.0, 1.0), 0.0, 1.0, 0.0);
+        let sun_col = Vec3::new(1.0, 0.96 - 0.34 * warmth, 0.90 - 0.56 * warmth);
+        let sun_int = 0.65 + 0.95 * bounded_f32(elev, 0.0, 1.0, 0.7);
+        let sky = SkyLight {
+            sky: Vec3::new(
+                0.22 + 0.12 * warmth,
+                0.36 + 0.10 * (1.0 - warmth),
+                0.68 - 0.14 * warmth,
+            ),
+            ground_bounce: Vec3::new(0.14, 0.12, 0.10),
+            intensity: 0.42 + 0.24 * bounded_f32(elev, 0.0, 1.0, 0.5),
+        };
+        (dir, sun_col, sun_int, sky)
+    } else {
+        // Night moonlight rig so stars and local lights read crisply.
+        let dir = Vec3::new(-0.35, 0.68, -0.45).normalize();
+        let moon_col = Vec3::new(0.52, 0.64, 0.92);
+        let sky = SkyLight {
+            sky: Vec3::new(0.05, 0.08, 0.16),
+            ground_bounce: Vec3::new(0.03, 0.03, 0.05),
+            intensity: 0.20,
+        };
+        (dir, moon_col, 0.32, sky)
+    };
+
+    if spawn_directional {
+        world.spawn((DirectionalLight {
+            direction: world_space::yup_to_xyh(dir_yup),
+            color: sun_color,
+            intensity: sun_intensity,
+            shadows: settings.shadows,
+        },));
+    }
+
+    if spawn_local && settings.local_lights && lamp_scale > 0.0 {
+        let ppm = PixelsPerMeter::DEFAULT;
+        let light_pos = focus_yup + Vec3::new(1.8, 1.6, 1.5);
+        let (tf_2d, height) = yup_meters_to_ground_light(light_pos, ppm);
+        world.spawn((
+            tf_2d,
+            height,
+            // Base intensity 1.35; `LookSettings.lights.intensity` (`lamp_scale`) scales it once.
+            PointLight2d::new(Color::from_rgba8(255, 196, 128, 255), 9.0 * ppm.as_f32())
+                .with_intensity(1.35),
+        ));
+    }
+
+    sky_light
+}

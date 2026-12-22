@@ -1529,6 +1529,7 @@ dependencies = [
  "base64 0.22.1",
  "egui",
  "engine_ai",
+ "engine_assets",
  "engine_core",
  "engine_debug",
  "engine_destruction",
@@ -1551,11 +1552,13 @@ dependencies = [
  "engine_upgrade",
  "getrandom 0.2.17",
  "glam 0.34.3",
+ "libm",
  "png",
  "pollster",
  "serde",
  "serde_json",
  "tempfile",
+ "wgpu",
 ]
 
 [[package]]

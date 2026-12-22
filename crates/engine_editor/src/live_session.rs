@@ -41,6 +41,17 @@ const PUMP_MAX: u32 = 32;
 
 /// Borrowed for one pump only. Ordinary requests never render or allocate a frame.
 type FrameRenderer<'a> = dyn FnMut(&StudioState) -> Result<engine_debug::RgbaImage, String> + 'a;
+type Frame3dRenderer<'a> = dyn FnMut(
+        &StudioState,
+        bool,
+        engine_mcp::embed::Capture3dCall<'_>,
+    ) -> Result<
+        (
+            engine_mcp::renderer3d::Capture3dRaw,
+            engine_scene::viewport::Camera3dState,
+        ),
+        Value,
+    > + 'a;
 
 /// The session Studio hosts while it shares.
 pub(crate) struct Sharing {
@@ -332,6 +343,7 @@ impl StudioState {
                 origin: sharing.origin,
                 activity,
                 render: None,
+                render_3d: None,
             },
             path,
             expected_revision,
@@ -523,6 +535,14 @@ impl StudioState {
         &mut self,
         render: Option<&mut FrameRenderer<'_>>,
     ) -> Option<PumpReport> {
+        self.pump_with_captures(render, None)
+    }
+
+    pub(crate) fn pump_with_captures<'gpu>(
+        &mut self,
+        render: Option<&mut FrameRenderer<'gpu>>,
+        render_3d: Option<&mut Frame3dRenderer<'gpu>>,
+    ) -> Option<PumpReport> {
         // A map reloaded at the same path must not be lent as the one agents were editing.
         self.end_sharing_if_map_gone();
         // Taken out for the pump, so Studio itself can be lent: its map, and its project for an
@@ -545,6 +565,7 @@ impl StudioState {
                 origin,
                 activity,
                 render,
+                render_3d,
             },
             PUMP_BUDGET,
             PUMP_MAX,
@@ -900,6 +921,7 @@ struct SharedMap<'a, 'gpu> {
     studio: &'a mut StudioState,
     origin: u64,
     render: Option<&'a mut FrameRenderer<'gpu>>,
+    render_3d: Option<&'a mut Frame3dRenderer<'gpu>>,
 }
 
 impl LentFiles for SharedMap<'_, '_> {
@@ -1135,6 +1157,63 @@ impl LentFiles for SharedMap<'_, '_> {
         self.studio.step_live_play(call)
     }
 
+    fn capture_3d(
+        &mut self,
+        call: engine_mcp::embed::Capture3dCall<'_>,
+    ) -> Result<
+        (
+            engine_mcp::renderer3d::Capture3dRaw,
+            engine_scene::viewport::Camera3dState,
+        ),
+        Value,
+    > {
+        use engine_mcp::embed::capture_3d_unavailable;
+        let render_3d = self
+            .render_3d
+            .as_mut()
+            .ok_or_else(|| capture_3d_unavailable("no renderer in this pump"))?;
+        let studio = &mut *self.studio;
+        let capture = |s: &StudioState, is_active_tab: bool, f: &mut Frame3dRenderer<'_>| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(s, is_active_tab, call)))
+                .unwrap_or_else(|_| {
+                    Err(json!({
+                        "code": "capture_3d_failed",
+                        "path": "capture_3d",
+                        "mutated": false,
+                        "message": "Studio's 3D renderer stopped during capture.",
+                        "expected": "a valid 3D screenshot from Studio's renderer",
+                        "got": "renderer panic during capture_3d",
+                        "hint": "Check Studio's GPU and scene assets, then retry viewport capture_3d."
+                    }))
+                })
+        };
+        if studio.undo.origin() == self.origin {
+            return capture(studio, true, &mut **render_3d);
+        }
+
+        // Borrow the parked shared map tab synchronously inside `catch_unwind`, restoring the
+        // person's active tab, stamp_corner, and any live `pie` Play session unconditionally.
+        let key = studio
+            .parked_maps
+            .iter()
+            .find(|(_, tab)| tab.undo.origin() == self.origin)
+            .map(|(key, _)| key.clone())
+            .ok_or_else(|| capture_3d_unavailable("shared map closed"))?;
+        let mut tab = studio
+            .parked_maps
+            .remove(&key)
+            .ok_or_else(|| capture_3d_unavailable("shared map closed"))?;
+        let playing = studio.pie.take();
+        let stamp = studio.stamp_corner;
+        tab.swap_with_active(studio);
+        let outcome = capture(studio, false, &mut **render_3d);
+        tab.swap_with_active(studio);
+        studio.stamp_corner = stamp;
+        studio.pie = playing;
+        studio.parked_maps.insert(key, tab);
+        outcome
+    }
+
     fn set_actor(&mut self, actor: &str) {
         self.studio.undo.set_actor(actor);
         for tab in self.studio.parked_maps.values_mut() {
@@ -1339,6 +1418,7 @@ fn game_frame_failure_returns_the_parked_tab_and_keeps_the_current_play_session(
         origin,
         activity: Default::default(),
         render: Some(&mut fail_capture),
+        render_3d: None,
     };
     let error = lender.game_frame().unwrap_err();
     assert_eq!(error["code"], "game_frame_failed");

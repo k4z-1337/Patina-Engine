@@ -173,6 +173,7 @@ impl Server {
                             name,
                             "animator_sample"
                                 | "game_frame"
+                                | "viewport"
                                 | "sprite_import_stage"
                                 | "sprite_reimport"
                                 | "sprite_import_edit"

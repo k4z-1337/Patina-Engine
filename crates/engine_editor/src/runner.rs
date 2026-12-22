@@ -567,8 +567,15 @@ impl PatinaStudioDesktopApp {
         let Some(gpu) = &mut self.gpu else {
             return self.studio.pump_shared_session();
         };
-        self.studio.pump_shared_session_with_renderer(
+        let active_glb = self
+            .ui_state
+            .renderer3d_glb_target
+            .as_ref()
+            .map(|(p, r)| (p.as_str(), *r));
+        self.studio.pump_shared_session_with_renderers(
             &mut gpu.viewport_renderer,
+            &mut gpu.studio_renderer_3d,
+            active_glb,
             &gpu.device,
             &gpu.queue,
         )
@@ -615,6 +622,7 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
             }
         };
         log_studio_backend(&gpu.adapter, &mut self.studio);
+        self.studio.renderer_3d_runtime_status = Some(gpu.studio_renderer_3d.inactive_status());
         window.set_visible(true);
         self.last_frame_instant = Instant::now();
         window.request_redraw();
@@ -869,20 +877,26 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                         vp_h,
                     );
                 }
-                if show_3d {
+                let next_r3d_status = if show_3d {
                     let target_px = self.ui_state.renderer3d_pixel_size;
                     let glb_ref = self
                         .ui_state
                         .renderer3d_glb_target
                         .as_ref()
                         .map(|(p, r)| (p.as_str(), *r));
-                    let status = gpu.studio_renderer_3d.render_studio_3d(
+                    gpu.studio_renderer_3d.render_studio_3d(
                         Some(&mut gpu.egui_renderer),
                         &self.studio,
                         target_px,
                         glb_ref,
-                    );
-                    self.studio.renderer_3d_runtime_status = Some(status);
+                    )
+                } else {
+                    gpu.studio_renderer_3d.inactive_status()
+                };
+                if self.studio.renderer_3d_runtime_status.as_ref() != Some(&next_r3d_status) {
+                    self.studio.renderer_3d_runtime_status = Some(next_r3d_status);
+                    gpu.egui_ctx.request_repaint();
+                    self.repaint_at = Some(now);
                 }
 
                 // 3. Acquire swapchain frame!
@@ -1833,9 +1847,9 @@ fn headless_extent(logical: f64, zoom: f32, min: u32) -> Result<u32, String> {
 }
 
 impl StudioState {
-    /// [`Self::pump_shared_session`] with the host's live GPU. Capture only when
-    /// a reader calls `game_frame`, with no extra simulation step or file write.
-    /// Register this device's backend and adapter with [`Self::set_host_gpu`].
+    /// [`Self::pump_shared_session`] with the host's live 2D GPU renderer only.
+    /// Desktop and headless Studio use [`Self::pump_shared_session_with_renderers`] so both 2D
+    /// `game_frame` and M7 3D `viewport` `capture_3d` execute on Studio's live GPU.
     pub fn pump_shared_session_with_renderer(
         &mut self,
         renderer: &mut WgpuViewportRenderer,
@@ -1845,6 +1859,148 @@ impl StudioState {
         self.pump_with_capture(Some(&mut |studio| {
             read_game_frame(studio, renderer, device, queue)
         }))
+    }
+
+    /// [`Self::pump_shared_session`] with both Studio's 2D `WgpuViewportRenderer` (`game_frame`)
+    /// and embedded M7 `StudioRenderer3d` (`viewport {"capture_3d": ...}`).
+    pub fn pump_shared_session_with_renderers(
+        &mut self,
+        renderer: &mut WgpuViewportRenderer,
+        renderer_3d: &mut crate::renderer3d_gpu::StudioRenderer3d,
+        active_glb_target: Option<(&str, crate::CameraRig3d)>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<engine_mcp::embed::PumpReport> {
+        let mut frame_2d = |studio: &StudioState| read_game_frame(studio, renderer, device, queue);
+        let mut frame_3d = |studio: &StudioState,
+                            is_active_tab: bool,
+                            call: engine_mcp::embed::Capture3dCall<'_>| {
+            capture_studio_3d_for_mcp(studio, renderer_3d, is_active_tab, active_glb_target, call)
+        };
+        self.pump_with_captures(Some(&mut frame_2d), Some(&mut frame_3d))
+    }
+}
+
+fn capture_studio_3d_for_mcp(
+    studio: &StudioState,
+    renderer_3d: &mut crate::renderer3d_gpu::StudioRenderer3d,
+    is_active_tab: bool,
+    active_glb_target: Option<(&str, crate::CameraRig3d)>,
+    call: engine_mcp::embed::Capture3dCall<'_>,
+) -> Result<
+    (
+        engine_mcp::renderer3d::Capture3dRaw,
+        engine_scene::viewport::Camera3dState,
+    ),
+    serde_json::Value,
+> {
+    use engine_mcp::renderer3d::{
+        apply_ephemeral_camera_3d_patch, frame_camera_for_glb, validate_project_glb_for_capture,
+    };
+    use engine_scene::viewport::Camera3dFrameTarget;
+    use engine_scene::viewport::gizmo3d::frame_camera_3d_target;
+    use serde_json::json;
+
+    let project_root =
+        studio.files.project_root.clone().unwrap_or_else(|| {
+            crate::ScriptWorkspaceState::project_root_for_scene(&studio.scene_path)
+        });
+
+    if let Some(rel_path) = call.glb {
+        let report = validate_project_glb_for_capture(&project_root, rel_path).map_err(|f| {
+            json!({
+                "code": f.code,
+                "path": f.path,
+                "mutated": false,
+                "message": f.message,
+                "expected": f.expected,
+                "got": f.got,
+                "hint": f.hint,
+            })
+        })?;
+        let mut rig = if is_active_tab
+            && let Some((open_path, open_rig)) = active_glb_target
+            && open_path == rel_path
+        {
+            open_rig
+        } else {
+            let mut framed = crate::CameraRig3d::default();
+            framed.apply_state(frame_camera_for_glb(&report));
+            framed
+        };
+        if let Some(patch) = call.camera_patch {
+            let frame_target = (patch.frame_selection == Some(true)).then(|| {
+                report
+                    .scene_bounds
+                    .as_ref()
+                    .map_or(Camera3dFrameTarget::DefaultPose, |b| {
+                        Camera3dFrameTarget::Sphere {
+                            center_m: [
+                                f64::from(b.center_m[0]),
+                                f64::from(b.center_m[1]),
+                                f64::from(b.center_m[2]),
+                            ],
+                            radius_m: glam::DVec3::new(
+                                f64::from(b.size_m[0]) * 0.5,
+                                f64::from(b.size_m[1]) * 0.5,
+                                f64::from(b.size_m[2]) * 0.5,
+                            )
+                            .length()
+                            .max(0.4),
+                        }
+                    })
+            });
+            let next_cam = apply_ephemeral_camera_3d_patch(rig.state(), patch, frame_target)?;
+            rig.apply_state(next_cam);
+        }
+        let cam_state = rig.state();
+        let raw = renderer_3d
+            .capture_studio_3d_png(studio, call.size, call.crop, Some((rel_path, rig)), None)
+            .map_err(|f| {
+                json!({
+                    "code": f.code,
+                    "path": f.path,
+                    "mutated": false,
+                    "message": f.message,
+                    "expected": f.expected,
+                    "got": f.got,
+                    "hint": f.hint,
+                })
+            })?;
+        Ok((raw, cam_state))
+    } else {
+        let mut rig = *studio.rig_3d();
+        if let Some(patch) = call.camera_patch {
+            let mut selected = Vec::new();
+            if let Some(p) = studio.selected_entity {
+                selected.push(p);
+            }
+            for &s in &studio.secondary_selection {
+                if !selected.contains(&s) {
+                    selected.push(s);
+                }
+            }
+            let frame_target = (patch.frame_selection == Some(true)).then(|| {
+                frame_camera_3d_target(&studio.doc, &studio.registry, &studio.prefabs, &selected)
+            });
+            let next_cam = apply_ephemeral_camera_3d_patch(rig.state(), patch, frame_target)?;
+            rig.apply_state(next_cam);
+        }
+        let cam_state = rig.state();
+        let raw = renderer_3d
+            .capture_studio_3d_png(studio, call.size, call.crop, None, Some(rig))
+            .map_err(|f| {
+                json!({
+                    "code": f.code,
+                    "path": f.path,
+                    "mutated": false,
+                    "message": f.message,
+                    "expected": f.expected,
+                    "got": f.got,
+                    "hint": f.hint,
+                })
+            })?;
+        Ok((raw, cam_state))
     }
 }
 
@@ -2114,6 +2270,7 @@ fn run_headless_patina_studio(
         960,
         560,
     );
+    studio.renderer_3d_runtime_status = Some(studio_renderer_3d.inactive_status());
 
     let capture_frame = if options.run_files_keyboard_acceptance {
         FILES_KEYBOARD_CHECK_FRAME
@@ -2130,7 +2287,17 @@ fn run_headless_patina_studio(
     share_on_launch(&mut studio, &options, Arc::new(|| {}))?;
 
     for frame_idx in 0..=capture_frame {
-        studio.pump_shared_session_with_renderer(&mut viewport_renderer, &device, &queue);
+        let active_glb = ui_state
+            .renderer3d_glb_target
+            .as_ref()
+            .map(|(p, r)| (p.as_str(), *r));
+        studio.pump_shared_session_with_renderers(
+            &mut viewport_renderer,
+            &mut studio_renderer_3d,
+            active_glb,
+            &device,
+            &queue,
+        );
         let mut raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -2199,23 +2366,29 @@ fn run_headless_patina_studio(
         let paint_jobs = egui_ctx.tessellate(full_output.shapes, ppp);
         let [vp_w, vp_h] = ui_state.viewport_pixel_size;
         viewport_target.ensure_size(&device, &mut egui_renderer, vp_w, vp_h);
-        if r3d_tex_id.is_some_and(|id| {
+        let show_3d = r3d_tex_id.is_some_and(|id| {
             paint_jobs.iter().any(|job| {
                 matches!(&job.primitive, egui::epaint::Primitive::Mesh(m) if m.texture_id == id)
             })
-        }) {
+        });
+        let next_r3d_status = if show_3d {
             let target_px = ui_state.renderer3d_pixel_size;
             let glb_ref = ui_state
                 .renderer3d_glb_target
                 .as_ref()
                 .map(|(p, r)| (p.as_str(), *r));
-            let status = studio_renderer_3d.render_studio_3d(
+            studio_renderer_3d.render_studio_3d(
                 Some(&mut egui_renderer),
                 &studio,
                 target_px,
                 glb_ref,
-            );
-            studio.renderer_3d_runtime_status = Some(status);
+            )
+        } else {
+            studio_renderer_3d.inactive_status()
+        };
+        if studio.renderer_3d_runtime_status.as_ref() != Some(&next_r3d_status) {
+            studio.renderer_3d_runtime_status = Some(next_r3d_status);
+            egui_ctx.request_repaint();
         }
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {

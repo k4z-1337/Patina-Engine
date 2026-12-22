@@ -31,12 +31,19 @@ All notable changes to the engine repository are documented in this file.
     coalescing, and `viewport.undo` / `viewport.redo` across Studio and MCP
     `viewport.set_renderer_3d` (`+0 B` on `Surface::Legacy` `tools/list`).
   - `viewport {}` publishes `renderer_3d`, `renderer_3d_schema` and updated
-    `ops_schema`, while Studio-hosted `display.studio.viewport` adds
-    `renderer_3d` and live GPU `renderer_3d_status` (`backend`,
+    `ops_schema`, Studio-hosted `display.studio.viewport` adds `renderer_3d`
+    and live GPU `renderer_3d_status` (`active`, `surface`, `backend`,
     `native_size_px`, `msaa4_support`, `requested_msaa_samples`,
     `effective_msaa_samples`, `msaa_fallback`, `native_target_error`,
     `shadow_passes`, decimal `shadow_atlas_bytes`, `sky_drawn`,
-    `active_fog_density`, `bloom_active`, `grade_active`, `vignette_active`).
+    `active_fog_density`, `bloom_active`, `grade_active`, `vignette_active`;
+    deactivating cleanly when leaving 3D view, starting Play or closing the
+    `.glb` tab), and `viewport {"capture_3d": {"size"?, "crop"?, "glb"?,
+    "camera_3d"?}}` captures read-only M7 3D PNG screenshots (`image/png`
+    content block plus `sha256`, `pose_3d` and `renderer_3d_status`, `+0 B` on
+    `Surface::Legacy` and `Surface::Workflow` `tools/list`) in both
+    Studio-hosted (active and parked shared maps) and standalone headless
+    `patina-mcp` sessions.
   - **Rust API compatibility.** `engine_render::mesh3d::ExtractedScene3d` adds
     `tonemap: Tonemap3d` (read from optional `Tonemap3d` in `Resources`,
     defaulting to `Tonemap3d::PbrNeutral`); `engine_scene::viewport` adds
@@ -45,9 +52,13 @@ All notable changes to the engine repository are documented in this file.
     `Renderer3dRuntimeStatus`), `ViewportOp::SetRenderer3d`,
     `ViewStatus::renderer_3d`, `Viewport::renderer_3d()`, and
     `ComponentRegistry::{renderer_3d_schema, current_viewport_ops_schema}`;
-    `engine_editor` adds desktop modules `renderer3d_gpu` and `renderer3d_ui`,
+    `engine_mcp` adds `renderer3d::PreviewRenderer3d`,
+    `embed::{Capture3dCall, capture_3d_unavailable}`, and
+    `LentFiles::capture_3d`; `engine_editor` adds desktop modules
+    `renderer3d_gpu` and `renderer3d_ui`,
     `runner::offscreen_device_with_instance`,
-    `StudioState::{renderer_3d, renderer_3d_status}`, and
+    `StudioState::{renderer_3d, renderer_3d_status,
+    pump_shared_session_with_renderers}`, and
     `CommandAction::{ToggleRenderer3dResolution, ResetRenderer3d}`.
 - The components of a 3D scene exist: `engine.camera3d`, `engine.mesh3d`,
   `engine.light3d` and `engine.linear_motion3d`. `engine.transform` gains a rotation
