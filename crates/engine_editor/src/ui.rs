@@ -1002,6 +1002,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 }
                 ui.close();
             }
+            let no_game = studio.no_game_reason();
             if ui
                 .add_enabled(!unrooted, egui::Button::new("Project upgrade…"))
                 .clicked()
@@ -1016,10 +1017,14 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 ui_state.materials.open = true;
                 ui.close();
             }
-            if ui
-                .add_enabled(!unrooted, egui::Button::new("Export game…"))
-                .clicked()
-            {
+            let mut export = ui.add_enabled(
+                !unrooted && no_game.is_none(),
+                egui::Button::new("Export game…"),
+            );
+            if let Some(reason) = no_game {
+                export = export.on_disabled_hover_text(reason);
+            }
+            if export.clicked() {
                 ui_state.export_panel.open();
                 ui.close();
             }
@@ -5082,6 +5087,7 @@ fn draw_active_modal(
         }
 
         StudioModal::NewScene {
+            mut space,
             mut name,
             mut tile_size,
             refused,
@@ -5097,15 +5103,31 @@ fn draw_active_modal(
                     if let Some(refused) = &refused {
                         ui.colored_label(ui.visuals().error_fg_color, refused);
                     }
+                    let kind = ui
+                        .horizontal(|ui| {
+                            let flat = ui.radio_value(&mut space, Space::TwoD, "2D");
+                            let deep = ui.radio_value(&mut space, Space::ThreeD, "3D");
+                            flat.changed() || deep.changed()
+                        })
+                        .inner;
                     ui.horizontal(|ui| {
-                        ui.label("Logical Tile Size:");
-                        let c2 = ui
-                            .selectable_value(&mut tile_size, 32, "32 px (Default)")
-                            .changed();
-                        let c3 = ui.selectable_value(&mut tile_size, 64, "64 px").changed();
-                        if c1 || c2 || c3 {
-                            // A new name or size clears the refusal until the next try.
+                        let (c2, c3) = if space == Space::TwoD {
+                            ui.label("Logical Tile Size:");
+                            let c2 = ui
+                                .selectable_value(&mut tile_size, 32, "32 px (Default)")
+                                .changed();
+                            (
+                                c2,
+                                ui.selectable_value(&mut tile_size, 64, "64 px").changed(),
+                            )
+                        } else {
+                            ui.label("Starts with a camera, a light and a box.");
+                            (false, false)
+                        };
+                        if c1 || c2 || c3 || kind {
+                            // A new name, kind or size clears the refusal until the next try.
                             studio.modal = Some(StudioModal::NewScene {
+                                space,
                                 name: name.clone(),
                                 tile_size,
                                 refused: None,
@@ -5117,7 +5139,7 @@ fn draw_active_modal(
                         let cr_r = ui.button(RichText::new("Create Scene").strong());
                         paint_focus_ring(ui, &cr_r, studio.theme);
                         if cr_r.clicked() {
-                            studio.request_new_scene(name, tile_size);
+                            studio.request_new_scene_in(space, name, tile_size);
                         }
                         let c_r = ui.button("Cancel (Preserve Current Scene)");
                         paint_focus_ring(ui, &c_r, studio.theme);

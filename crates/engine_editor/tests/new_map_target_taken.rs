@@ -145,6 +145,7 @@ fn new_scene_onto_a_taken_target_is_refused_and_its_dialog_stays_open() {
         assert_eq!(
             studio.modal,
             Some(StudioModal::NewScene {
+                space: engine_scene::document::Space::TwoD,
                 name: name.to_owned(),
                 tile_size: 64,
                 refused: Some(refusal(rel)),
@@ -199,6 +200,7 @@ fn a_target_taken_after_the_prompt_opened_is_refused_before_save_or_discard() {
         assert_eq!(
             studio.modal,
             Some(StudioModal::NewScene {
+                space: engine_scene::document::Space::TwoD,
                 name: "North".to_owned(),
                 tile_size: 32,
                 refused: Some(refusal(rel)),

@@ -456,8 +456,9 @@ pub fn tile_filter_problems_with_tilesets(
     out: &mut Vec<ValidationProblem>,
 ) {
     let mut filters = export::tile_filters::TileFilters::new(doc, tilesets);
+    let space = doc.space().unwrap_or_default();
     for (&id, rec) in &doc.entities {
-        let Ok(resolved) = rec.resolve_components(registry, prefabs) else {
+        let Ok(resolved) = rec.resolve_components_in(space, registry, prefabs) else {
             continue;
         };
         if let Err(issue) = filters.check(id.0, &resolved) {
@@ -710,8 +711,9 @@ pub fn asset_problems(
     // Destructibles stand one after another in scene ID order, as every host stands them.
     #[cfg(feature = "destruction")]
     let mut standing = engine_scene::destruction::SideViewStanding::default();
+    let space = doc.space().unwrap_or_default();
     for (&id, rec) in &doc.entities {
-        let Ok(resolved) = rec.resolve_components(registry, prefabs) else {
+        let Ok(resolved) = rec.resolve_components_in(space, registry, prefabs) else {
             continue;
         };
         // Imported sprites and tilemaps: report what the viewport cannot draw.

@@ -33,7 +33,7 @@ Saving a painted target or a new tile selection override that inherits its targe
 
 To play in diamond projection, upgrade the map first. Then set **Game projection** to `isometric_2_to_1` and save. The editor's temporary view is independent. Adding the field to an older map requires schema 3 even if you explicitly select `orthogonal`. If Save reports `upgrade_required`, undo the projection edit, save any other changes, review and apply the upgrade, then repeat the edit. Over MCP, use `scene.property.set` in `transaction_apply` with `field: "game_projection"`. Removing the field restores the top-down default.
 
-**Space (map 3 → 4, prefab 2 → 3).** This step records which coordinate space a document was made in, ahead of 3D scenes. It changes only the version. An absent `properties.space` in a map, or root `space` key in a prefab, means `2d` and stays absent, so a 2D project looks and plays the same. The space is chosen when a document is created. No edit or save changes it. This Patina cannot edit, play or export 3D documents yet, so it refuses them and leaves the file alone. It also refuses to rename or move a script that one of them uses.
+**Space (map 3 → 4, prefab 2 → 3).** This step records which coordinate space a document was made in, ahead of 3D scenes. It changes only the version. An absent `properties.space` in a map, or root `space` key in a prefab, means `2d` and stays absent, so a 2D project looks and plays the same. The space is chosen when a document is created. No edit or save changes it.
 
 The step reserves some names that older versions treated as ordinary extra data. In a map or prefab from before this step, these block opening and upgrading with `legacy_space_conflict` and the path of the key:
 
@@ -43,7 +43,7 @@ The step reserves some names that older versions treated as ordinary extra data.
 
 Patina never wrote any of these, so they come from a hand edit or a tool. Keep a copy of the file, rename the key in a text editor and open it again. A JSON object that names the same key twice is also refused, because reading it would silently drop one of the values. Remove the one you do not want.
 
-Studio, MCP, Play and export work with 2D documents. They refuse a 3D map with `scene_space_unsupported` and a 3D prefab with `prefab_space_unsupported`, and leave the file as it is. An LDtk level cannot import as a 3D map. The [constructed version 2 prefab](../testdata/upgrade/constructed/space-v2/README.md) and the Preview 2 projects cover this step.
+Studio and MCP edit both kinds. Play, debug sessions, export and streaming work with 2D documents only. They refuse a 3D map with `scene_space_unsupported` and a 3D prefab with `prefab_space_unsupported`, and leave the file as it is. A build of `engine_scene` without its `mesh3d` feature refuses to open a 3D document with the same codes. A 3D map holds no tile layers: one that does is refused with `space_unsupported`. An LDtk level cannot import as a 3D map. The [constructed version 2 prefab](../testdata/upgrade/constructed/space-v2/README.md) and the Preview 2 projects cover this step.
 
 Older project readers refuse maps above their supported schema. Restore the upgrade backup to return to the original bytes. Upgrading a project leaves existing exports alone. When exporting again, use the matching player from this build. If you set `PATINA_WEB_PLAYER` or `PATINA_NATIVE_PLAYER` yourself, rebuild that player too. An older player can ignore the diamond setting.
 

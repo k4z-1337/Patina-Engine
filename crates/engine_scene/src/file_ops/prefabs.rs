@@ -199,7 +199,7 @@ fn plan(
         ));
     }
     let prefab = blank(&id, space);
-    check_prefab_opens(&prefab)?;
+    crate::document::check_prefab_opens(&prefab)?;
     let text = prefab.to_json_pretty()?;
     Ok((
         CreatedPrefab {
@@ -208,14 +208,6 @@ fn plan(
         },
         text,
     ))
-}
-
-/// The shared judgement on a prefab a host is about to open or create.
-///
-/// # Errors
-/// For a 3D prefab, or one whose space cannot be read.
-pub fn check_prefab_opens(prefab: &PrefabDocument) -> Result<(), SceneSdkError> {
-    prefab.require_2d()
 }
 
 /// Whether undoing the creation of prefab `rel`, written as `source`, would lose anything: its

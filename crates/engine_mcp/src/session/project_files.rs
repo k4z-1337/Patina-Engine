@@ -683,6 +683,10 @@ impl Session {
                     "folder": e.parent_folder,
                     "missing": e.is_missing,
                     "prefab": e.placeable_prefab,
+                    // The space of the maps a prefab is for, when it is not 2D.
+                    "space": e.placeable_prefab.as_deref().and_then(|id| self.prefabs.get(id))
+                        .and_then(|prefab| prefab.space().ok())
+                        .filter(|space| *space == engine_scene::document::Space::ThreeD),
                     "library_version": e.library_version,
                 })
             })

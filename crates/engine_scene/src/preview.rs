@@ -345,8 +345,9 @@ pub fn script_problems(
             .and_then(|a| a.as_str().map(str::to_owned))
     });
     let mut attached = Vec::new();
+    let space = doc.space().unwrap_or_default();
     for (&id, rec) in &doc.entities {
-        let Ok(resolved) = rec.resolve_components(registry, prefabs) else {
+        let Ok(resolved) = rec.resolve_components_in(space, registry, prefabs) else {
             continue; // Reported by the built-in validator.
         };
         let Some(behavior) = resolved.get(BEHAVIOR) else {

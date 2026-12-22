@@ -8,7 +8,7 @@ use super::{
 use engine_editor::StudioState;
 use engine_scene::{PrefabDocument, SceneDocument};
 use serde_json::{Value, json};
-use std::{fs, process::Stdio};
+use std::fs;
 
 const MAP: &str = "scenes/meadowbrook.scene.json";
 const HINT: &str = "Leave properties.space as it is: a scene's space is chosen when the scene is created. To work in another space, create a new scene.";
@@ -190,67 +190,183 @@ fn with_3d_files() -> (tempfile::TempDir, [(&'static str, String); 2]) {
     (project, files)
 }
 
-/// Studio and MCP edit 2D documents. A 3D map or prefab is refused by name and left alone, not
-/// opened as an empty 2D one: on a map switch, on a prefab read, and when it is the map a
-/// server or Studio starts on.
+/// A 3D map and a 3D prefab open in Studio and over MCP, on a switch or as the map a server
+/// starts on, and opening rewrites neither. What a 3D map cannot do is refused by one code.
 #[test]
-fn a_3d_map_or_prefab_is_refused_with_its_own_code_and_never_rewritten() {
+fn a_3d_map_and_prefab_open_in_both_hosts_and_name_what_they_cannot_do() {
     let (project, files) = with_3d_files();
     let root = project.path();
     let mut c = open(root, true);
-    for (tool, args, code, path) in [
-        (
-            "project_file_edit",
-            json!({"op":"open","path":files[0].0,"expected_revision":"0","dry_run":true}),
-            "scene_space_unsupported",
-            "/properties/space",
-        ),
-        (
-            "project_file_edit",
-            json!({"op":"open","path":files[0].0,"expected_revision":"0","dry_run":false}),
-            "scene_space_unsupported",
-            "/properties/space",
-        ),
-        (
-            "prefab_read",
-            json!({"path":files[1].0}),
-            "prefab_space_unsupported",
-            "/space",
-        ),
-    ] {
-        let error = c.call(tool, args, false);
-        assert_eq!(error["code"], code, "{error}");
-        assert_eq!(error["path"], path, "{error}");
-        assert_eq!(error["expected"], "an absent key or \"2d\"", "{error}");
-        assert!(error["hint"].as_str().unwrap().contains("3D"), "{error}");
-        let got = if tool == "prefab_read" {
-            "actual"
-        } else {
-            "got"
-        };
-        assert_eq!(error[got], "3d", "{error}");
+    let info = c.call("session_info", json!({}), true);
+    assert_eq!(
+        (&info["space"], &info["unavailable"]),
+        (&json!("2d"), &Value::Null)
+    );
+    for dry_run in [true, false] {
+        let args = json!({"op":"open","path":files[0].0,"expected_revision":"0","dry_run":dry_run});
+        c.call("project_file_edit", args, true);
     }
-    assert_eq!(c.call("session_info", json!({}), true)["scene"], MAP);
+    let lamp = c.call("prefab_read", json!({"path":files[1].0}), true);
+    assert_eq!(lamp["space"], "3d");
     drop(c);
 
-    let mut start = super::command(root, files[0].0, true);
-    let out = start.stdin(Stdio::null()).output().unwrap();
-    assert!(!out.status.success());
-    let words = String::from_utf8(out.stderr).unwrap();
-    assert!(words.contains("scene_space_unsupported"), "{words}");
+    let mut cmd = super::command(root, files[0].0, true);
+    let data = tempfile::tempdir().unwrap();
+    cmd.arg("--execute")
+        .env("PATINA_DEBUG_DATA_ROOT", data.path());
+    let mut c = Client::launch(cmd);
+    let info = c.call("session_info", json!({}), true);
+    assert_eq!(
+        (&info["scene"], &info["space"]),
+        (&json!(files[0].0), &json!("3d"))
+    );
+    assert_eq!(c.call("scene_summary", json!({}), true)["space"], "3d");
+    let reason = &info["unavailable"];
+    assert_eq!(reason["code"], "scene_space_unsupported", "{reason}");
+    let hint = reason["hint"].clone();
+    let tools: Vec<_> = reason["tools"].as_array().unwrap().iter().collect();
+    for tool in ["debug_session", "scene_export", "playtest_bot_run"] {
+        assert!(tools.contains(&&json!(tool)), "{reason}");
+    }
+    for tool in tools {
+        let args = match tool.as_str().unwrap() {
+            "debug_session" => json!({"op":"start"}),
+            "scene_export" => json!({"target":"web","expected_revision":"0","dry_run":true}),
+            "scene_export_web" => json!({"expected_revision":"0"}),
+            _ => json!({}),
+        };
+        let error = c.call(tool.as_str().unwrap(), args, false);
+        let code = error["detail"]["code"].as_str().or(error["code"].as_str());
+        assert_eq!(code, Some("scene_space_unsupported"), "{tool}: {error}");
+        assert_eq!(error["got"], "3d", "{tool}: {error}");
+    }
+    // Validation itself works; only its checks that walk tiles or play the map are refused.
+    c.call("scene_validate", json!({}), true);
+    let route = json!({"routes":[{"from":[0,0],"to":[1,0]}]});
+    let error = c.call("scene_validate", route, false);
+    assert_eq!(error["code"], "scene_space_unsupported", "{error}");
+    drop(c);
 
     let mut studio = StudioState::new_with_sample();
     studio.open_project_directory(root).unwrap();
-    let held = studio.doc.clone();
-    let refused = studio.open_scene_from(&root.join(files[0].0)).unwrap_err();
-    assert!(
-        refused.to_string().contains("scene_space_unsupported"),
-        "{refused}"
-    );
-    assert_eq!(studio.doc, held);
+    studio.open_scene_from(&root.join(files[0].0)).unwrap();
+    assert_eq!(studio.doc, SceneDocument::new_3d("Sky"));
+    assert_eq!(json!(studio.no_game_reason()), hint);
     for (path, text) in files {
         assert_eq!(fs::read_to_string(root.join(path)).unwrap(), text);
     }
+}
+
+/// The whole of 3D authoring over MCP: make a prefab and a map, open it, preview and apply a
+/// batch, undo, redo, save, reopen and recover. Studio's New Scene makes the same map.
+#[test]
+fn a_3d_map_is_made_edited_saved_and_recovered_over_mcp() {
+    const YARD: &str = "scenes/yard.scene.json";
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let mut c = open(root, true);
+    let made = json!({"op":"create","path":"post.prefab.json","space":"3d","expected_revision":"0","dry_run":false});
+    let post = c.call("project_file_edit", made, true);
+    assert_eq!(post["space"], "3d", "{post}");
+    let new = |dry_run: bool| json!({"op":"new_scene","new_name":"Yard","space":"3d","expected_revision":"0","dry_run":dry_run});
+    c.call("project_file_edit", new(true), true);
+    assert!(!root.join(YARD).exists());
+    c.call("project_file_edit", new(false), true);
+    let made = fs::read_to_string(root.join(YARD)).unwrap();
+    let mut studio = StudioState::new_with_sample();
+    studio.new_scene(engine_scene::document::Space::ThreeD, "Yard", 32);
+    assert_eq!(studio.doc.to_json_pretty().unwrap(), made);
+
+    c.call(
+        "project_file_edit",
+        json!({"op":"open","path":YARD,"expected_revision":"0","dry_run":false}),
+        true,
+    );
+    let valid = c.call("scene_validate", json!({}), true);
+    assert_eq!(
+        (&valid["errors"], &valid["warnings"]),
+        (&json!(0), &json!(0)),
+        "{valid}"
+    );
+
+    let edits = json!([
+        {"op":"entity.spawn","prefab":"post","position":[1.0, 0.0, -2.0]},
+        {"op":"component.set","entity":"2","component":"engine.light3d","field":"intensity","value":2.5},
+        {"op":"entities.move","entities":["3"],"delta":[0.0, 1.0, 0.5]},
+    ]);
+    let rev = |c: &mut Client| c.call("session_info", json!({}), true)["revision"].clone();
+    let batch = |rev: Value, edits: &Value, dry_run: bool| json!({"expected_revision":rev,"label":"Set up the yard","dry_run":dry_run,"edits":edits});
+    let now = rev(&mut c);
+    c.call("transaction_apply", batch(now, &edits, true), true);
+    assert_eq!(c.call("scene_summary", json!({}), true)["entity_count"], 3);
+    let now = rev(&mut c);
+    c.call("transaction_apply", batch(now, &edits, false), true);
+    let at = |c: &mut Client, id: &str| {
+        c.call("entity_get", json!({"entity":id}), true)["components"]["engine.transform"].clone()
+    };
+    assert_eq!(at(&mut c, "4"), json!({"xy":[1.0, 0.0],"z":-2.0}));
+    assert_eq!(at(&mut c, "3"), json!({"xy":[0.0, 1.5],"z":0.5}));
+    let now = rev(&mut c);
+    c.call("undo", json!({"expected_revision":now}), true);
+    assert_eq!(c.call("scene_summary", json!({}), true)["entity_count"], 3);
+    assert_eq!(at(&mut c, "3"), json!({"xy":[0.0, 0.5],"z":0.0}));
+    let now = rev(&mut c);
+    c.call("redo", json!({"expected_revision":now}), true);
+
+    // Refused by the field the agent sent, and nothing changes.
+    for (edit, path) in [
+        (
+            json!({"op":"entity.spawn","position":[1.0, 2.0]}),
+            "edits[0].position",
+        ),
+        (
+            json!({"op":"entities.move","entities":["3"],"delta":[1.0, 0.0]}),
+            "edits[0].delta",
+        ),
+        (
+            json!({"op":"entity.spawn","prefab":"prop.cottage","position":[0.0, 0.0, 0.0]}),
+            "edits[0].prefab",
+        ),
+        (
+            json!({"op":"tile.paint","layer":"Ground","cell":[0,0],"tile":1}),
+            "edits[0].op",
+        ),
+    ] {
+        let args = batch(rev(&mut c), &json!([edit]), true);
+        let error = c.call("transaction_apply", args, false);
+        assert_eq!(error["path"], path, "{error}");
+    }
+    let now = rev(&mut c);
+    c.call("scene_save", json!({"expected_revision":now}), true);
+    drop(c);
+
+    // Reopened as saved, and a recovery copy of it comes back as one undoable step.
+    let saved = SceneDocument::load_from_path(&root.join(YARD)).unwrap();
+    assert_eq!(saved.entities.len(), 4);
+    let mut unsaved = saved.clone();
+    unsaved.name = "Yard at dusk".into();
+    let copy = root.join(format!("{YARD}.autosave.json"));
+    fs::write(&copy, unsaved.to_json_pretty().unwrap()).unwrap();
+    let mut c = Client::launch(super::command(root, YARD, true));
+    let args = json!({"expected_revision":"0","dry_run":false});
+    c.call("scene_recover", args.clone(), true);
+    assert_eq!(
+        c.call("scene_summary", json!({}), true)["name"],
+        "Yard at dusk"
+    );
+    c.call("undo", json!({"expected_revision":"1"}), true);
+    assert_eq!(c.call("scene_summary", json!({}), true)["name"], "Yard");
+    drop(c);
+    fs::write(
+        &copy,
+        SceneDocument::new_template("Flat", 32)
+            .to_json_pretty()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut c = Client::launch(super::command(root, YARD, true));
+    let error = c.call("scene_recover", args, false);
+    assert_eq!(error["code"], "scene_space_mismatch", "{error}");
 }
 
 /// A project file normally replaces the starter prefab with its ID. A 3D one does too, and is
@@ -313,7 +429,11 @@ fn a_3d_prefab_never_falls_back_to_the_starter_with_its_id() {
         .iter()
         .find(|f| f["path"] == "prefabs/cottage.prefab.json")
         .unwrap_or_else(|| panic!("{files}"));
-    assert!(listed["prefab"].is_null(), "not offered: {listed}");
+    assert_eq!(
+        (&listed["prefab"], &listed["space"]),
+        (&json!(COTTAGE), &json!("3d")),
+        "{listed}"
+    );
     let export = c.call(
         "scene_export",
         json!({"target":"web","expected_revision":"0","dry_run":true}),
@@ -336,11 +456,10 @@ fn a_3d_prefab_never_falls_back_to_the_starter_with_its_id() {
     );
 }
 
-/// Renaming a script re-points the files that use it. A 3D map or prefab that uses it is never
-/// rewritten, so the rename is refused by that file's name, over MCP and in Studio, and every
-/// file stays as it was. One that does not use the script is no obstacle.
+/// Renaming a script re-points every file that names it, a 3D map, prefab or recovery copy
+/// too: none can use a script, but one written by hand keeps naming the same file.
 #[test]
-fn a_script_a_3d_document_uses_is_not_renamed_under_it() {
+fn a_script_a_3d_document_names_is_followed_when_renamed() {
     const GUIDE: &str = "behaviors/guide.pscript";
     const SKY_COPY: &str = "scenes/other.scene.json.autosave.json";
     let using = |doc: Value, at: &str| {
@@ -359,56 +478,28 @@ fn a_script_a_3d_document_uses_is_not_renamed_under_it() {
     let flat = SceneDocument::new_template("Other", 32)
         .to_json_pretty()
         .unwrap();
-    for (path, text, code, named) in [
-        (
-            "scenes/sky.scene.json",
-            &map,
-            "scene_space_unsupported",
-            "map",
-        ),
-        (
-            "prefabs/lamp.prefab.json",
-            &prefab,
-            "prefab_space_unsupported",
-            "prefab",
-        ),
-        (SKY_COPY, &map, "scene_space_unsupported", "recovery"),
+    for (path, text, named) in [
+        ("scenes/sky.scene.json", &map, "maps"),
+        ("prefabs/lamp.prefab.json", &prefab, "prefabs"),
+        (SKY_COPY, &map, "recovery"),
     ] {
         let (project, _) = with_3d_files();
         let root = project.path();
         fs::write(root.join("scenes/other.scene.json"), &flat).unwrap();
         fs::write(root.join(path), text).unwrap();
-        let before = super::rename_references::tree(root);
-        for dry_run in [true, false] {
-            let mut c = open(root, true);
-            let error = c.call(
-                "project_file_edit",
-                json!({"op":"rename","path":GUIDE,"new_name":"mentor","expected_revision":"0","dry_run":dry_run}),
-                false,
-            );
-            assert_eq!(error["code"], code, "{error}");
-            assert_eq!(error[named], path, "{error}");
-        }
-        let mut studio = StudioState::new_with_sample();
-        studio.open_project_directory(root).unwrap();
-        let refused = studio
-            .rename_or_move_project_file(GUIDE, "behaviors/mentor.pscript")
-            .unwrap_err();
-        assert!(refused.to_string().contains(path), "{refused}");
-        drop(studio);
-        let after = super::rename_references::tree(root);
-        assert!(
-            super::rename_references::differ(&before, &after).is_empty(),
+        let mut c = open(root, true);
+        let rename = |dry_run: bool| json!({"op":"rename","path":GUIDE,"new_name":"mentor","expected_revision":"0","dry_run":dry_run});
+        let planned = c.call("project_file_edit", rename(true), true);
+        assert!(planned[named].to_string().contains(path), "{planned}");
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), *text);
+        c.call("project_file_edit", rename(false), true);
+        let expected = text.replace("guide.pscript", "mentor.pscript");
+        assert_eq!(
+            fs::read_to_string(root.join(path)).unwrap(),
+            expected,
             "{path}"
         );
     }
-    let (project, _) = with_3d_files();
-    let mut c = open(project.path(), true);
-    c.call(
-        "project_file_edit",
-        json!({"op":"rename","path":GUIDE,"new_name":"mentor","expected_revision":"0","dry_run":false}),
-        true,
-    );
 }
 
 /// A recovery copy of the open map that is a 3D map keeps its own refusal, and `docs_search`

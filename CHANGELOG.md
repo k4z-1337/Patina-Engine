@@ -62,6 +62,19 @@ All notable changes to the engine repository are documented in this file.
     `StudioState::{renderer_3d, renderer_3d_status,
     pump_shared_session_with_renderers}`, and
     `CommandAction::{ToggleRenderer3dResolution, ResetRenderer3d}`.
+- 3D maps and prefabs can be made and edited, in Studio and over MCP. In Studio choose
+  **3D** in New Scene or New prefab…. Over MCP give `project_file_edit` `new_scene` or
+  `create` `"space":"3d"`. A new 3D map holds a camera, a light and a box.
+  - Open, edit, validate, dry run, undo, save and crash recovery work as they do in 2D.
+    `entity.spawn` and `entities.move` take three numbers in a 3D map.
+  - Nothing draws a 3D map as a game yet. Studio shows every object, models included, as
+    a box. Play, debug sessions and export are refused with `scene_space_unsupported`,
+    and Studio turns their buttons off and says why.
+  - `session_info`, `scene_summary` and `prefab_read` give the `space`, and
+    `project_files` marks 3D prefabs. In a 3D map `session_info.unavailable` gives the
+    reason and lists the tools that need a 2D map.
+  - Renaming a script now updates a 3D map, prefab or recovery copy that names it. Before,
+    the rename was refused.
 - Prefabs can be created: in Studio with Files > **+ New** > **New prefab…**, and over
   MCP with `project_file_edit` `create` and a path ending in `.prefab.json`. A new
   prefab holds a name and a transform, and its ID is its file name.
@@ -70,8 +83,6 @@ All notable changes to the engine repository are documented in this file.
     uses it. A prefab ID already in use is refused with `prefab_id_duplicate`.
   - The dry run of an undo now refuses whatever the undo itself would refuse, for
     scripts too.
-  - Creating a prefab or a map takes a `space`, `2d` unless given. `3d` is refused for
-    now with `prefab_space_unsupported` or `scene_space_unsupported`.
 - Studio's Inspector no longer changes a value by showing it. A slider rounded a stored
   number to two decimals as soon as the object was selected, which made an edit nobody
   asked for. Text that a field refuses now stays in its box with the reason, and
@@ -91,8 +102,7 @@ All notable changes to the engine repository are documented in this file.
     map's `Space`.
 - The components of a 3D scene exist: `engine.camera3d`, `engine.mesh3d`,
   `engine.light3d` and `engine.linear_motion3d`. `engine.transform` gains a rotation
-  (`rotation_xyzw`) and a Z scale (`scale_z`) for 3D. You cannot use them yet: no 3D
-  scene can be opened, and every 2D map and prefab refuses them.
+  (`rotation_xyzw`) and a Z scale (`scale_z`) for 3D. Every 2D map and prefab refuses them.
   - Each built-in component and scene property now says where it is used. In a 3D
     scene that is the four above, `engine.transform`, `engine.name`,
     `engine.visibility` and the `scene_id` property. Everything else is for 2D only.

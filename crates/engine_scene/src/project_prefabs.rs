@@ -108,10 +108,11 @@ impl PrefabRegistry {
                         .or_default()
                         .push(rel.clone());
                     self.project_sources.insert(asset.prefab_id.clone(), rel);
-                    // Registered all the same: skipping a 3D prefab would let another
-                    // definition of its ID stand in for it, or call it missing. Using it is
-                    // refused by name (`EntityRecord::resolve_components`).
-                    if let Err(error) = asset.require_2d() {
+                    // Registered all the same: skipping one this build cannot open would let
+                    // another definition of its ID stand in for it, or call it missing. Using
+                    // it in a map of the other space is refused by name
+                    // (`EntityRecord::resolve_components_in`).
+                    if let Err(error) = crate::document::check_prefab_opens(&asset) {
                         errors.push(format!("{}: {error}", path.display()));
                     }
                     self.register(asset);
