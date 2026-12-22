@@ -31,6 +31,8 @@ use engine_script::{
 use glam::{IVec2, UVec2, Vec2};
 
 pub use camera::CameraRig3d;
+pub(crate) use camera::SNAP_TRANSLATE_3D_M;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) use camera::{CAMERA_3D_CLOSER, CAMERA_3D_FARTHER};
 /// The exported game's camera view in world pixels: the authored-scene player renders this
 /// `internal_size` and clamps its camera with half of it. Studio's game frame shows the same
@@ -4105,7 +4107,7 @@ impl StudioState {
         components: BTreeMap<String, Value>,
     ) -> Result<SceneEntityId, SceneSdkError> {
         self.guard_map_edit(action)?;
-        let step = crate::gizmo3d_ui::DEFAULT_SNAP_TRANSLATE_M;
+        let step = SNAP_TRANSLATE_3D_M;
         let [x, z] = [x, z].map(|v| {
             if self.snap_to_grid {
                 (v / step).round() * step
@@ -5798,7 +5800,7 @@ impl StudioState {
             self.secondary_selection.clear();
             self.selected_entity = Some(id);
             if document_space(&self.doc) == Space::ThreeD {
-                crate::gizmo3d_ui::frame_selection_3d(self);
+                self.frame_selection_3d();
             } else if let Ok(resolved) = rec.resolve_components(&self.registry, &self.prefabs) {
                 self.focus_camera(extract_xy(&resolved));
             }

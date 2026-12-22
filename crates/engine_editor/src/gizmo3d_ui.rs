@@ -29,14 +29,15 @@ use glam::{DQuat, DVec2, DVec3, Vec2};
 
 pub use crate::state::CameraRig3d;
 use crate::state::{
-    CAMERA_3D_CLOSER, CAMERA_3D_FARTHER, SimpleTab, StudioState, StudioTool, UiMode,
+    CAMERA_3D_CLOSER, CAMERA_3D_FARTHER, SNAP_TRANSLATE_3D_M, SimpleTab, StudioState, StudioTool,
+    UiMode,
 };
 use crate::theme::palette_for;
 use crate::ui::StudioUiInteraction;
 use engine_scene::scene3d::{CAMERA, LIGHT};
 
 /// Default translation snap increment in metres when Snap is active (`0.25 m`).
-pub const DEFAULT_SNAP_TRANSLATE_M: f64 = 0.25;
+pub const DEFAULT_SNAP_TRANSLATE_M: f64 = SNAP_TRANSLATE_3D_M;
 /// Default rotation snap increment in degrees when Snap is active (`15°`).
 pub const DEFAULT_SNAP_ROTATE_DEG: f64 = 15.0;
 /// Default scale factor snap increment when Snap is active (`0.1`).
@@ -475,12 +476,7 @@ pub fn ground_under_pointer(
 /// Frames the currently selected 3D entity (or all entities / origin if none selected) through
 /// the shared undoable `viewport.set_camera_3d` command bus.
 pub fn frame_selection_3d(studio: &mut StudioState) {
-    studio.apply_workspace(&[ViewportOp::SetCamera3d {
-        camera: Camera3dPatch {
-            frame_selection: Some(true),
-            ..Default::default()
-        },
-    }]);
+    studio.frame_selection_3d();
 }
 
 /// Draws the interactive 3D viewport stage, ground grid, entity 3D boxes, active 3D gizmo,

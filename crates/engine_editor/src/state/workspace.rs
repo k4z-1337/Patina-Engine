@@ -174,6 +174,16 @@ impl StudioState {
         }
     }
 
+    /// Points the 3D camera at the selection, as one view undo step.
+    pub(crate) fn frame_selection_3d(&mut self) {
+        self.apply_workspace(&[ViewportOp::SetCamera3d {
+            camera: engine_scene::viewport::Camera3dPatch {
+                frame_selection: Some(true),
+                ..Default::default()
+            },
+        }]);
+    }
+
     pub(super) fn apply_play_target(
         &mut self,
         playing: bool,

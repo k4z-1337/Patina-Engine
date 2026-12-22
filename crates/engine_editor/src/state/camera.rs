@@ -15,8 +15,12 @@ use engine_scene::viewport::{
 use glam::{DQuat, DVec2, DVec3, Vec2};
 
 /// What one wheel or toolbar step multiplies the 3D camera's distance by.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) const CAMERA_3D_CLOSER: f64 = 0.88;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) const CAMERA_3D_FARTHER: f64 = 1.14;
+/// How far apart, in metres, Snap places and moves 3D objects.
+pub(crate) const SNAP_TRANSLATE_3D_M: f64 = 0.25;
 
 /// Per-map orbit/pan/dolly 3D editor camera rig backed by `engine_scene::viewport::geometry3d`.
 #[derive(Clone, Copy, Debug, PartialEq)]
