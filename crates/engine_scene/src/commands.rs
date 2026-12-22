@@ -14,6 +14,7 @@ use crate::coords::{Coords, TRANSFORM, position_fields};
 use crate::document::{EntityRecord, PrefabRegistry, SceneDocument, SceneEntityId, Space};
 use crate::history_path::PathSet;
 use crate::registry::{ComponentRegistry, FieldDetail, FieldRefusal, SceneSdkError};
+use crate::rules::{self, RuleFault};
 
 /// Reversible scene authoring command managed by `UndoStack`.
 pub trait EditorCommand<D = SceneDocument>: Send + Sync {
@@ -35,6 +36,19 @@ pub trait EditorCommand<D = SceneDocument>: Send + Sync {
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
     ) -> Result<(), SceneSdkError>;
+
+    /// The rules between fields that the components this command changed break in `doc`
+    /// ([`crate::rules`]): asked of a document it is applied to, and of one it is not. An edit
+    /// that breaks one is refused. A command that changes no component has none, and one that
+    /// brings back a whole document says nothing of what that document holds.
+    fn rule_faults(
+        &self,
+        _doc: &D,
+        _registry: &ComponentRegistry,
+        _prefabs: &PrefabRegistry,
+    ) -> Vec<RuleFault> {
+        Vec::new()
+    }
 
     /// Attempts to coalesce a consecutive command (such as mouse brush drags or slider scrubs)
     /// into `self` so `Ctrl+Z` undoes the entire drag gesture in one step (`EDITOR_DESIGN.md` `S7`).
@@ -558,6 +572,16 @@ impl EditorCommand for PlaceEntityCommand {
             desc.validate_object_in(space, cval)?;
         }
 
+        let mut record = EntityRecord {
+            extra: Default::default(),
+            id: self.assigned_id.unwrap_or(SceneEntityId(0)),
+            prefab: self.prefab_id.clone(),
+            components: comps,
+        };
+        if let Some(broken) = rules::new_fault(&record, space, registry, prefabs) {
+            return Err(broken);
+        }
+
         let id = match self.assigned_id {
             Some(existing) => existing,
             None => {
@@ -574,15 +598,8 @@ impl EditorCommand for PlaceEntityCommand {
                 id.0
             )));
         }
-        doc.entities.insert(
-            id,
-            EntityRecord {
-                extra: Default::default(),
-                id,
-                prefab: self.prefab_id.clone(),
-                components: comps,
-            },
-        );
+        record.id = id;
+        doc.entities.insert(id, record);
         Ok(())
     }
 
@@ -758,6 +775,17 @@ impl EditorCommand for SetPropertyCommand {
         }
     }
 
+    fn rule_faults(
+        &self,
+        doc: &SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Vec<RuleFault> {
+        rules::fault(doc, self.entity_id, &self.component_id, registry, prefabs)
+            .into_iter()
+            .collect()
+    }
+
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
@@ -870,6 +898,17 @@ impl EditorCommand for SetRotationCommand {
             Some(set) => set.undo(doc, registry, prefabs),
             None => Ok(()),
         }
+    }
+
+    fn rule_faults(
+        &self,
+        doc: &SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Vec<RuleFault> {
+        self.set
+            .as_ref()
+            .map_or_else(Vec::new, |set| set.rule_faults(doc, registry, prefabs))
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -1019,6 +1058,17 @@ impl EditorCommand for RemoveComponentCommand {
                 .insert(self.component_id.clone(), prev.clone());
         }
         Ok(())
+    }
+
+    fn rule_faults(
+        &self,
+        doc: &SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Vec<RuleFault> {
+        rules::fault(doc, self.entity_id, &self.component_id, registry, prefabs)
+            .into_iter()
+            .collect()
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -1623,6 +1673,7 @@ impl<D> UndoStack<D> {
             command.undo(doc, registry, prefabs)?;
             return Err(refused);
         }
+        rules::keep(command.as_mut(), doc, registry, prefabs)?;
         self.record_applied(command, revision, id);
         Ok(())
     }
@@ -1816,7 +1867,8 @@ impl<D> UndoStack<D> {
     /// Later live entries that touched an overlapping path depend on it (and so on, onward).
     /// Without `cascade` that is refused, listing them; with it they are undone first, newest
     /// first. Either way it is one change: the revision moves once, and if any command refuses,
-    /// everything is put back.
+    /// or an undo that leaves later entries in place breaks a rule between fields
+    /// ([`crate::rules`]), everything is put back.
     ///
     /// # Errors
     /// See [`HistoryRefusal`].
@@ -1824,6 +1876,19 @@ impl<D> UndoStack<D> {
         &mut self,
         id: u64,
         cascade: bool,
+        doc: &mut D,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Result<Vec<String>, HistoryRefusal> {
+        self.undo_checked(id, cascade, true, doc, registry, prefabs)
+    }
+
+    /// [`Self::undo_entry`], with the rules between fields checked only if `keep_rules`.
+    fn undo_checked(
+        &mut self,
+        id: u64,
+        cascade: bool,
+        keep_rules: bool,
         doc: &mut D,
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
@@ -1848,16 +1913,14 @@ impl<D> UndoStack<D> {
             return Err(HistoryRefusal::Dependents { id, dependents });
         }
         // Newest first.
-        let mut undone: Vec<usize> = Vec::new();
-        for &k in set.iter().rev() {
-            if let Err(e) = self.done[k].command.undo(doc, registry, prefabs) {
-                for &u in undone.iter().rev() {
-                    // Put back what was undone, oldest first. These applied a moment ago.
-                    let _ = self.done[u].command.apply(doc, registry, prefabs);
-                }
-                return Err(HistoryRefusal::Failed(e));
-            }
-            undone.push(k);
+        let order: Vec<usize> = set.iter().rev().copied().collect();
+        step_all(&mut self.done, &order, Step::Undo, doc, registry, prefabs)
+            .map_err(HistoryRefusal::Failed)?;
+        // Undoing everything since `id` gives back a map that was, whatever it held. Leaving
+        // later entries in place makes one that never was, so it is judged as an edit is.
+        if keep_rules && set.len() < self.done.len() - at {
+            keep_step(&mut self.done, &order, Step::Undo, doc, registry, prefabs)
+                .map_err(HistoryRefusal::Failed)?;
         }
         let moved = set[1..].iter().map(|&k| self.done[k].id).collect();
         let mut labels = Vec::new();
@@ -1882,7 +1945,8 @@ impl<D> UndoStack<D> {
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
     ) -> Result<(), HistoryRefusal> {
-        let _ = self.undo_entry(id, false, doc, registry, prefabs)?;
+        // The gesture is taken back whatever others did meanwhile; validation reports the rest.
+        let _ = self.undo_checked(id, false, false, doc, registry, prefabs)?;
         if self.redone.last().is_some_and(|e| e.id == id) {
             self.redone.pop();
         }
@@ -1938,7 +2002,8 @@ impl<D> UndoStack<D> {
     ///
     /// Entries undone after it that it builds on (they touched an overlapping path, so they
     /// came before it) must come back first. Without `cascade` that is refused, listing them;
-    /// with it they are redone first, in the order they come back. One change, all or nothing.
+    /// with it they are redone first, in the order they come back. One change, all or nothing,
+    /// refused if it breaks a rule between fields ([`crate::rules`]).
     ///
     /// # Errors
     /// See [`HistoryRefusal`].
@@ -1976,16 +2041,9 @@ impl<D> UndoStack<D> {
         }
         let with: Box<[u64]> = needed.iter().map(|&k| self.redone[k].id).collect();
         let order: Vec<usize> = needed.iter().copied().chain([at]).collect();
-        let mut redone: Vec<usize> = Vec::new();
-        for &k in &order {
-            if let Err(e) = self.redone[k].command.apply(doc, registry, prefabs) {
-                for &r in redone.iter().rev() {
-                    let _ = self.redone[r].command.undo(doc, registry, prefabs);
-                }
-                return Err(HistoryRefusal::Failed(e));
-            }
-            redone.push(k);
-        }
+        step_all(&mut self.redone, &order, Step::Redo, doc, registry, prefabs)
+            .and_then(|()| keep_step(&mut self.redone, &order, Step::Redo, doc, registry, prefabs))
+            .map_err(HistoryRefusal::Failed)?;
         // Move them to `done` in the order they came back; remove from the back first.
         let mut moved: Vec<(usize, Entry<D>)> = Vec::new();
         let mut by_position = order.clone();
@@ -2205,6 +2263,85 @@ impl<D> UndoStack<D> {
         &self,
     ) -> impl DoubleEndedIterator<Item = HistoryEntry<'_>> + ExactSizeIterator {
         self.redone.iter().map(Entry::read)
+    }
+}
+
+/// Which way a history entry is taken.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Undo,
+    Redo,
+}
+
+impl Step {
+    const fn back(self) -> Self {
+        match self {
+            Self::Undo => Self::Redo,
+            Self::Redo => Self::Undo,
+        }
+    }
+
+    fn take<D>(
+        self,
+        entry: &mut Entry<D>,
+        doc: &mut D,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        match self {
+            Self::Undo => entry.command.undo(doc, registry, prefabs),
+            Self::Redo => entry.command.apply(doc, registry, prefabs),
+        }
+    }
+}
+
+/// Takes the entries at `order` one after another. If one refuses, those taken are put back.
+fn step_all<D>(
+    entries: &mut [Entry<D>],
+    order: &[usize],
+    step: Step,
+    doc: &mut D,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> Result<(), SceneSdkError> {
+    for (taken, &k) in order.iter().enumerate() {
+        if let Err(e) = step.take(&mut entries[k], doc, registry, prefabs) {
+            for &back in order[..taken].iter().rev() {
+                // These went the other way a moment ago.
+                let _ = step.back().take(&mut entries[back], doc, registry, prefabs);
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Puts back the entries at `order`, just taken, and refuses if taking them broke a rule
+/// between fields that held before ([`rules`]).
+fn keep_step<D>(
+    entries: &mut [Entry<D>],
+    order: &[usize],
+    step: Step,
+    doc: &mut D,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> Result<(), SceneSdkError> {
+    let faults = |entries: &[Entry<D>], doc: &D| -> Vec<RuleFault> {
+        order
+            .iter()
+            .flat_map(|&k| entries[k].command.rule_faults(doc, registry, prefabs))
+            .collect()
+    };
+    let broken = faults(entries, doc);
+    if broken.is_empty() {
+        return Ok(());
+    }
+    let back: Vec<usize> = order.iter().rev().copied().collect();
+    step_all(entries, &back, step.back(), doc, registry, prefabs)?;
+    let known = faults(entries, doc);
+    match rules::newly(broken, &known) {
+        Some(error) => Err(error),
+        None => step_all(entries, order, step, doc, registry, prefabs),
     }
 }
 
