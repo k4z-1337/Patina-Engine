@@ -237,6 +237,26 @@ struct GameBatch3d {
     resolved: engine_mesh::ResolvedMeshes3d,
 }
 
+/// Whether `held` are the models `now`. Equal ones read again take the place of those held, so
+/// that they are compared once and only one copy is kept.
+fn same_models(held: &mut FrozenModels3d, now: &FrozenModels3d) -> bool {
+    if Arc::ptr_eq(held, now) {
+        return true;
+    }
+    let same = **held == **now;
+    if same {
+        *held = Arc::clone(now);
+    }
+    same
+}
+
+/// Models with a texture over this GPU's limit. Nothing else about the game can change that.
+struct Undrawable3d {
+    shapes: Vec<GameShape>,
+    models: FrozenModels3d,
+    refused: Refused3d,
+}
+
 /// Why a frame of the game was not drawn, about the scene as a whole.
 fn frame_refused(
     code: &'static str,
@@ -315,6 +335,8 @@ pub struct PreviewRenderer3d {
     glb_cache: BTreeMap<String, CachedGlbScene>,
     retired_glb_scenes: Vec<GltfSceneAsset>,
     game_batch: Option<GameBatch3d>,
+    /// The game this GPU cannot draw, so that a frame of it is not decoded again to say so.
+    undrawable: Option<Undrawable3d>,
     frame_index: u64,
     target_tex: wgpu::Texture,
     target_view: wgpu::TextureView,
@@ -395,6 +417,7 @@ impl PreviewRenderer3d {
             glb_cache: BTreeMap::new(),
             retired_glb_scenes: Vec::new(),
             game_batch: None,
+            undrawable: None,
             frame_index: 0,
             target_tex,
             target_view,
@@ -899,6 +922,7 @@ impl PreviewRenderer3d {
 
     /// Lets go of the game's meshes and models once it no longer plays. Cheap when there are none.
     pub fn end_game(&mut self) {
+        self.undrawable = None;
         if self.game_batch.take().is_some() {
             self.assets.pump(&mut self.sim_resources);
         }
@@ -954,10 +978,10 @@ impl PreviewRenderer3d {
         scene: GameScene3d<'_>,
         size: [u32; 2],
     ) -> Result<(RgbaImage, Renderer3dRuntimeStatus), Refused3d> {
-        let shown = self.game_batch.take();
+        let shown = (self.game_batch.take(), self.undrawable.take());
         let drawn = self.capture_game_rgba8(scene, size, None);
         self.end_game();
-        self.game_batch = shown;
+        (self.game_batch, self.undrawable) = shown;
         drawn
     }
 
@@ -1067,11 +1091,17 @@ impl PreviewRenderer3d {
                     }),
             })
             .collect();
-        let current = self.game_batch.as_ref().is_some_and(|batch| {
-            batch.shapes == shapes
-                && (Arc::ptr_eq(&batch.models, scene.models) || batch.models == *scene.models)
+        if let Some(known) = &mut self.undrawable
+            && known.shapes == shapes
+            && same_models(&mut known.models, scene.models)
+        {
+            return Err(known.refused.clone());
+        }
+        let current = self.game_batch.as_mut().is_some_and(|batch| {
+            batch.shapes == shapes && same_models(&mut batch.models, scene.models)
         });
         if !current {
+            self.undrawable = None;
             self.game_batch = None;
             let batch = self.resolve_game_batch(scene, &owners, &meshes, shapes);
             // The batch before it, or half of a refused one, frees its assets now.
@@ -1135,7 +1165,14 @@ impl PreviewRenderer3d {
         let resolved = engine_mesh::resolve_meshes_3d(&mut world, &mut self.assets, &requests)
             .map_err(|err| Play3dRefusal::resolved(&err, &requests))?;
         for draw in resolved.draws() {
-            self.check_texture_sizes(&world, draw, &requests)?;
+            if let Err(refused) = self.check_texture_sizes(&world, draw, &requests) {
+                self.undrawable = Some(Undrawable3d {
+                    shapes,
+                    models: Arc::clone(scene.models),
+                    refused: refused.clone(),
+                });
+                return Err(refused);
+            }
         }
         Ok(GameBatch3d {
             shapes,
@@ -2882,6 +2919,124 @@ mod tests {
         assert_eq!(clamp_external_size(8192, 600, 30), [1280, 64]);
         assert_eq!(clamp_external_size(8192, 30, 600), [64, 1280]);
         assert_eq!(clamp_external_size(8192, 5000, 10), [4096, 8]);
+    }
+
+    /// A `.glb` triangle with a texture 128 pixels wide.
+    fn textured_glb() -> Vec<u8> {
+        let png = RgbaImage::solid(128, 2, [200, 60, 30, 255])
+            .encode_png()
+            .unwrap();
+        let mut bin: Vec<u8> = [
+            0_f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 1.,
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+        bin.extend(&png);
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        let doc = serde_json::json!({
+            "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"material":0}]}],
+            "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}],
+            "textures":[{"source":0}],"images":[{"bufferView":2,"mimeType":"image/png"}],
+            "buffers":[{"byteLength":bin.len()}],
+            "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},
+                {"buffer":0,"byteOffset":36,"byteLength":24},
+                {"buffer":0,"byteOffset":60,"byteLength":png.len()}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3",
+                    "min":[0.0,0.0,0.0],"max":[1.0,1.0,0.0]},
+                {"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}]
+        });
+        let mut text = doc.to_string().into_bytes();
+        text.resize(text.len().next_multiple_of(4), b' ');
+        let size = |n: usize| u32::try_from(n).unwrap().to_le_bytes();
+        let mut glb = b"glTF".to_vec();
+        glb.extend(2_u32.to_le_bytes());
+        glb.extend(size(28 + text.len() + bin.len()));
+        glb.extend(size(text.len()));
+        glb.extend(b"JSON");
+        glb.extend(text);
+        glb.extend(size(bin.len()));
+        glb.extend(b"BIN\0");
+        glb.extend(bin);
+        glb
+    }
+
+    /// Models equal to those held take their place, so they are compared once.
+    #[test]
+    fn equal_models_are_kept_once() {
+        let models = |byte| FrozenModels3d::new(BTreeMap::from([("a.glb".to_owned(), vec![byte])]));
+        let (mut held, again) = (models(1), models(1));
+        assert!(same_models(&mut held, &again) && Arc::ptr_eq(&held, &again));
+        assert!(!same_models(&mut held, &models(2)) && Arc::ptr_eq(&held, &again));
+    }
+
+    /// A game this GPU cannot draw is refused again without decoding its models, until it ends.
+    #[test]
+    fn a_model_too_large_for_the_gpu_is_decoded_once() {
+        let mut gpu = match PreviewRenderer3d::open_offscreen(64, 64) {
+            Ok(gpu) => gpu,
+            Err(err) => {
+                assert!(
+                    std::env::var_os("PATINA_EXPECT_GPU_BACKEND").is_none(),
+                    "{err}"
+                );
+                eprintln!("skipped: no GPU adapter ({err})");
+                return;
+            }
+        };
+        let mut doc = engine_scene::SceneDocument::new_3d("Big");
+        for (id, components) in [
+            (
+                1,
+                serde_json::json!({"engine.transform":{"xy":[0.0,0.0],"z":5.0},"engine.camera3d":{}}),
+            ),
+            (
+                2,
+                serde_json::json!({"engine.transform":{"xy":[0.0,0.0],"z":0.0},
+                    "engine.mesh3d":{"source":"glb","glb":"big.glb"}}),
+            ),
+        ] {
+            let id = SceneEntityId(id);
+            let record = engine_scene::EntityRecord {
+                id,
+                prefab: None,
+                components: serde_json::from_value(components).unwrap(),
+                extra: Default::default(),
+            };
+            doc.entities.insert(id, record);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("big.glb"), textured_glb()).unwrap();
+        let ready = engine_scene::prepare_play_scene_3d(
+            &doc,
+            &engine_scene::ComponentRegistry::with_engine_defaults(),
+            &engine_scene::PrefabRegistry::new(),
+            Some(dir.path()),
+        )
+        .unwrap();
+        let (preview, run) = ready.into_run();
+        let game = GameScene3d {
+            world: preview.world(),
+            models: run.models(),
+        };
+        let limit = std::mem::replace(&mut gpu.max_texture_dimension_2d, 64);
+        let refused = |drawn: Result<(RgbaImage, Renderer3dRuntimeStatus), Refused3d>| {
+            drawn.err().map(|refused| (refused.code, refused.entity))
+        };
+        let too_large = Some(("texture_exceeds_device_limit", Some(SceneEntityId(2))));
+        assert_eq!(
+            refused(gpu.capture_game_rgba8(game, [64, 64], None)),
+            too_large
+        );
+        // Were the model decoded again, it would now fit.
+        gpu.max_texture_dimension_2d = limit;
+        assert_eq!(
+            refused(gpu.capture_game_rgba8(game, [64, 64], None)),
+            too_large
+        );
+        gpu.end_game();
+        assert_eq!(refused(gpu.capture_game_rgba8(game, [64, 64], None)), None);
     }
 
     #[test]

@@ -199,7 +199,10 @@ class Gate:
         # The hosted gpu-tests job. Without these variables the test skips when it finds no GPU.
         for backend in ("vulkan", "gl"):
             for test in (["engine_editor", "--test", "m7_renderer_controls"],
-                         ["engine_mcp", "--test", "stdio", "renderer3d_controls::"]):
+                         ["engine_mcp", "--test", "stdio", "renderer3d_controls::"],
+                         ["engine_mcp", "--lib", "renderer3d::tests::"],
+                         ["engine_render", "--features", "mesh3d", "--test", "gpu_authored_assets",
+                          "--test", "gpu_authored_lights", "--test", "gpu_authored_order"]):
                 self.run("cargo", "test", "--locked", "-p", *test, "--", "--test-threads=1", "--show-output",
                          RUSTFLAGS="-D warnings", ENGINE_GPU_TESTS="1",
                          WGPU_BACKEND=backend, PATINA_EXPECT_GPU_BACKEND=backend,

@@ -322,10 +322,14 @@ jobs:
       - name: GPU 3D M7 native resolution and MSAA (--features mesh3d)
         run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_render --features mesh3d --test gpu_3d_m7 -- --test-threads=1 --show-output
 
+      - name: GPU 3D authored meshes, lights and draw order (--features mesh3d)
+        run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_render --features mesh3d --test gpu_authored_assets --test gpu_authored_lights --test gpu_authored_order -- --test-threads=1 --show-output
+
       - name: Studio's and MCP's 3D renderer controls draw on this backend
         run: |
           python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_editor --test m7_renderer_controls -- --test-threads=1 --show-output
           python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_mcp --test stdio renderer3d_controls:: -- --test-threads=1 --show-output
+          python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_mcp --lib renderer3d::tests:: -- --test-threads=1 --show-output
 
       - name: GPU layer and 3D renderer suites (engine_gpu, engine_gpu_3d)
         run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_gpu -p engine_gpu_3d --all-features -- --test-threads=1
