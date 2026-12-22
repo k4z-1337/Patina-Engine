@@ -379,7 +379,8 @@ fn a_placed_3d_prefab_has_a_gizmo_and_can_be_framed() {
     );
 }
 
-/// A number typed into a box is the number stored, whatever steps its slider has.
+/// A number typed into a box is the number stored, whatever steps its slider has, and typing it is
+/// one step to undo.
 #[test]
 fn a_typed_number_is_stored_as_typed() {
     let (_project, mut studio) = yard();
@@ -410,6 +411,7 @@ fn a_typed_number_is_stored_as_typed() {
         )
         .unwrap();
         window.wait(&mut studio, 2);
+        let before = studio.doc.clone();
         let text = format!("{from}");
         let at = window
             .rects_where(|_, v, _| v.is_some_and(|v| v == text || v == format!("{text}.0")))
@@ -426,6 +428,8 @@ fn a_typed_number_is_stored_as_typed() {
         let now = studio.resolve_effective_components(id).unwrap();
         assert_eq!(now[component][field], json!(stored), "{field} {typed}");
         assert_eq!(studio.last_error_banner, None, "{field} {typed}");
+        assert!(studio.undo().unwrap().is_some());
+        assert_eq!(studio.doc, before, "{field} {typed}");
     }
 }
 

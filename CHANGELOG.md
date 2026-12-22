@@ -36,12 +36,13 @@ All notable changes to the engine repository are documented in this file.
   number to two decimals as soon as the object was selected, which made an edit nobody
   asked for. Leaving a number box without typing changes nothing either, and a typed
   number is stored as typed, where a slider's box used to move it to the slider's
-  nearest step. Text that a field refuses now stays in its box with the reason, and
-  **Put back** returns to the stored value.
+  nearest step. Typing a number is one step to undo, not one for each key. Text that a
+  field refuses now stays in its box with the reason, and **Put back** returns to the
+  stored value.
 - An edit that newly breaks a rule between two fields of a component, such as a value
   that must stay below another, is refused with that rule's reason. A batch is judged
-  by what it leaves, new objects included. A component already broken in the file can still be repaired one
-  field at a time.
+  by what it leaves, new objects included. A component already broken in the file can
+  still be repaired one field at a time.
 - **Rust API compatibility.**
   - `ProjectFileHost` gains the required methods `prefab_registry` and
     `held_prefab_users`.
