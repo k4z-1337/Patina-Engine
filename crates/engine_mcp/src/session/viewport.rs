@@ -9,7 +9,8 @@ use engine_scene::{
     ComponentRegistry,
     tier::Tier,
     viewport::{
-        MAX_OPS, MAX_VIEW_LAYERS, ViewError, ViewStatus, ViewportOp, layers::COLLISION_LAYER,
+        MAX_OPS, MAX_VIEW_LAYERS, ViewError, ViewStatus, ViewportOp, check_projection_space,
+        layers::COLLISION_LAYER,
     },
 };
 use glam::{DVec2, IVec2, Vec2};
@@ -512,6 +513,8 @@ impl Session {
                     let status = match request {
                         None => viewport.status(center),
                         Some(edit) => {
+                            let space = self.doc.space().map_err(super::scene_error)?;
+                            check_projection_space(edit.ops, space).map_err(refusal)?;
                             let needs_frame = edit.ops.iter().any(|op| {
                                 matches!(
                                     op,

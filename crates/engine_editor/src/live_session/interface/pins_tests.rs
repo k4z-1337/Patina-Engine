@@ -1001,6 +1001,18 @@ fn a_shared_3d_map_refuses_what_needs_a_2d_one() {
         }
         assert!(listing(data.path()).is_empty());
         assert!(studio.pie.is_none());
+        // Nor does the map take a projection while the person looks at another one.
+        studio.open_project_file(MAIN);
+        assert_ne!(studio.doc, map);
+        let parked = agent.read(studio);
+        assert_eq!(parked["studio_controls"], Value::Null, "{parked}");
+        let op = json!({"op":"viewport.set_projection","projection":"isometric_2_to_1"});
+        for dry_run in [true, false] {
+            let error = agent.viewport(studio, super::request(&parked, op.clone(), dry_run), false);
+            assert_eq!(error["code"], "space_unsupported", "{error}");
+            assert_eq!(error["path"], "ops[0].projection", "{error}");
+        }
+        assert_eq!(agent.read(studio), parked);
         agent.close(studio);
     });
 }

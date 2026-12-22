@@ -232,6 +232,9 @@ fn a_3d_map_and_prefab_open_in_both_hosts_and_name_what_they_cannot_do() {
             "debug_session" => json!({"op":"start"}),
             "scene_export" => json!({"target":"web","expected_revision":"0","dry_run":true}),
             "scene_export_web" => json!({"expected_revision":"0"}),
+            "sprite_place" => {
+                json!({"expected_revision":"0","source":"a.png","sheet":"a","clip":"a","position":[0.0,0.0],"dry_run":true})
+            }
             _ => json!({}),
         };
         let error = c.call(tool.as_str().unwrap(), args, false);
@@ -540,8 +543,18 @@ fn a_3d_recovery_copy_is_refused_by_name_and_the_codes_are_documented() {
     );
     for code in [
         "scene_space_unsupported",
+        "scene_space_mismatch",
         "prefab_space_unsupported",
+        "prefab_space_mismatch",
+        "prefab_space_immutable",
+        "prefab_id_duplicate",
         "legacy_space_conflict",
+        "position_arity",
+        "duplicate_position",
+        "field_order_violation",
+        "required_in_mode",
+        "color_alpha_not_opaque",
+        "asset_extension",
     ] {
         let found = c.call("docs_search", json!({"query":code}), true);
         assert!(
@@ -579,6 +592,154 @@ fn an_open_3d_map_follows_a_renamed_script() {
     assert_eq!(named(&mut c), GUIDE);
 }
 
+/// An agent reads the angles of a 3D rotation as Studio shows them, on a map's object and in a
+/// prefab's draft, and a 2D map's flat angle has none.
+#[test]
+fn an_agent_reads_the_angles_of_a_3d_rotation() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let mut map = SceneDocument::new_3d("Turned");
+    let turned = json!([
+        0.0,
+        std::f32::consts::FRAC_1_SQRT_2,
+        0.0,
+        std::f32::consts::FRAC_1_SQRT_2
+    ]);
+    let mut sign = PrefabDocument::new_3d("sign", "Sign", "Props");
+    for components in [
+        &mut sign.components,
+        &mut map
+            .entities
+            .entry(engine_scene::SceneEntityId(1))
+            .or_insert_with(|| serde_json::from_value(json!({"id":1,"components":{}})).unwrap())
+            .components,
+    ] {
+        components.insert("engine.transform".into(), json!({"rotation_xyzw":turned}));
+    }
+    map.next_entity_id = 2;
+    fs::write(
+        root.join("scenes/turned.scene.json"),
+        map.to_json_pretty().unwrap(),
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("prefabs")).unwrap();
+    fs::write(
+        root.join("prefabs/sign.prefab.json"),
+        sign.to_json_pretty().unwrap(),
+    )
+    .unwrap();
+    let mut c = Client::launch(super::command(root, "scenes/turned.scene.json", true));
+    let entity = c.call("entity_get", json!({"entity":"1"}), true);
+    let prefab = c.call(
+        "prefab_read",
+        json!({"path":"prefabs/sign.prefab.json"}),
+        true,
+    );
+    for read in [entity, prefab] {
+        let angles = read["euler_yxz_deg"]["engine.transform"]["rotation_xyzw"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no angles: {read}"));
+        let [yaw, pitch, roll] = [0, 1, 2].map(|k| angles[k].as_f64().unwrap());
+        assert!((yaw - 90.0).abs() < 1e-3, "{read}");
+        assert!(pitch.abs() < 1e-3 && roll.abs() < 1e-3, "{read}");
+    }
+    // Written in degrees, it reads back in degrees.
+    let edits = json!([{"op":"component.set_euler_yxz_deg","entity":"1","component":"engine.transform","field":"rotation_xyzw","value":[30.0, 0.0, 0.0]}]);
+    c.call("transaction_apply", transaction(edits, false), true);
+    let entity = c.call("entity_get", json!({"entity":"1"}), true);
+    let yaw = &entity["euler_yxz_deg"]["engine.transform"]["rotation_xyzw"][0];
+    assert!((yaw.as_f64().unwrap() - 30.0).abs() < 1e-3, "{entity}");
+    drop(c);
+
+    let mut c = open(root, false);
+    let page = c.call("scene_summary", json!({}), true);
+    let id = page["entities"][0].clone();
+    let entity = c.call("entity_get", json!({"entity":id}), true);
+    assert!(entity.get("euler_yxz_deg").is_none(), "{entity}");
+}
+
+/// A standalone session refuses to project a 3D map as Studio does, previewed or applied, and
+/// names the operation at fault; the 3D camera still turns the view.
+#[test]
+fn a_standalone_3d_map_has_no_projection_to_set() {
+    let (project, files) = with_3d_files();
+    let root = project.path();
+    let mut c = Client::launch(super::command(root, files[0].0, true));
+    let before = c.call("viewport", json!({}), true);
+    let edit = |before: &Value, ops: Value, dry_run: bool| json!({"expected_revision":before["revision"],"expected_view_revision":before["view_revision"],"dry_run":dry_run,"ops":ops});
+    let project_it = json!({"op":"viewport.set_projection","projection":"isometric_2_to_1"});
+    let turn = json!({"op":"viewport.set_camera_3d","camera":{"yaw_rad":0.5}});
+    for (ops, path) in [
+        (json!([project_it]), "ops[0].projection"),
+        (json!([turn, project_it]), "ops[1].projection"),
+    ] {
+        for dry_run in [true, false] {
+            let error = c.call("viewport", edit(&before, ops.clone(), dry_run), false);
+            assert_eq!(error["code"], "space_unsupported", "{error}");
+            assert_eq!(error["path"], path, "{error}");
+            assert_eq!(
+                (&error["expected"], &error["got"]),
+                (&json!("a 2D scene"), &json!("a 3D scene"))
+            );
+            assert!(
+                error["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("viewport.set_camera_3d")
+            );
+        }
+    }
+    let after = c.call("viewport", json!({}), true);
+    for key in ["view_revision", "projection", "camera_3d", "can_undo"] {
+        assert_eq!(after[key], before[key], "{key}");
+    }
+    let done = c.call("viewport", edit(&before, json!([turn]), false), true);
+    assert_eq!(done["camera_3d"]["yaw_rad"], 0.5, "{done}");
+    drop(c);
+    // A 2D map still takes it.
+    let mut c = open(root, true);
+    let before = c.call("viewport", json!({}), true);
+    let done = c.call("viewport", edit(&before, json!([project_it]), false), true);
+    assert_eq!(done["projection"], "isometric_2_to_1", "{done}");
+}
+
+/// The published edit schema takes a position of two or three numbers, and only two for what a
+/// 2D map alone holds, in the short list and in full.
+#[test]
+fn the_edit_schema_takes_2d_and_3d_positions() {
+    let project = meadowbrook_copy();
+    let mut c = open(project.path(), true);
+    let listed = c.rpc("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let input = &tools
+        .iter()
+        .find(|t| t["name"] == "transaction_apply")
+        .unwrap()["inputSchema"];
+    let edits = input["properties"]["edits"]["items"]["oneOf"]
+        .as_array()
+        .unwrap();
+    for (op, key, most) in [
+        ("entity.spawn", "position", 3),
+        ("entities.move", "delta", 3),
+        ("sprite.place", "position", 2),
+        ("tilemap.place", "position", 2),
+    ] {
+        let edit = edits
+            .iter()
+            .find(|e| e["properties"]["op"]["const"] == op)
+            .unwrap();
+        let at = &edit["properties"][key];
+        let shared = at["$ref"]
+            .as_str()
+            .and_then(|r| input.pointer(r.trim_start_matches('#')))
+            .unwrap_or(at);
+        assert_eq!(shared["minItems"], 2, "{op}: {at}");
+        // A `maxItems` beside a `$ref` narrows it.
+        let limit = at.get("maxItems").unwrap_or(&shared["maxItems"]);
+        assert_eq!(limit, most, "{op}: {at}");
+    }
+}
+
 /// What a refused edit of a 3D map says it wants, and got, is the 3D field's.
 #[test]
 fn a_refused_3d_edit_names_the_field_at_fault_and_its_3d_bounds() {
@@ -599,6 +760,32 @@ fn a_refused_3d_edit_names_the_field_at_fault_and_its_3d_bounds() {
         c.call("transaction_apply", args, false)
     };
     let set = |component: &str, field: &str, value: Value| json!({"op":"component.set","entity":"1","component":component,"field":field,"value":value});
+    // A delta is refused by its 3D schema.
+    let error = refused(
+        &mut c,
+        json!([{"op":"entities.move","entities":["1"],"delta":[1.0,0.0]}]),
+    );
+    assert_eq!(
+        (&error["path"], &error["got"], &error["detail"]),
+        (
+            &json!("edits[0].delta"),
+            &json!([1.0, 0.0]),
+            &json!({"code":"position_arity","space":"3d","count":3})
+        ),
+        "{error}"
+    );
+    assert_eq!(error["expected"]["minItems"], 3, "{error}");
+    // A new camera with `near` beyond the default far plane names that default.
+    let error = refused(
+        &mut c,
+        json!([{"op":"entity.spawn","position":[0.0,0.0,0.0],"components":{"engine.camera3d":{"near":300.0}}}]),
+    );
+    assert_eq!(
+        error["path"], "edits[0].components.engine.camera3d.far",
+        "{error}"
+    );
+    assert_eq!(error["detail"]["code"], "field_order_violation", "{error}");
+    assert!(error["got"].is_number(), "{error}");
     // The camera's far plane is 250 m, and `near` is what the agent set.
     let error = refused(
         &mut c,

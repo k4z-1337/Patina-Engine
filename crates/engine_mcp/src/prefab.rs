@@ -66,16 +66,17 @@ fn count(n: usize) -> String {
 /// The held draft as `prefab_read` and `prefab_edit` return it.
 pub(crate) fn draft_json(draft: &PrefabDraft, registry: &ComponentRegistry) -> Value {
     let (undo, redo) = draft.history();
+    let space = draft.value().space().unwrap_or_default();
     let mut out = json!({
         "revision": draft.revision().to_string(),
-        "space": draft.value().space().unwrap_or_default(),
+        "space": space,
         "saved": !draft.dirty(),
         "new_file": !draft.existed_on_disk(),
         "undo": count(undo),
         "redo": count(redo),
         "definition": draft.value(),
     });
-    if let Some(angles) = crate::schema::rotations(registry, &draft.value().components) {
+    if let Some(angles) = crate::schema::rotations(registry, space, &draft.value().components) {
         out["euler_yxz_deg"] = angles;
     }
     out
