@@ -118,8 +118,8 @@ artifacts. Label offscreen results and software adapters.
 | Physical tests | Record a real network with separate machines, physical Safari, controller and screen-reader checks or name each gap and the device run needed. Hosted checks alone cannot establish these results. |
 
 Give the reviewer a checklist with links to every result, remaining blockers,
-the README and handoff, and the exact parked M7 starting point. Record any
-later physical results separately from the automated checks.
+the README and handoff. Record any later physical results separately from the
+automated checks.
 
 ## Follow-on 2D work
 

@@ -123,11 +123,10 @@ Art review and performance coverage are partial.
   follow-up `2f2460ea`, tool list headroom `ae004313` and Studio change
   feed `37d35b50` remain outside both main and the tag.
 
-**M7 is unverified local work.** Preserve `refs/wip/native-resolution-3d-4076`
-at `75527f93f74e285873af1c038bffa18debd0007f` on the
-`codex-native-resolution-3d` base `d951922c`. No restart is authorized.
-The first proof after approval is one scene authored through MCP, edited in
-Studio and compared in Play and both exports for image quality and frame cost.
+**M7 and 3D map editing are on main.** Preview 2 includes neither. Playing and
+exporting a 3D map come next. The first proof is one scene authored through MCP,
+edited in Studio and compared in Play and both exports for image quality and
+frame cost.
 See the [conditional sequence](build-plan.md#conditional-3d-sequence),
 [README](../README.md) and [current handoff](HANDOFF.md#current-owner-and-next-work).
 
