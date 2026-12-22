@@ -13,6 +13,7 @@ use crate::{
     SceneSdkError, SetPropertyCommand, UndoStack,
     document::Space,
     registry::{FieldDetail, FieldKind, FieldRefusal, Spaces},
+    rules::{self, RuleFault},
 };
 
 pub const MAX_BATCH_EDITS: u16 = 256;
@@ -666,12 +667,17 @@ impl SceneEdit {
                 only.undo(doc, registry, prefabs)?;
                 return Err(refused);
             }
+            rules::keep(only.as_mut(), doc, registry, prefabs)?;
         } else {
             let mut staged = doc.clone();
             for cmd in &mut commands {
                 cmd.apply(&mut staged, registry, prefabs)?;
             }
             check(history, &commands)?;
+            let made: Vec<&dyn EditorCommand> = commands.iter().map(AsRef::as_ref).collect();
+            if let Some((_, broken)) = rules::introduced(&made, doc, &staged, registry, prefabs) {
+                return Err(broken);
+            }
             *doc = staged;
         }
         let id = UndoStack::<SceneDocument>::take_entry_id()?;
@@ -751,6 +757,17 @@ impl EditorCommand for AppliedBatch {
             .iter()
             .flat_map(|c| c.touched())
             .filter(|p| seen.insert(p.clone()))
+            .collect()
+    }
+    fn rule_faults(
+        &self,
+        doc: &SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Vec<RuleFault> {
+        self.commands
+            .iter()
+            .flat_map(|c| c.rule_faults(doc, registry, prefabs))
             .collect()
     }
     /// The next batch of the same gesture joins this entry, already applied.
@@ -918,6 +935,8 @@ impl SceneTransaction<'_> {
             .map_err(|(index, source)| TransactionError::InvalidEdit { index, source })?;
         let mut commands = Vec::with_capacity(self.edits.len());
         let mut changes = Vec::with_capacity(self.edits.len());
+        // Which edit each command came from: one that changes nothing makes none.
+        let mut made_by = Vec::with_capacity(self.edits.len());
         for (index, edit) in self.edits.iter().enumerate() {
             let before = edit.before(&staged, registry, prefabs);
             // An edit that would leave its target as it is records nothing.
@@ -959,6 +978,14 @@ impl SceneTransaction<'_> {
                 entity,
             });
             commands.push(cmd);
+            made_by.push(u32::try_from(index).expect("batch is bounded"));
+        }
+        let made: Vec<&dyn EditorCommand> = commands.iter().map(AsRef::as_ref).collect();
+        if let Some((at, source)) = rules::introduced(&made, doc, &staged, registry, prefabs) {
+            return Err(TransactionError::InvalidEdit {
+                index: made_by[at],
+                source,
+            });
         }
         Ok(StagedBatch {
             doc: staged,

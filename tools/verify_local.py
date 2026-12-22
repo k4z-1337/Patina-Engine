@@ -40,7 +40,7 @@ LINUX = (
     # On its own, so that no other crate turns the 3D components on or off.
     "cargo clippy --locked -p engine_scene --features mesh3d --all-targets -- -D warnings",
     "cargo test --locked -p engine_scene --features mesh3d --test scene3d --test component_policy",
-    "cargo test --locked -p engine_scene --test component_policy --test transform_spaces --test edit_3d",
+    "cargo test --locked -p engine_scene --test component_policy --test transform_spaces --test edit_3d --test field_rules",
     "cargo clippy --locked -p engine_assets --features mesh3d --all-targets -- -D warnings",
     "cargo clippy --locked -p engine_assets --features mesh3d --lib --target wasm32-unknown-unknown -- -D warnings",
     "cargo test --locked -p engine_assets --features mesh3d --lib",
@@ -183,7 +183,7 @@ class Gate:
                  CARGO_TARGET_WASM32_WASIP1_RUNNER=runner or str(TARGET / "wasmtime/v51.0.1/wasmtime"))
         self.run("cargo", "test", "--locked", "-p", "engine_scene", "--features", "materials",
                  "--target", "wasm32-wasip1", "--test", "storage_baseline", "--test", "transform_spaces",
-                 "--test", "edit_3d",
+                 "--test", "edit_3d", "--test", "field_rules",
                  RUSTFLAGS="-D warnings",
                  CARGO_TARGET_WASM32_WASIP1_RUNNER=runner or str(TARGET / "wasmtime/v51.0.1/wasmtime"))
         self.run("cargo", "test", "--locked", "-p", "engine_scene", "--features", "mesh3d",

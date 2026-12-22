@@ -61,6 +61,7 @@ pub mod registry;
 pub mod review;
 pub mod rig2d;
 pub mod rotation;
+pub mod rules;
 #[cfg(feature = "save")]
 pub mod save_edit;
 #[cfg(feature = "mesh3d")]
