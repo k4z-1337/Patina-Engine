@@ -16,6 +16,7 @@ use engine_mesh::{
 };
 use glam::{Mat4, Vec2, Vec3};
 
+use super::pass::Tonemap3d;
 use crate::components::PointLight2d;
 use crate::extract::interpolated_world_matrix;
 use crate::lighting::cpu::UP;
@@ -24,7 +25,6 @@ use crate::lighting::{
     DirectionalLight, LightHeight, LightReference, LightingSettings, SkyLight, SpotLight,
 };
 use crate::look::LookSettings;
-use super::pass::Tonemap3d;
 
 /// Maximum directional lights packed into `LightRig3dUniform` (`mesh3d.wgsl`).
 pub const MAX_DIR_LIGHTS_3D: usize = 4;

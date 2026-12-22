@@ -127,6 +127,14 @@ pub struct StudioUiInteraction {
     pub gizmo3d: crate::gizmo3d_ui::GizmoUiState3d,
     /// Cached `.glb` 3D model inspector preview state (`E4`).
     pub glb_inspector: crate::glb_inspector::GlbInspectorState,
+    /// Studio **3D Renderer (M7)** floating controls panel & slider gesture coalescer (`#5507`).
+    pub renderer3d_ui: crate::renderer3d_ui::Renderer3dUiState,
+    /// Registered `egui::TextureId` for the embedded M7 3D preview renderer (`None` in CPU-only tests).
+    pub renderer3d_tex_id: Option<egui::TextureId>,
+    /// Physical pixel dimensions `[width, height]` of the active 3D viewport or `.glb` preview canvas.
+    pub renderer3d_pixel_size: [u32; 2],
+    /// When `Some((rel_path, preview_rig))`, `StudioRenderer3d` renders the `.glb` Inspector preview.
+    pub renderer3d_glb_target: Option<(String, crate::state::CameraRig3d)>,
     /// Last applied theme so we only re-style `egui::Context` when changed.
     applied_theme: Option<StudioTheme>,
 }
@@ -355,6 +363,7 @@ fn draw_studio_ui_frame(
     ui_state.compact = compact_width;
     ui_state.visible_panels.clear();
     ui_state.drawn_surface = None;
+    ui_state.renderer3d_glb_target = None;
     // Count both doors' edits every frame, whether or not the checklist is on screen.
     studio.first_steps();
     if studio.digest_banner_preview {
@@ -505,6 +514,12 @@ fn draw_studio_ui_frame(
     ui_state.project_upgrade.show(&ctx, studio);
     ui_state.export_panel.show(&ctx, studio);
     ui_state.materials.show(&ctx, studio);
+    crate::renderer3d_ui::draw_renderer3d_window(
+        &ctx,
+        studio,
+        &mut ui_state.renderer3d_ui,
+        &mut ui_state.visible_panels,
+    );
     ui_state
         .crash_inspector
         .show(&ctx, studio.files.project_root.as_deref());
@@ -1213,6 +1228,13 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 .changed()
             {
                 studio.execute_command_action(CommandAction::ToggleView3d);
+                ui.close();
+            }
+            if ui
+                .add_enabled(!cold_welcome, egui::Button::new("3D Renderer (M7)…"))
+                .clicked()
+            {
+                ui_state.renderer3d_ui.open = !ui_state.renderer3d_ui.open;
                 ui.close();
             }
             let frame_label = match studio.gizmo_space {

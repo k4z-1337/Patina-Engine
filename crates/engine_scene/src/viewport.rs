@@ -45,6 +45,7 @@ pub mod layers;
 pub mod renderer3d;
 pub mod studio;
 pub use layers::{LayerSet, MAX_VIEW_LAYERS};
+use renderer3d::Renderer3dDelta;
 pub use renderer3d::{
     RENDERER_3D_MAX_EXPOSURE, RENDERER_3D_MAX_SCALE_FACTOR, RENDERER_3D_MAX_SHADOW_DISTANCE_M,
     RENDERER_3D_MAX_SHADOW_RESOLUTION, RENDERER_3D_MIN_EXPOSURE, RENDERER_3D_MIN_SCALE_FACTOR,
@@ -52,7 +53,6 @@ pub use renderer3d::{
     RENDERER_3D_SHADOW_CASCADES, Renderer3dPatch, Renderer3dQuality, Renderer3dResolution,
     Renderer3dRuntimeStatus, Renderer3dShading, Renderer3dState, Renderer3dTonemap,
 };
-use renderer3d::Renderer3dDelta;
 use studio::{StudioControls, StudioPatch, present};
 
 use crate::{

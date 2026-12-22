@@ -124,6 +124,8 @@ impl Presented {
                 "pitch_rad":s.rig_3d().pitch_rad,
                 "distance_m":s.rig_3d().distance_m,
             },
+            "renderer_3d": s.renderer_3d(),
+            "renderer_3d_status": s.renderer_3d_status().map(|st| st.wire()),
         });
         let mut mcp = activity.wire();
         mcp["running"] = json!(true);

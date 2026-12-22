@@ -93,7 +93,7 @@ fn divider(ui: &mut Ui, theme: StudioTheme) {
 pub(super) fn map_tools(
     ui: &mut Ui,
     s: &mut StudioState,
-    _state: &mut StudioUiInteraction,
+    state: &mut StudioUiInteraction,
     compact: bool,
 ) {
     if s.view_3d_active() {
@@ -131,6 +131,23 @@ pub(super) fn map_tools(
         .clicked()
         {
             s.execute_command_action(CommandAction::ToggleGizmoSpace);
+        }
+        let m7_summary = crate::renderer3d_ui::renderer3d_summary_badge(
+            &s.renderer_3d(),
+            s.renderer_3d_status(),
+        );
+        let m7_tip = format!("3D Renderer (M7) controls — {m7_summary}");
+        if button(
+            ui,
+            s.theme,
+            Glyph::Settings,
+            if compact { "" } else { "Render" },
+            &m7_tip,
+            state.renderer3d_ui.open,
+        )
+        .clicked()
+        {
+            state.renderer3d_ui.open = !state.renderer3d_ui.open;
         }
         if engine_scene::viewport::gizmo3d::document_space(&s.doc)
             != engine_scene::document::Space::ThreeD

@@ -536,6 +536,7 @@ struct DesktopGpuState {
     icon_egui_tex: egui::TextureHandle,
     viewport_target: ViewportRenderTarget,
     viewport_renderer: WgpuViewportRenderer,
+    studio_renderer_3d: crate::renderer3d_gpu::StudioRenderer3d,
 }
 
 struct PatinaStudioDesktopApp {
@@ -775,7 +776,9 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                         pad.movement_axis(raw_input.focused && self.studio.pie.is_some())
                     });
                 self.ui_state.icon_tex_id = Some(gpu.icon_egui_tex.id());
+                self.ui_state.renderer3d_tex_id = gpu.studio_renderer_3d.egui_texture_id();
                 let vp_tex_id = gpu.viewport_target.egui_texture_id;
+                let r3d_tex_id = gpu.studio_renderer_3d.egui_texture_id();
                 let atlas_tex_id = gpu.atlas_egui_tex.id();
                 let start_ui = Instant::now();
                 let mut full_output = gpu.egui_ctx.run_ui(raw_input, |root_ui| {
@@ -853,6 +856,11 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                 let show_scene = paint_jobs.iter().any(|job| {
                     matches!(&job.primitive, egui::epaint::Primitive::Mesh(m) if m.texture_id == vp_tex_id)
                 });
+                let show_3d = r3d_tex_id.is_some_and(|id| {
+                    paint_jobs.iter().any(|job| {
+                        matches!(&job.primitive, egui::epaint::Primitive::Mesh(m) if m.texture_id == id)
+                    })
+                });
                 if show_scene {
                     gpu.viewport_target.ensure_size(
                         &gpu.device,
@@ -860,6 +868,21 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                         vp_w,
                         vp_h,
                     );
+                }
+                if show_3d {
+                    let target_px = self.ui_state.renderer3d_pixel_size;
+                    let glb_ref = self
+                        .ui_state
+                        .renderer3d_glb_target
+                        .as_ref()
+                        .map(|(p, r)| (p.as_str(), *r));
+                    let status = gpu.studio_renderer_3d.render_studio_3d(
+                        Some(&mut gpu.egui_renderer),
+                        &self.studio,
+                        target_px,
+                        glb_ref,
+                    );
+                    self.studio.renderer_3d_runtime_status = Some(status);
                 }
 
                 // 3. Acquire swapchain frame!
@@ -1630,6 +1653,15 @@ async fn init_desktop_gpu(
 
     let viewport_target = ViewportRenderTarget::new(&device, &mut egui_renderer, 960, 560);
     let viewport_renderer = WgpuViewportRenderer::new(&device, &queue, &atlas);
+    let studio_renderer_3d = crate::renderer3d_gpu::StudioRenderer3d::new(
+        instance.clone(),
+        adapter.clone(),
+        device.clone(),
+        queue.clone(),
+        Some(&mut egui_renderer),
+        960,
+        560,
+    );
 
     let timing = gpu_timing::GpuTiming::new(&device);
     Ok(DesktopGpuState {
@@ -1651,6 +1683,7 @@ async fn init_desktop_gpu(
         icon_egui_tex,
         viewport_target,
         viewport_renderer,
+        studio_renderer_3d,
     })
 }
 
@@ -2002,23 +2035,32 @@ fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(
     .map_err(cannot)
 }
 
-pub(crate) fn offscreen_device() -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
+/// Initializes Studio's offscreen `wgpu` `(instance, adapter, device, queue)` tuple honoring
+/// `WGPU_BACKEND` when set and falling back cleanly from primary backends to GL otherwise.
+pub fn offscreen_device_with_instance()
+-> Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
     // Honor an explicitly selected offscreen backend without silently
     // substituting another. Otherwise preserve Studio's primary → GL order.
     if std::env::var_os("WGPU_BACKEND").is_some() {
         let desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         return pollster::block_on(async {
             let instance = studio_instance(desc.backends, None).await;
-            studio_device(&instance, None).await
+            let (adapter, device, queue) = studio_device(&instance, None).await?;
+            Ok((instance, adapter, device, queue))
         });
     }
     pollster::block_on(with_gl_fallback(
         "No headless wgpu adapter could draw Patina Studio",
         async |backends| {
             let instance = studio_instance(backends, None).await;
-            studio_device(&instance, None).await
+            let (adapter, device, queue) = studio_device(&instance, None).await?;
+            Ok((instance, adapter, device, queue))
         },
     ))
+}
+
+pub(crate) fn offscreen_device() -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
+    offscreen_device_with_instance().map(|(_, a, d, q)| (a, d, q))
 }
 
 fn run_headless_patina_studio(
@@ -2032,7 +2074,7 @@ fn run_headless_patina_studio(
     let width = headless_extent(log_w, zoom, 320)?;
     let height = headless_extent(log_h, zoom, 240)?;
 
-    let (adapter, device, queue) = offscreen_device()?;
+    let (instance, adapter, device, queue) = offscreen_device_with_instance()?;
     log_studio_backend(&adapter, &mut studio);
     let max = device.limits().max_texture_dimension_2d;
     if width > max || height > max {
@@ -2063,6 +2105,15 @@ fn run_headless_patina_studio(
     );
     let mut viewport_target = ViewportRenderTarget::new(&device, &mut egui_renderer, 960, 560);
     let mut viewport_renderer = WgpuViewportRenderer::new(&device, &queue, &atlas);
+    let mut studio_renderer_3d = crate::renderer3d_gpu::StudioRenderer3d::new(
+        instance.clone(),
+        adapter.clone(),
+        device.clone(),
+        queue.clone(),
+        Some(&mut egui_renderer),
+        960,
+        560,
+    );
 
     let capture_frame = if options.run_files_keyboard_acceptance {
         FILES_KEYBOARD_CHECK_FRAME
@@ -2122,7 +2173,9 @@ fn run_headless_patina_studio(
         }
 
         ui_state.icon_tex_id = Some(icon_egui_tex.id());
+        ui_state.renderer3d_tex_id = studio_renderer_3d.egui_texture_id();
         let vp_tex_id = viewport_target.egui_texture_id;
+        let r3d_tex_id = studio_renderer_3d.egui_texture_id();
         let atlas_tex_id = atlas_egui_tex.id();
         let mut full_output = egui_ctx.run_ui(raw_input, |root_ui| {
             draw_studio_ui(
@@ -2146,6 +2199,24 @@ fn run_headless_patina_studio(
         let paint_jobs = egui_ctx.tessellate(full_output.shapes, ppp);
         let [vp_w, vp_h] = ui_state.viewport_pixel_size;
         viewport_target.ensure_size(&device, &mut egui_renderer, vp_w, vp_h);
+        if r3d_tex_id.is_some_and(|id| {
+            paint_jobs.iter().any(|job| {
+                matches!(&job.primitive, egui::epaint::Primitive::Mesh(m) if m.texture_id == id)
+            })
+        }) {
+            let target_px = ui_state.renderer3d_pixel_size;
+            let glb_ref = ui_state
+                .renderer3d_glb_target
+                .as_ref()
+                .map(|(p, r)| (p.as_str(), *r));
+            let status = studio_renderer_3d.render_studio_3d(
+                Some(&mut egui_renderer),
+                &studio,
+                target_px,
+                glb_ref,
+            );
+            studio.renderer_3d_runtime_status = Some(status);
+        }
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("patina_studio_headless_frame_encoder"),

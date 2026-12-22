@@ -395,6 +395,18 @@ impl StudioState {
         &self.view.rig_3d
     }
 
+    /// Read-only access to this map tab's shared M7 3D renderer controls (mutated exclusively via
+    /// [`ViewportOp::SetRenderer3d`] on the shared viewport bus).
+    pub fn renderer_3d(&self) -> engine_scene::viewport::Renderer3dState {
+        self.view.history.renderer_3d()
+    }
+
+    /// Latest live GPU runtime status reported by Studio's embedded M7 3D preview renderer, if any.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn renderer_3d_status(&self) -> Option<&engine_scene::viewport::Renderer3dRuntimeStatus> {
+        self.renderer_3d_runtime_status.as_ref()
+    }
+
     /// Reconciles workspace-wide `active_tool` with the newly activated or reset map's
     /// `view_3d` / `Space` state so a 2D tile tool never persists onto a 3D map and a 3D-only
     /// gizmo tool (`Rotate` / `Scale`) never forces 3D view onto a 2D map tab.

@@ -46,8 +46,9 @@ engine_assets.workspace = true
 engine_mesh.workspace = true
 engine_sprite = { workspace = true, features = ["import-authoring", "animator", "sprite-import", "destruction", "dynamics", "sound-loop"] }
 engine_sprite_import.workspace = true
-# The viewport shades surface materials with the game's shader (`viewport_gpu::surfaces`).
-engine_render = { workspace = true, features = ["materials"] }
+# The viewport shades surface materials with the game's shader (`viewport_gpu::surfaces`) and
+# renders M7 3D viewport / `.glb` previews via the embedded desktop `Renderer` (`renderer3d_gpu`).
+engine_render = { workspace = true, features = ["materials", "mesh3d"] }
 bytemuck.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true

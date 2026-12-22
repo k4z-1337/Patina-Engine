@@ -49,6 +49,10 @@ mod play_pins;
 #[cfg(not(target_family = "wasm"))]
 pub mod project_upgrade;
 #[cfg(not(target_family = "wasm"))]
+pub mod renderer3d_gpu;
+#[cfg(not(target_family = "wasm"))]
+pub mod renderer3d_ui;
+#[cfg(not(target_family = "wasm"))]
 pub mod replay;
 #[cfg(not(target_family = "wasm"))]
 mod rig_gizmos;

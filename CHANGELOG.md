@@ -4,6 +4,51 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- M7 3D renderer controls exposed in Patina Studio and over MCP on the shared
+  undoable viewport command bus:
+  - Studio adds the **3D Renderer (M7)** controls window (**View → 3D Renderer
+    (M7)…**, the 3D viewport toolbar **Render** toggle, the **.glb Inspector**
+    header toggle, and Command Palette actions to switch Pixel Art ↔ Native
+    resolution or reset defaults), driving an embedded desktop `engine_render`
+    M7 preview (`StudioRenderer3d`) behind both Studio's 3D Viewport Stage and
+    the `.glb` 3D Model Inspector without affecting 2D Edit, Play or
+    `game_frame`.
+  - All 34 M7 controls — `resolution` (`pixel_art` | `native`), `scale_factor`
+    (`0.25..=2.0`), `msaa_samples` (`1` | `4`), `quality` and `gl_quality_cap`
+    (`high` | `medium` | `low` | `off`), `tonemap` (`pbr_neutral` |
+    `aces_fitted` | `none`), `shading` (`authored` | `pbr` |
+    `stylized_banded`), `wireframe_overlay`, `exposure`, `time_of_day_hours`,
+    `local_lights` and `local_light_intensity`, M4 directional `shadows`
+    (`shadow_cascades` `1` | `2`, `shadow_resolution` `256..=2048`,
+    `shadow_max_distance_m`, `shadow_pcf_3x3`), M6 `sky_dome`
+    (`sky_sun_disc_intensity`, `sky_star_intensity`, `cloud_cover`) and
+    `height_fog` (`fog_density`, `fog_max_extinction`,
+    `fog_height_falloff_per_m`, `fog_start_distance_m`, `fog_max_opacity`), M7
+    output-aperture `bloom` (`bloom_threshold`, `bloom_intensity`), 3D-LUT
+    `grade` (`grade_strength`) and `vignette` (`vignette_opacity`), plus
+    `reset_defaults: true` — share identical names, bounds, `dry_run` preview,
+    structured `invalid_renderer_3d` validation, continuous slider gesture
+    coalescing, and `viewport.undo` / `viewport.redo` across Studio and MCP
+    `viewport.set_renderer_3d` (`+0 B` on `Surface::Legacy` `tools/list`).
+  - `viewport {}` publishes `renderer_3d`, `renderer_3d_schema` and updated
+    `ops_schema`, while Studio-hosted `display.studio.viewport` adds
+    `renderer_3d` and live GPU `renderer_3d_status` (`backend`,
+    `native_size_px`, `msaa4_support`, `requested_msaa_samples`,
+    `effective_msaa_samples`, `msaa_fallback`, `native_target_error`,
+    `shadow_passes`, decimal `shadow_atlas_bytes`, `sky_drawn`,
+    `active_fog_density`, `bloom_active`, `grade_active`, `vignette_active`).
+  - **Rust API compatibility.** `engine_render::mesh3d::ExtractedScene3d` adds
+    `tonemap: Tonemap3d` (read from optional `Tonemap3d` in `Resources`,
+    defaulting to `Tonemap3d::PbrNeutral`); `engine_scene::viewport` adds
+    `renderer3d` (`Renderer3dState`, `Renderer3dPatch`, `Renderer3dResolution`,
+    `Renderer3dQuality`, `Renderer3dTonemap`, `Renderer3dShading`,
+    `Renderer3dRuntimeStatus`), `ViewportOp::SetRenderer3d`,
+    `ViewStatus::renderer_3d`, `Viewport::renderer_3d()`, and
+    `ComponentRegistry::{renderer_3d_schema, current_viewport_ops_schema}`;
+    `engine_editor` adds desktop modules `renderer3d_gpu` and `renderer3d_ui`,
+    `runner::offscreen_device_with_instance`,
+    `StudioState::{renderer_3d, renderer_3d_status}`, and
+    `CommandAction::{ToggleRenderer3dResolution, ResetRenderer3d}`.
 - The components of a 3D scene exist: `engine.camera3d`, `engine.mesh3d`,
   `engine.light3d` and `engine.linear_motion3d`. `engine.transform` gains a rotation
   (`rotation_xyzw`) and a Z scale (`scale_z`) for 3D. You cannot use them yet: no 3D

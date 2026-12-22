@@ -469,9 +469,25 @@ pub fn draw_viewport_stage_3d(
     ui_state: &mut StudioUiInteraction,
 ) {
     ui_state.visible_panels.push("viewport_3d");
+    let ppp = ctx.pixels_per_point().max(0.5);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        let px_w = (rect.width() * ppp).round().clamp(64.0, 4096.0) as u32;
+        let px_h = (rect.height() * ppp).round().clamp(64.0, 4096.0) as u32;
+        ui_state.renderer3d_pixel_size = [px_w, px_h];
+    }
     let p = palette_for(studio.theme);
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, CornerRadius::ZERO, p.bg_canvas);
+    if let Some(tex_id) = ui_state.renderer3d_tex_id {
+        painter.image(
+            tex_id,
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        painter.rect_filled(rect, CornerRadius::ZERO, p.bg_canvas);
+    }
 
     response.widget_info(|| {
         WidgetInfo::labeled(
@@ -628,13 +644,16 @@ pub fn draw_viewport_stage_3d(
         return;
     };
 
+    let show_wireframe =
+        studio.renderer_3d().wireframe_overlay || ui_state.renderer3d_tex_id.is_none();
+
     // 3. Ground XZ 1 m grid + world X / Z axes
-    if studio.camera().show_grid {
+    if studio.camera().show_grid && show_wireframe {
         draw_ground_grid_3d(&painter, &displayed, p.border_subtle, p.border_default);
     }
 
     // 4. Scene entity 3D oriented boxes + selection highlights
-    draw_scene_entities_3d(&painter, &displayed, studio);
+    draw_scene_entities_3d(&painter, &displayed, studio, show_wireframe);
 
     // 5. Active 3D gizmo overlay (Translate / Rotate / Scale)
     if let Some(visual) = current_gizmo_visual_3d(studio, rect) {
@@ -725,6 +744,7 @@ fn draw_scene_entities_3d(
     painter: &egui::Painter,
     displayed: &DisplayedView3d,
     studio: &StudioState,
+    show_unselected_wireframe: bool,
 ) {
     let p = palette_for(studio.theme);
     const CORNERS: [[f64; 3]; 8] = [
@@ -764,6 +784,9 @@ fn draw_scene_entities_3d(
         };
         let is_primary = studio.selected_entity == Some(id);
         let is_secondary = studio.secondary_selection.contains(&id);
+        if !show_unselected_wireframe && !is_primary && !is_secondary {
+            continue;
+        }
         let rot = DQuat::from_array(t.rotation_xyzw).normalize();
         let half_ext = DVec3::new(
             t.scale.x.abs().clamp(0.15, 500.0),
@@ -1048,8 +1071,12 @@ fn draw_gizmo_hud_3d(
             t.scale.z,
         )
     } else {
+        let m7_badge = crate::renderer3d_ui::renderer3d_summary_badge(
+            &studio.renderer_3d(),
+            studio.renderer_3d_status(),
+        );
         format!(
-            "3D · {} ({frame_name} [X])  ·  Right-drag/Alt-drag orbit · Middle-drag pan · Wheel zoom",
+            "3D · {} ({frame_name} [X])  ·  {m7_badge}  ·  Right-drag/Alt-drag orbit · Middle-drag pan · Wheel zoom",
             studio.active_tool.label(),
         )
     };

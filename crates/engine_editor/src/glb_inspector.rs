@@ -334,6 +334,11 @@ pub fn draw_tab(
                 if reload_btn.clicked() {
                     request_reload = true;
                 }
+                crate::renderer3d_ui::draw_inspector_header_button(
+                    ui,
+                    studio,
+                    &mut ui_state.renderer3d_ui,
+                );
             });
 
             if request_reload {
@@ -357,12 +362,7 @@ pub fn draw_tab(
                         .id_salt(("glb_inspector_scroll", rel_path))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            draw_preview_canvas_3d(
-                                ui,
-                                studio,
-                                &mut ui_state.glb_inspector.preview_rig,
-                                &loaded,
-                            );
+                            draw_preview_canvas_3d(ui, studio, ui_state, rel_path, &loaded);
                             ui.add_space(12.0);
                             draw_report_sections(ui, studio, &loaded.report);
                         });
@@ -512,7 +512,8 @@ fn draw_refusal_card(
 fn draw_preview_canvas_3d(
     ui: &mut Ui,
     studio: &StudioState,
-    rig: &mut CameraRig3d,
+    ui_state: &mut StudioUiInteraction,
+    rel_path: &str,
     loaded: &LoadedGlbPreview,
 ) {
     let p = palette_for(studio.theme);
@@ -522,6 +523,7 @@ fn draw_preview_canvas_3d(
         Sense::click_and_drag(),
     );
 
+    let rig = &mut ui_state.glb_inspector.preview_rig;
     if response.hovered() {
         let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll_y.abs() > 0.5 {
@@ -537,9 +539,28 @@ fn draw_preview_canvas_3d(
         let d = response.drag_delta();
         rig.orbit(-f64::from(d.x) * 0.008, -f64::from(d.y) * 0.008);
     }
+    let rig_snapshot = *rig;
+
+    let ppp = ui.ctx().pixels_per_point().max(0.5);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        let px_w = (rect.width() * ppp).round().clamp(64.0, 4096.0) as u32;
+        let px_h = (rect.height() * ppp).round().clamp(64.0, 4096.0) as u32;
+        ui_state.renderer3d_pixel_size = [px_w, px_h];
+    }
+    ui_state.renderer3d_glb_target = Some((rel_path.to_owned(), rig_snapshot));
 
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, CornerRadius::same(8), p.bg_canvas);
+    if let Some(tex_id) = ui_state.renderer3d_tex_id {
+        painter.image(
+            tex_id,
+            rect,
+            egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        painter.rect_filled(rect, CornerRadius::same(8), p.bg_canvas);
+    }
     painter.rect_stroke(
         rect,
         CornerRadius::same(8),
@@ -547,85 +568,90 @@ fn draw_preview_canvas_3d(
         StrokeKind::Inside,
     );
 
-    let view = rig_view3d(rig, rect);
+    let view = rig_view3d(&rig_snapshot, rect);
     let Ok(displayed) = view.displayed() else {
         return;
     };
 
-    // Origin +X/+Y/+Z 1 m triad
-    draw_segment_3d(
-        &painter,
-        &displayed,
-        DVec3::ZERO,
-        DVec3::X,
-        Stroke::new(1.6, Color32::from_rgb(240, 100, 84)),
-    );
-    draw_segment_3d(
-        &painter,
-        &displayed,
-        DVec3::ZERO,
-        DVec3::Y,
-        Stroke::new(1.6, Color32::from_rgb(92, 199, 119)),
-    );
-    draw_segment_3d(
-        &painter,
-        &displayed,
-        DVec3::ZERO,
-        DVec3::Z,
-        Stroke::new(1.6, Color32::from_rgb(88, 166, 242)),
-    );
+    let show_wireframe =
+        studio.renderer_3d().wireframe_overlay || ui_state.renderer3d_tex_id.is_none();
 
-    // Wireframe mesh edges
-    let edge_stroke = Stroke::new(1.15, p.accent_text);
-    for &(a, b, _mesh_idx) in &loaded.wireframe_segments {
+    if show_wireframe {
+        // Origin +X/+Y/+Z 1 m triad
         draw_segment_3d(
             &painter,
             &displayed,
-            DVec3::new(f64::from(a[0]), f64::from(a[1]), f64::from(a[2])),
-            DVec3::new(f64::from(b[0]), f64::from(b[1]), f64::from(b[2])),
-            edge_stroke,
+            DVec3::ZERO,
+            DVec3::X,
+            Stroke::new(1.6, Color32::from_rgb(240, 100, 84)),
         );
-    }
+        draw_segment_3d(
+            &painter,
+            &displayed,
+            DVec3::ZERO,
+            DVec3::Y,
+            Stroke::new(1.6, Color32::from_rgb(92, 199, 119)),
+        );
+        draw_segment_3d(
+            &painter,
+            &displayed,
+            DVec3::ZERO,
+            DVec3::Z,
+            Stroke::new(1.6, Color32::from_rgb(88, 166, 242)),
+        );
 
-    // Scene AABB bounds box
-    if let Some(b) = &loaded.report.scene_bounds {
-        let min = DVec3::new(
-            f64::from(b.min_m[0]),
-            f64::from(b.min_m[1]),
-            f64::from(b.min_m[2]),
-        );
-        let max = DVec3::new(
-            f64::from(b.max_m[0]),
-            f64::from(b.max_m[1]),
-            f64::from(b.max_m[2]),
-        );
-        let corners = [
-            DVec3::new(min.x, min.y, min.z),
-            DVec3::new(max.x, min.y, min.z),
-            DVec3::new(max.x, max.y, min.z),
-            DVec3::new(min.x, max.y, min.z),
-            DVec3::new(min.x, min.y, max.z),
-            DVec3::new(max.x, min.y, max.z),
-            DVec3::new(max.x, max.y, max.z),
-            DVec3::new(min.x, max.y, max.z),
-        ];
-        const EDGES: [(usize, usize); 12] = [
-            (0, 1),
-            (1, 2),
-            (2, 3),
-            (3, 0),
-            (4, 5),
-            (5, 6),
-            (6, 7),
-            (7, 4),
-            (0, 4),
-            (1, 5),
-            (2, 6),
-            (3, 7),
-        ];
-        let box_stroke = Stroke::new(1.2, p.copper.gamma_multiply(0.85));
-        for (i, j) in EDGES {
-            draw_segment_3d(&painter, &displayed, corners[i], corners[j], box_stroke);
+        // Wireframe mesh edges
+        let edge_stroke = Stroke::new(1.15, p.accent_text);
+        for &(a, b, _mesh_idx) in &loaded.wireframe_segments {
+            draw_segment_3d(
+                &painter,
+                &displayed,
+                DVec3::new(f64::from(a[0]), f64::from(a[1]), f64::from(a[2])),
+                DVec3::new(f64::from(b[0]), f64::from(b[1]), f64::from(b[2])),
+                edge_stroke,
+            );
+        }
+
+        // Scene AABB bounds box
+        if let Some(b) = &loaded.report.scene_bounds {
+            let min = DVec3::new(
+                f64::from(b.min_m[0]),
+                f64::from(b.min_m[1]),
+                f64::from(b.min_m[2]),
+            );
+            let max = DVec3::new(
+                f64::from(b.max_m[0]),
+                f64::from(b.max_m[1]),
+                f64::from(b.max_m[2]),
+            );
+            let corners = [
+                DVec3::new(min.x, min.y, min.z),
+                DVec3::new(max.x, min.y, min.z),
+                DVec3::new(max.x, max.y, min.z),
+                DVec3::new(min.x, max.y, min.z),
+                DVec3::new(min.x, min.y, max.z),
+                DVec3::new(max.x, min.y, max.z),
+                DVec3::new(max.x, max.y, max.z),
+                DVec3::new(min.x, max.y, max.z),
+            ];
+            const EDGES: [(usize, usize); 12] = [
+                (0, 1),
+                (1, 2),
+                (2, 3),
+                (3, 0),
+                (4, 5),
+                (5, 6),
+                (6, 7),
+                (7, 4),
+                (0, 4),
+                (1, 5),
+                (2, 6),
+                (3, 7),
+            ];
+            let box_stroke = Stroke::new(1.2, p.copper.gamma_multiply(0.85));
+            for (i, j) in EDGES {
+                draw_segment_3d(&painter, &displayed, corners[i], corners[j], box_stroke);
+            }
         }
     }
 

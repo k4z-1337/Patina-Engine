@@ -852,6 +852,8 @@ pub enum CommandAction {
     ToggleSnapToGrid,
     ToggleView3d,
     ToggleGizmoSpace,
+    ToggleRenderer3dResolution,
+    ResetRenderer3d,
     ResetCameraView,
     ShowControlsHelp,
     FindProjectFile,
@@ -1061,6 +1063,18 @@ pub static STUDIO_COMMANDS: &[CommandPaletteEntry] = &[
         label: "Switch 3D Gizmo Frame: Local ↔ World",
         category: "Tools",
         shortcut: "X",
+    },
+    CommandPaletteEntry {
+        action: CommandAction::ToggleRenderer3dResolution,
+        label: "3D Renderer: Switch Pixel Art ↔ Native Resolution (M7)",
+        category: "View",
+        shortcut: "",
+    },
+    CommandPaletteEntry {
+        action: CommandAction::ResetRenderer3d,
+        label: "3D Renderer: Reset M7 Controls to Defaults",
+        category: "View",
+        shortcut: "",
     },
     CommandPaletteEntry {
         action: CommandAction::ToggleTheme,
@@ -1486,6 +1500,9 @@ pub struct StudioState {
     /// [`Self::unsaved_drafts`]. Native only.
     #[cfg(not(target_family = "wasm"))]
     pub animator_drafts: crate::animator_drafts::AnimatorDrafts,
+    /// Latest live GPU runtime status from the embedded M7 3D preview renderer (`#5507`).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) renderer_3d_runtime_status: Option<engine_scene::viewport::Renderer3dRuntimeStatus>,
 }
 
 impl Default for StudioState {
@@ -1693,6 +1710,8 @@ impl StudioState {
             sprite_drafts: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             animator_drafts: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            renderer_3d_runtime_status: None,
         };
         studio.refresh_validation();
         studio.log(
@@ -7353,6 +7372,28 @@ end
                     gizmo_space: Some(next_space),
                     ..Default::default()
                 });
+            }
+            CommandAction::ToggleRenderer3dResolution => {
+                use engine_scene::viewport::{Renderer3dPatch, Renderer3dResolution};
+                let next_res = match self.renderer_3d().resolution {
+                    Renderer3dResolution::PixelArt => Renderer3dResolution::Native,
+                    Renderer3dResolution::Native => Renderer3dResolution::PixelArt,
+                };
+                self.apply_workspace(&[ViewportOp::SetRenderer3d {
+                    renderer: Renderer3dPatch {
+                        resolution: Some(next_res),
+                        ..Default::default()
+                    },
+                }]);
+            }
+            CommandAction::ResetRenderer3d => {
+                use engine_scene::viewport::Renderer3dPatch;
+                self.apply_workspace(&[ViewportOp::SetRenderer3d {
+                    renderer: Renderer3dPatch {
+                        reset_defaults: Some(true),
+                        ..Default::default()
+                    },
+                }]);
             }
             CommandAction::ResetCameraView => {
                 if self.view_3d_active() {
