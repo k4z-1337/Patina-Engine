@@ -196,6 +196,10 @@ class Gate:
                  "--target", "wasm32-wasip1", "--lib", "content3d",
                  RUSTFLAGS="-D warnings",
                  CARGO_TARGET_WASM32_WASIP1_RUNNER=runner or str(TARGET / "wasmtime/v51.0.1/wasmtime"))
+        # Studio's tests build without its desktop-only half.
+        self.run("cargo", "test", "--locked", "-p", "engine_editor", "--target", "wasm32-wasip1",
+                 "--lib", "--tests", RUSTFLAGS="-D warnings",
+                 CARGO_TARGET_WASM32_WASIP1_RUNNER=runner or str(TARGET / "wasmtime/v51.0.1/wasmtime"))
         # The hosted gpu-tests job. Without these variables the test skips when it finds no GPU.
         for backend in ("vulkan", "gl"):
             for test in (["engine_editor", "--test", "m7_renderer_controls"],

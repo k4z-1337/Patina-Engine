@@ -11503,7 +11503,7 @@ mod play_snapshot_tests {
     }
 
     /// A 3D map without a camera does not play, whichever door asks, and nothing but the message
-    /// that says so changes.
+    /// that says so changes. The browser's Studio plays no 3D map at all.
     #[test]
     fn play_refuses_a_3d_map_without_a_camera_and_changes_nothing() {
         let mut studio = StudioState::new_with_sample();
@@ -11525,11 +11525,16 @@ mod play_snapshot_tests {
             studio.preview_start_play().map(drop),
             studio.start_play().map(drop),
         ];
+        let code = if cfg!(target_family = "wasm") {
+            "play_3d_needs_desktop"
+        } else {
+            "no_active_camera"
+        };
         for refused in refusals {
             let Err(SceneSdkError::Play3d(refused)) = refused else {
                 panic!("{refused:?}");
             };
-            assert_eq!(refused.code, "no_active_camera");
+            assert_eq!(refused.code, code);
         }
         assert!(studio.pie.is_none());
         assert!(before == seen(&studio));

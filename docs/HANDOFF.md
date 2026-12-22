@@ -36,6 +36,7 @@ is next (slice C2).
 - **Proofs.** `play3d/tests.rs` and `world_digest_3d/tests.rs` pin the digests, native and on `wasm32-wasip1`. `m7_renderer_controls::every_door_draws_the_same_moment_of_a_3d_game` compares pictures and digests of the canvas, `game_frame` and `debug_session` on Mesa Vulkan and GL. `debug_session_3d.rs` drives the server over stdio. `live_session/interface/play_3d_tests.rs` compares digests and refusals of a person's Play and an agent's.
 - **By decision (#5592, #5596).** A map with a camera and nothing to draw plays; export is to refuse it. Limits of the whole scene are reported by Play and not in Problems, until C2 part 1. Neither are faults inside a `.glb` (Problems still names a missing file). Comparing the web build's hashes is a check run by hand on Homebase, not in CI.
 - **Not in C1.** Export: both doors stay closed, and `no_export_reason` is their half of the old `no_game_reason`. Scripts, menus, sounds, physics and a player in 3D. Pins of 3D Play. Lights past the renderer's limits are left out without a word.
+- **After landing.** Hosted CI failed on `0706ecb3`: the desktop-only tests of Studio's 3D Play did not compile for `wasm32-wasip1`, and the local gate did not build them there. They are now desktop-only, one shared test expects the browser's own refusal (`play_3d_needs_desktop`), and `verify_local.py` runs that command.
 - **Next.** C2: exporting 3D maps.
 
 Since C1.4a the
