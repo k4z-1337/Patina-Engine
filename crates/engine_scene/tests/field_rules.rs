@@ -404,6 +404,43 @@ fn an_undo_or_redo_out_of_order_may_not_break_the_rule() {
     assert_eq!(map.range(), &json!({"min": 150.0, "max": 100.0}));
 }
 
+/// Undoing a repair gives back the component the file held, whatever else changed since.
+#[test]
+fn a_repair_is_undone_alone_after_someone_elses_edit() {
+    let stored = json!({"min": 50.0, "max": 40.0});
+    let mut map = Map::holding(Space::TwoD, stored.clone());
+    map.history.set_actor("agent");
+    map.run(json!([set("max", 100.0)]), false).unwrap();
+    let repair = map.history.newest_undo_by("agent").unwrap();
+    map.history.set_actor("person");
+    let elsewhere = json!({"op": "scene.property.set", "field": "scene_id", "value": "yard"});
+    map.run(json!([elsewhere]), false).unwrap();
+    map.history
+        .undo_entry(repair, false, &mut map.doc, &map.registry, &map.prefabs)
+        .unwrap();
+    assert_eq!(map.range(), &stored);
+    assert_eq!(map.doc.properties["scene_id"], json!("yard"));
+    map.history
+        .redo_entry(repair, false, &mut map.doc, &map.registry, &map.prefabs)
+        .unwrap();
+    assert_eq!(map.range(), &json!({"min": 50.0, "max": 100.0}));
+
+    // Another edit of the same component since makes one that never was.
+    let mut map = Map::holding(Space::TwoD, stored);
+    map.run(json!([set("max", 100.0)]), false).unwrap();
+    let repair = map.history.next_undo_id().unwrap();
+    map.run(json!([set("min", 60.0)]), false).unwrap();
+    let before = map.state();
+    let Err(HistoryRefusal::Failed(error)) =
+        map.history
+            .undo_entry(repair, false, &mut map.doc, &map.registry, &map.prefabs)
+    else {
+        panic!("the repair cannot be undone under the later edit");
+    };
+    broke_the_rule(&error);
+    assert_eq!(map.state(), before);
+}
+
 #[test]
 fn a_recovery_copy_is_installed_as_it_is() {
     let mut map = Map::holding(Space::TwoD, json!({"min": 0.0}));

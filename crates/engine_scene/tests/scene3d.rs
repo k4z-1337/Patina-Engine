@@ -4,7 +4,9 @@
 use engine_core::World;
 use engine_mesh::{AuthoredCamera3d, AuthoredMesh3d, Camera3d, Light3d, UNIT_VEC3_TOLERANCE};
 use engine_scene::{
-    ComponentDescriptor, ComponentRegistry,
+    ComponentDescriptor, ComponentRegistry, EntityRecord, PrefabRegistry, SceneDocument,
+    SceneEntityId, UndoStack,
+    command_bus::SceneEdit,
     document::Space,
     registry::{self, FieldDetail, FieldRefusal},
     scene3d::{AuthoredLinearMotion3d, CAMERA, LIGHT, LINEAR_MOTION, MESH},
@@ -273,5 +275,74 @@ fn field_bounds_and_rules_between_fields_are_refused_by_code() {
                 .is_err(),
             "{value}"
         );
+    }
+}
+
+/// A value no other field could make right is refused even on a component already broken, and
+/// one that is right is still taken.
+#[test]
+fn a_broken_component_takes_no_value_that_is_wrong_on_its_own() {
+    const ID: SceneEntityId = SceneEntityId(1);
+    let registry = ComponentRegistry::with_engine_defaults();
+    let prefabs = PrefabRegistry::new();
+    let glass = json!([1.0, 1.0, 1.0, 0.5]);
+    let solid = json!([0.5, 0.5, 0.5, 1.0]);
+    for (component, stored, field, wrong, right, code) in [
+        (
+            LIGHT,
+            json!({"inner_deg": 60.0, "outer_deg": 30.0}),
+            "color",
+            glass.clone(),
+            solid.clone(),
+            "color_alpha_not_opaque",
+        ),
+        (
+            LIGHT,
+            json!({"intensity": -1.0}),
+            "color",
+            glass,
+            solid,
+            "color_alpha_not_opaque",
+        ),
+        (
+            MESH,
+            json!({"source": "glb"}),
+            "glb",
+            json!("models/crate.png"),
+            json!("models/crate.glb"),
+            "asset_extension",
+        ),
+    ] {
+        let mut doc = SceneDocument::new_3d("Yard");
+        doc.next_entity_id = 2;
+        doc.entities.insert(
+            ID,
+            EntityRecord {
+                id: ID,
+                prefab: None,
+                components: [(component.to_owned(), stored)].into(),
+                extra: Default::default(),
+            },
+        );
+        let start = doc.clone();
+        let mut history = UndoStack::new();
+        let set = |value: &Value| {
+            let edit = json!({"op": "component.set", "entity": "1", "component": component,
+                "field": field, "value": value});
+            serde_json::from_value::<SceneEdit>(edit).unwrap()
+        };
+        let error = set(&wrong)
+            .execute(&mut history, &mut doc, &registry, &prefabs, None)
+            .unwrap_err();
+        let refused = error.field_refusal().expect("a typed refusal");
+        assert_eq!(
+            (refused.field.as_str(), refused.detail.code()),
+            (field, code)
+        );
+        assert_eq!((&doc, history.undo_len()), (&start, 0));
+        set(&right)
+            .execute(&mut history, &mut doc, &registry, &prefabs, None)
+            .unwrap();
+        assert_eq!(doc.entity(ID).unwrap().components[component][field], right);
     }
 }

@@ -470,7 +470,10 @@ fn changed(
             }
             desc.check_set(space, &field, doc.components.get(&component), &value)
                 .map_err(|e| not_editable(e, "value", Some(&value)))?;
-            desc.validate_field_in(space, &field, &value).map_err(|e| {
+            let accepted = desc
+                .validate_field_in(space, &field, &value)
+                .and_then(|()| desc.check_alone(space, &field, &value));
+            accepted.map_err(|e| {
                 PrefabDraftError {
                     actual: Some(value.to_string().into()),
                     ..PrefabDraftError::new(
@@ -1090,14 +1093,12 @@ mod disk {
                     if !was_broken
                         && let Some((e, true)) = crate::rules::broken(desc, space, fields)
                     {
+                        // The rule's own advice is the refusal's; this is the save's.
                         return Err(PrefabDraftError::new(
                             "prefab_field_invalid",
                             e.to_string(),
                             "component",
-                            e.field_refusal().map_or(
-                                "Change the named component's fields so that they fit together before saving.",
-                                |r| r.detail.hint(),
-                            ),
+                            "Change the named component's fields so that they fit together before saving.",
                         )
                         .with_refusal(e));
                     }
@@ -1889,6 +1890,36 @@ mod tests {
             assert_eq!(opened.recovered, how == "dirty close", "{how}");
             let _ = std::fs::remove_file(&copy);
         }
+    }
+
+    /// A prefab already broken by a rule between fields takes no value wrong on its own.
+    #[cfg(feature = "mesh3d")]
+    #[test]
+    fn a_broken_prefab_takes_no_value_that_is_wrong_on_its_own() {
+        const LIGHT: &str = "engine.light3d";
+        let registry = registry();
+        let start = PrefabDocument::new_3d("prop.lamp", "Lamp", "Props")
+            .with_component(LIGHT, json!({"inner_deg": 60.0, "outer_deg": 30.0}));
+        let mut d = PrefabDrafts::new();
+        d.hold(REL, start.clone(), false);
+        let color = |alpha: f64| PrefabOp::Field {
+            component: LIGHT.into(),
+            field: "color".into(),
+            value: json!([1.0, 1.0, 1.0, alpha]),
+        };
+        for dry_run in [true, false] {
+            let e = d
+                .apply(REL, None, color(0.5), &registry, None, dry_run)
+                .unwrap_err();
+            assert_eq!((e.code, &*e.field), ("prefab_field_invalid", "value"));
+            assert_eq!(e.refusal.unwrap().detail.code(), "color_alpha_not_opaque");
+            assert_eq!(d.get(REL).unwrap().value(), &start);
+        }
+        // An opaque colour still saves over the fault the file has.
+        d.apply(REL, None, color(1.0), &registry, None, false)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        d.save(dir.path(), REL, None, &registry, true).unwrap();
     }
 
     /// A revision from a draft that was closed and opened again is not the new draft's.

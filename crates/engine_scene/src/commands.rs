@@ -759,6 +759,11 @@ impl EditorCommand for SetPropertyCommand {
             &self.field_name,
             &self.new_value,
         )?;
+        if !self.follows
+            && let Some(desc) = registry.get(&self.component_id)
+        {
+            desc.check_alone(space, &self.field_name, &self.new_value)?;
+        }
 
         // 2. Verify target entity exists BEFORE mutating.
         let rec = doc
@@ -1923,8 +1928,8 @@ impl<D> UndoStack<D> {
     /// Later live entries that touched an overlapping path depend on it (and so on, onward).
     /// Without `cascade` that is refused, listing them; with it they are undone first, newest
     /// first. Either way it is one change: the revision moves once, and if any command refuses,
-    /// or an undo that leaves later entries in place breaks a rule between fields
-    /// ([`crate::rules`]), everything is put back.
+    /// or an undo that leaves later entries of the same component in place breaks a rule between
+    /// its fields ([`crate::rules`]), everything is put back.
     ///
     /// # Errors
     /// See [`HistoryRefusal`].
@@ -1973,9 +1978,18 @@ impl<D> UndoStack<D> {
         step_all(&mut self.done, &order, Step::Undo, doc, registry, prefabs)
             .map_err(HistoryRefusal::Failed)?;
         // Undoing everything since `id` gives back a map that was, whatever it held. Leaving
-        // later entries in place makes one that never was, so it is judged as an edit is.
+        // later entries in place makes one that never was, so the components those entries
+        // touched are judged as an edit is. Any other is back as it was before `id`, broken or
+        // not, as when `id` repaired one a file held.
         if keep_rules && set.len() < self.done.len() - at {
-            keep_step(&mut self.done, &order, Step::Undo, doc, registry, prefabs)
+            let mut left = PathSet::default();
+            for (k, later) in self.done.iter().enumerate().skip(at + 1) {
+                if !set.contains(&k) {
+                    left.extend(&later.command.touched());
+                }
+            }
+            let (entries, left) = (&mut self.done, Some(&left));
+            keep_step(entries, &order, Step::Undo, left, doc, registry, prefabs)
                 .map_err(HistoryRefusal::Failed)?;
         }
         let moved = set[1..].iter().map(|&k| self.done[k].id).collect();
@@ -2098,7 +2112,10 @@ impl<D> UndoStack<D> {
         let with: Box<[u64]> = needed.iter().map(|&k| self.redone[k].id).collect();
         let order: Vec<usize> = needed.iter().copied().chain([at]).collect();
         step_all(&mut self.redone, &order, Step::Redo, doc, registry, prefabs)
-            .and_then(|()| keep_step(&mut self.redone, &order, Step::Redo, doc, registry, prefabs))
+            .and_then(|()| {
+                let entries = &mut self.redone;
+                keep_step(entries, &order, Step::Redo, None, doc, registry, prefabs)
+            })
             .map_err(HistoryRefusal::Failed)?;
         // Move them to `done` in the order they came back; remove from the back first.
         let mut moved: Vec<(usize, Entry<D>)> = Vec::new();
@@ -2373,11 +2390,13 @@ fn step_all<D>(
 }
 
 /// Puts back the entries at `order`, just taken, and refuses if taking them broke a rule
-/// between fields that held before ([`rules`]).
+/// between fields that held before ([`rules`]). With `within`, only a component that one of
+/// those paths overlaps is judged.
 fn keep_step<D>(
     entries: &mut [Entry<D>],
     order: &[usize],
     step: Step,
+    within: Option<&PathSet>,
     doc: &mut D,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
@@ -2389,7 +2408,10 @@ fn keep_step<D>(
             .collect()
     };
     let mut broken = faults(entries, doc);
-    broken.retain(|fault| fault.between);
+    broken.retain(|fault| {
+        let path = crate::history_path::component(fault.entity, &fault.component);
+        fault.between && within.is_none_or(|paths| paths.overlaps(&path))
+    });
     if broken.is_empty() {
         return Ok(());
     }

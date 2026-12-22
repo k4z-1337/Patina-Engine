@@ -1,10 +1,11 @@
 //! The rules between a component's fields ([`crate::ComponentDescriptor::validate_resolved`]),
 //! such as a camera whose near plane must lie before its far one, checked as an edit is made.
 //!
-//! A field's own check runs on each value an edit writes. A rule between fields is judged on
-//! the whole component once the edit, or all of a batch, is applied, so one batch may set both
-//! fields. Only a component the edit breaks refuses it: one broken before, as a file changed
-//! outside Patina can hold, takes any edit, so it can be repaired a field at a time.
+//! A field's own check runs on each value an edit writes, as does the part of the component's
+//! check that no other field can change, such as a light's opaque colour. A rule between fields
+//! is judged on the whole component once the edit, or all of a batch, is applied, so one batch
+//! may set both fields. Only a component the edit breaks refuses it: one broken before, as a
+//! file changed outside Patina can hold, takes any edit, so it can be repaired a field at a time.
 use std::collections::BTreeSet;
 
 use crate::commands::EditorCommand;

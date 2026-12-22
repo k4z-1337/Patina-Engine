@@ -414,6 +414,16 @@ impl FieldDetail {
         self.is_creation_only() || matches!(self, Self::SpaceUnsupported { .. })
     }
 
+    /// Whether the value is wrong whatever the component's other fields hold, though only its
+    /// [`ComponentDescriptor::validate_resolved`] finds it.
+    #[must_use]
+    pub const fn is_of_one_field(&self) -> bool {
+        matches!(
+            self,
+            Self::ColorAlphaNotOpaque | Self::AssetExtension { .. }
+        )
+    }
+
     /// What to change to make the value accepted.
     #[must_use]
     pub const fn hint(&self) -> &'static str {
@@ -1431,6 +1441,33 @@ impl ComponentDescriptor {
             got: got.cloned().unwrap_or(Value::Null),
             cause: None,
         })))
+    }
+
+    /// Refuses `value`, valid for the kind of `field`, when no other field could make it right
+    /// ([`FieldDetail::is_of_one_field`]). Checked as it is written, so that a component already
+    /// broken by something else does not let it in.
+    ///
+    /// # Errors
+    /// [`SceneSdkError::FieldInvalid`] for `field`.
+    pub(crate) fn check_alone(
+        &self,
+        space: Space,
+        field: &str,
+        value: &Value,
+    ) -> Result<(), SceneSdkError> {
+        if self.validate_resolved.is_none() {
+            return Ok(());
+        }
+        let mut alone = serde_json::Map::new();
+        alone.insert(field.to_owned(), value.clone());
+        match self.validate_resolved_object_in(space, &Value::Object(alone)) {
+            Err(SceneSdkError::FieldInvalid(refused))
+                if refused.field == field && refused.detail.is_of_one_field() =>
+            {
+                Err(SceneSdkError::FieldInvalid(refused))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Looks up a `FieldSpec` by field name.

@@ -26,6 +26,8 @@ impl PrefabRegistry {
         {
             return;
         }
+        // The file is there again.
+        self.gone_sources.remove(&doc.prefab_id);
         self.project_sources
             .insert(doc.prefab_id.clone(), path.to_owned());
         self.register(doc);
@@ -152,4 +154,26 @@ fn read_prefab(path: &Path) -> Result<PrefabDocument, String> {
     }
     PrefabDocument::from_json(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())
+}
+
+#[cfg(all(test, feature = "project-files"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reopened_prefab_is_no_longer_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("prefabs/lamp.prefab.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let lamp = PrefabDocument::new("lamp", "Lamp", "Props");
+        fs::write(&file, lamp.to_json_pretty().unwrap()).unwrap();
+        let mut prefabs = PrefabRegistry::new();
+        assert!(prefabs.load_project_prefabs(dir.path()).is_empty());
+        assert!(!prefabs.source_is_gone("lamp"));
+        fs::remove_file(&file).unwrap();
+        prefabs.load_project_prefabs(dir.path());
+        assert!(prefabs.source_is_gone("lamp"));
+        prefabs.register_project_draft("prefabs/lamp.prefab.json", lamp);
+        assert!(!prefabs.source_is_gone("lamp"));
+    }
 }

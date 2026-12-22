@@ -9,7 +9,7 @@ use super::{
 use crate::document::Space;
 use crate::project_files::ProjectItemKind;
 use crate::project_path::portable_asset_path;
-use crate::{ComponentRegistry, PrefabDocument, SceneDocument, SceneSdkError};
+use crate::{ComponentRegistry, PrefabDocument, PrefabRegistry, SceneDocument, SceneSdkError};
 use std::path::Path;
 
 /// How a prefab file's name ends.
@@ -184,13 +184,20 @@ fn plan(
             "Save or close the open prefab first, or use another name.",
         ));
     }
-    if let Some(prefabs) = host.prefab_registry()
+    // As the project is now: a file put back since the host's last scan has its ID again.
+    let mut on_disk = PrefabRegistry::new();
+    // What is wrong with other prefabs is reported when the project opens.
+    let _ = on_disk.load_project_prefabs(project(host)?);
+    let mut owner = on_disk.project_source(&id).map(|rel| format!("`{rel}`"));
+    if owner.is_none()
+        && let Some(prefabs) = host.prefab_registry()
         && prefabs.get(&id).is_some()
         && !prefabs.source_is_gone(&id)
     {
-        let owner = prefabs
-            .project_source(&id)
-            .map_or_else(|| "a built-in prefab".to_owned(), |rel| format!("`{rel}`"));
+        let file = prefabs.project_source(&id).map(|rel| format!("`{rel}`"));
+        owner = Some(file.unwrap_or_else(|| "a built-in prefab".to_owned()));
+    }
+    if let Some(owner) = owner {
         return Err(refused(
             "prefab_id_duplicate",
             &rel,
