@@ -554,8 +554,9 @@ mod tests {
     }
 
     /// An editable field publishes exactly its kind's schema, so no registered or published
-    /// field's bytes moved with the edit policy; a creation-only spec adds readOnly and
-    /// x-patina-creation-only, and the vocabulary's form is those keywords alone.
+    /// field's bytes moved with the edit policy; a creation-only spec, such as the scene's
+    /// `space`, adds readOnly and x-patina-creation-only, and the vocabulary's form is those
+    /// keywords alone.
     #[test]
     fn only_a_creation_only_spec_adds_schema_keywords() {
         let mut registry = ComponentRegistry::with_engine_defaults();
@@ -564,6 +565,7 @@ mod tests {
             .iter()
             .flat_map(|c| c.fields)
             .chain(engine_scene::metadata::FIELDS)
+            .filter(|f| f.name != engine_scene::metadata::SPACE.name)
         {
             assert_eq!(
                 schema::spec(field),

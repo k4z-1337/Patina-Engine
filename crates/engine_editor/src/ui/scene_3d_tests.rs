@@ -81,6 +81,9 @@ fn the_inspector_of_a_3d_map_offers_only_what_3d_uses() {
     window.wait(&mut studio, 2);
     assert!(!shown(&window, "Play x2 · movement sandbox"));
     assert!(!shown(&window, "Add Game projection"));
+    // The map's space is shown, and nothing offers to add, change or remove it.
+    assert!(shown(&window, "3D") && shown(&window, "Space is set at creation"));
+    assert!(!shown(&window, "Add Space"));
 
     let id = studio.add_object_3d("Post", None, 0.0).unwrap();
     window.wait(&mut studio, 2);

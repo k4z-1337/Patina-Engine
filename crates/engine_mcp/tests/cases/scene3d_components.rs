@@ -101,7 +101,7 @@ fn an_agent_finds_each_component_and_reads_that_it_is_for_3d_scenes() {
     assert_eq!(collider["space"], "2d");
     let properties = c.call("scene_properties", json!({}), true);
     for property in properties["fields"].as_array().unwrap() {
-        let used = if property["key"] == "scene_id" {
+        let used = if property["key"] == "scene_id" || property["key"] == "space" {
             None
         } else {
             Some(&json!("2d")).cloned()
