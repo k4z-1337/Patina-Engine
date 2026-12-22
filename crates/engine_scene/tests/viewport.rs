@@ -6,8 +6,9 @@ use engine_scene::{
         Camera3dHostContext, Camera3dPatch, Camera3dState,
         DiagnosticsMode::{Off, Panel, Summary},
         GridProjection::{Isometric2to1, Orthogonal},
-        ViewError, ViewRequest, ViewStatus, Viewport,
-        ViewportOp::{self, Redo, SetCamera3d, SetDiagnostics, SetProjection, Undo},
+        Renderer3dPatch, Renderer3dQuality, Renderer3dResolution, Renderer3dShading,
+        Renderer3dState, Renderer3dTonemap, ViewError, ViewRequest, ViewStatus, Viewport,
+        ViewportOp::{self, Redo, SetCamera3d, SetDiagnostics, SetProjection, SetRenderer3d, Undo},
         layers::LayerSet,
         studio::{StudioControls, StudioPatch, Tool},
     },
@@ -308,6 +309,7 @@ fn mixed_sets_preview_commit_and_reverse_each_field_as_one_edit() {
                 projection,
                 diagnostics_mode: mode,
                 camera_3d: Camera3dState::default(),
+                renderer_3d: Renderer3dState::default(),
                 studio_controls: None,
                 center_world: projection.project(panned).unwrap(),
                 revision,
@@ -495,6 +497,16 @@ fn commands_have_a_closed_explicit_spelling() {
             },
             r#"{"op":"viewport.studio","controls":{"grid":false}}"#,
         ),
+        (
+            SetRenderer3d {
+                renderer: Renderer3dPatch {
+                    resolution: Some(Renderer3dResolution::Native),
+                    msaa_samples: Some(4),
+                    ..Default::default()
+                },
+            },
+            r#"{"op":"viewport.set_renderer_3d","renderer":{"resolution":"native","msaa_samples":4}}"#,
+        ),
         (Undo {}, r#"{"op":"viewport.undo"}"#),
         (Redo {}, r#"{"op":"viewport.redo"}"#),
     ] {
@@ -528,6 +540,10 @@ fn commands_have_a_closed_explicit_spelling() {
         r#"{"op":"viewport.set_camera_3d","camera":["focus"]}"#,
         r#"{"op":"viewport.set_camera_3d","camera":{"focus_m":null}}"#,
         r#"{"op":"viewport.set_camera_3d","camera":{"extra":1}}"#,
+        r#"{"op":"viewport.set_renderer_3d","renderer":["native"]}"#,
+        r#"{"op":"viewport.set_renderer_3d","renderer":{"msaa_samples":null}}"#,
+        r#"{"op":"viewport.set_renderer_3d","renderer":{"bloom":true,"bloom":false}}"#,
+        r#"{"op":"viewport.set_renderer_3d","renderer":{"extra":1}}"#,
     ] {
         assert!(serde_json::from_str::<ViewportOp>(bad).is_err(), "{bad}");
     }
@@ -535,15 +551,19 @@ fn commands_have_a_closed_explicit_spelling() {
 
 #[test]
 fn viewport_ops_schema_matches_the_typed_commands() {
-    let schema = ComponentRegistry::viewport_ops_schema();
+    let legacy = ComponentRegistry::viewport_ops_schema();
+    assert_eq!(legacy["items"]["oneOf"].as_array().unwrap().len(), 5);
+
+    let schema = ComponentRegistry::current_viewport_ops_schema();
     assert_eq!(schema["type"], "array");
     assert_eq!(schema["minItems"], 1);
     assert_eq!(schema["maxItems"], 16);
     assert_eq!(schema["items"]["type"], "object");
     let variants = schema["items"]["oneOf"].as_array().unwrap();
-    assert_eq!(variants.len(), 5);
+    assert_eq!(variants.len(), 6);
     let studio = &variants[3];
     let cam3d = &variants[4];
+    let ren3d = &variants[5];
     let (set, history, diagnostics) = (&variants[0], &variants[1], &variants[2]);
     for (variant, fields) in [
         (set, &["op", "projection"][..]),
@@ -551,6 +571,7 @@ fn viewport_ops_schema_matches_the_typed_commands() {
         (diagnostics, &["op", "mode"]),
         (studio, &["op", "controls"]),
         (cam3d, &["op", "camera"]),
+        (ren3d, &["op", "renderer"]),
     ] {
         assert_eq!(variant["additionalProperties"], false);
         assert_eq!(
@@ -580,6 +601,13 @@ fn viewport_ops_schema_matches_the_typed_commands() {
             ..Default::default()
         },
     };
+    let renderer_op = SetRenderer3d {
+        renderer: Renderer3dPatch {
+            resolution: Some(Renderer3dResolution::Native),
+            scale_factor: Some(1.25),
+            ..Default::default()
+        },
+    };
     for command in [
         FLAT,
         ISO,
@@ -588,6 +616,7 @@ fn viewport_ops_schema_matches_the_typed_commands() {
         PANEL,
         desktop,
         camera_op,
+        renderer_op,
         Undo {},
         Redo {},
     ] {
@@ -614,6 +643,10 @@ fn viewport_ops_schema_matches_the_typed_commands() {
             SetCamera3d { .. } => {
                 assert_eq!(wire["op"], cam3d["properties"]["op"]["const"]);
                 assert_eq!(cam3d["properties"]["camera"]["minProperties"], 1);
+            }
+            SetRenderer3d { .. } => {
+                assert_eq!(wire["op"], ren3d["properties"]["op"]["const"]);
+                assert_eq!(ren3d["properties"]["renderer"]["minProperties"], 1);
             }
             Undo {} | Redo {} => assert!(history_ids.contains(&wire["op"])),
         }
@@ -885,4 +918,333 @@ fn a_full_view_history_drops_its_oldest_entry_instead_of_refusing() {
     let back = view.status(c).unwrap();
     assert_eq!(back.projection, next.projection);
     assert!(back.can_undo && !back.can_redo);
+}
+
+#[test]
+fn renderer_3d_controls_preview_validate_coalesce_reset_and_undo() {
+    let schema = ComponentRegistry::renderer_3d_schema();
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["minProperties"], 1);
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 35);
+    assert_eq!(props["reset_defaults"]["const"], true);
+
+    let mut view = Viewport::default();
+    let reg = ComponentRegistry::new();
+    let prefabs = PrefabRegistry::new();
+
+    // 1. Empty patch returns `invalid_view_batch` (matching `SetCamera3d`), and structured
+    //    `invalid_renderer_3d` refusals cover every numeric/enum/reset boundary.
+    let empty_err = run(
+        &mut view,
+        &[SetRenderer3d {
+            renderer: Renderer3dPatch::default(),
+        }],
+        Vec2::ZERO,
+        0,
+        "agent",
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(empty_err.code, "invalid_view_batch");
+
+    let bad_patches = [
+        (
+            Renderer3dPatch {
+                reset_defaults: Some(false),
+                ..Default::default()
+            },
+            "ops[0].renderer.reset_defaults",
+        ),
+        (
+            Renderer3dPatch {
+                scale_factor: Some(0.1),
+                ..Default::default()
+            },
+            "ops[0].renderer.scale_factor",
+        ),
+        (
+            Renderer3dPatch {
+                scale_factor: Some(f64::NAN),
+                ..Default::default()
+            },
+            "ops[0].renderer.scale_factor",
+        ),
+        (
+            Renderer3dPatch {
+                msaa_samples: Some(2),
+                ..Default::default()
+            },
+            "ops[0].renderer.msaa_samples",
+        ),
+        (
+            Renderer3dPatch {
+                exposure: Some(0.0),
+                ..Default::default()
+            },
+            "ops[0].renderer.exposure",
+        ),
+        (
+            Renderer3dPatch {
+                time_of_day_hours: Some(25.0),
+                ..Default::default()
+            },
+            "ops[0].renderer.time_of_day_hours",
+        ),
+        (
+            Renderer3dPatch {
+                local_light_intensity: Some(-0.5),
+                ..Default::default()
+            },
+            "ops[0].renderer.local_light_intensity",
+        ),
+        (
+            Renderer3dPatch {
+                shadow_cascades: Some(3),
+                ..Default::default()
+            },
+            "ops[0].renderer.shadow_cascades",
+        ),
+        (
+            Renderer3dPatch {
+                shadow_resolution: Some(128),
+                ..Default::default()
+            },
+            "ops[0].renderer.shadow_resolution",
+        ),
+        (
+            Renderer3dPatch {
+                shadow_max_distance_m: Some(0.5),
+                ..Default::default()
+            },
+            "ops[0].renderer.shadow_max_distance_m",
+        ),
+        (
+            Renderer3dPatch {
+                sky_sun_disc_intensity: Some(80.0),
+                ..Default::default()
+            },
+            "ops[0].renderer.sky_sun_disc_intensity",
+        ),
+        (
+            Renderer3dPatch {
+                sky_star_intensity: Some(-0.1),
+                ..Default::default()
+            },
+            "ops[0].renderer.sky_star_intensity",
+        ),
+        (
+            Renderer3dPatch {
+                cloud_cover: Some(1.5),
+                ..Default::default()
+            },
+            "ops[0].renderer.cloud_cover",
+        ),
+        (
+            Renderer3dPatch {
+                fog_density: Some(1.2),
+                ..Default::default()
+            },
+            "ops[0].renderer.fog_density",
+        ),
+        (
+            Renderer3dPatch {
+                fog_max_extinction: Some(12.0),
+                ..Default::default()
+            },
+            "ops[0].renderer.fog_max_extinction",
+        ),
+        (
+            Renderer3dPatch {
+                fog_height_falloff_per_m: Some(-0.1),
+                ..Default::default()
+            },
+            "ops[0].renderer.fog_height_falloff_per_m",
+        ),
+        (
+            Renderer3dPatch {
+                fog_start_distance_m: Some(-1.0),
+                ..Default::default()
+            },
+            "ops[0].renderer.fog_start_distance_m",
+        ),
+        (
+            Renderer3dPatch {
+                fog_max_opacity: Some(1.1),
+                ..Default::default()
+            },
+            "ops[0].renderer.fog_max_opacity",
+        ),
+        (
+            Renderer3dPatch {
+                bloom_threshold: Some(-0.1),
+                ..Default::default()
+            },
+            "ops[0].renderer.bloom_threshold",
+        ),
+        (
+            Renderer3dPatch {
+                bloom_intensity: Some(9.0),
+                ..Default::default()
+            },
+            "ops[0].renderer.bloom_intensity",
+        ),
+        (
+            Renderer3dPatch {
+                grade_strength: Some(1.2),
+                ..Default::default()
+            },
+            "ops[0].renderer.grade_strength",
+        ),
+        (
+            Renderer3dPatch {
+                vignette_opacity: Some(-0.05),
+                ..Default::default()
+            },
+            "ops[0].renderer.vignette_opacity",
+        ),
+    ];
+    for (patch, expected_path) in bad_patches {
+        let err = run(
+            &mut view,
+            &[SetRenderer3d { renderer: patch }],
+            Vec2::ZERO,
+            0,
+            "agent",
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_renderer_3d");
+        assert_eq!(err.path, expected_path);
+        assert!(!err.expected.is_empty());
+        assert!(!err.hint.is_empty());
+    }
+    assert_eq!(view.renderer_3d(), Renderer3dState::default());
+
+    // 2. Dry-run previews M7 settings without mutating live viewport state or revision.
+    let rich_patch = Renderer3dPatch {
+        resolution: Some(Renderer3dResolution::Native),
+        scale_factor: Some(1.5),
+        msaa_samples: Some(4),
+        quality: Some(Renderer3dQuality::Medium),
+        gl_quality_cap: Some(Renderer3dQuality::Low),
+        tonemap: Some(Renderer3dTonemap::AcesFitted),
+        shading: Some(Renderer3dShading::StylizedBanded),
+        wireframe_overlay: Some(true),
+        exposure: Some(1.35),
+        time_of_day_hours: Some(18.25),
+        local_lights: Some(false),
+        local_light_intensity: Some(2.0),
+        shadows: Some(true),
+        shadow_cascades: Some(1),
+        shadow_resolution: Some(512),
+        shadow_max_distance_m: Some(24.0),
+        shadow_pcf_3x3: Some(false),
+        sky_dome: Some(true),
+        sky_sun_disc_intensity: Some(4.5),
+        sky_star_intensity: Some(1.5),
+        cloud_cover: Some(0.6),
+        height_fog: Some(true),
+        fog_density: Some(0.75),
+        fog_max_extinction: Some(0.08),
+        fog_height_falloff_per_m: Some(0.25),
+        fog_start_distance_m: Some(3.0),
+        fog_max_opacity: Some(0.9),
+        bloom: Some(true),
+        bloom_threshold: Some(0.8),
+        bloom_intensity: Some(0.55),
+        grade: Some(true),
+        grade_strength: Some(0.65),
+        vignette: Some(true),
+        vignette_opacity: Some(0.22),
+        reset_defaults: None,
+    };
+    let preview = run(
+        &mut view,
+        &[SetRenderer3d {
+            renderer: rich_patch.clone(),
+        }],
+        Vec2::ZERO,
+        0,
+        "agent",
+        true,
+    )
+    .unwrap();
+    assert_eq!(preview.revision, 0);
+    assert_eq!(preview.renderer_3d.resolution, Renderer3dResolution::Native);
+    assert_eq!(preview.renderer_3d.msaa_samples, 4);
+    assert!(preview.renderer_3d.grade);
+    assert_eq!(view.renderer_3d(), Renderer3dState::default());
+
+    let committed = run(
+        &mut view,
+        &[SetRenderer3d {
+            renderer: rich_patch,
+        }],
+        Vec2::ZERO,
+        0,
+        "agent",
+        false,
+    )
+    .unwrap();
+    assert_eq!(committed.revision, 1);
+    assert_eq!(committed.renderer_3d, preview.renderer_3d);
+
+    // 3. Continuous Studio slider scrubs coalesce by gesture ID into 1 undo entry!
+    for (rev, scale, bloom_i) in [(1, 0.75, 0.6), (2, 1.0, 0.75), (3, 1.25, 0.9)] {
+        let s = view
+            .execute_with_camera(
+                ViewRequest {
+                    ops: &[SetRenderer3d {
+                        renderer: Renderer3dPatch {
+                            scale_factor: Some(scale),
+                            bloom_intensity: Some(bloom_i),
+                            ..Default::default()
+                        },
+                    }],
+                    logical_center: Vec2::ZERO,
+                    expected_revision: rev,
+                    actor: "studio",
+                    dry_run: false,
+                },
+                &reg,
+                &prefabs,
+                Camera3dHostContext {
+                    gesture: Some(88),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(s.revision, rev + 1);
+        assert_eq!(s.renderer_3d.scale_factor, scale);
+        assert_eq!(s.renderer_3d.bloom_intensity, bloom_i);
+    }
+    let after_drag_undo = run(&mut view, &[Undo {}], Vec2::ZERO, 4, "studio", false).unwrap();
+    assert_eq!(after_drag_undo.revision, 5);
+    assert_eq!(after_drag_undo.renderer_3d, committed.renderer_3d);
+
+    // 4. `reset_defaults: true` restores factory defaults and supports clean Undo / Redo.
+    let reset = run(
+        &mut view,
+        &[SetRenderer3d {
+            renderer: Renderer3dPatch {
+                reset_defaults: Some(true),
+                ..Default::default()
+            },
+        }],
+        Vec2::ZERO,
+        5,
+        "agent",
+        false,
+    )
+    .unwrap();
+    assert_eq!(reset.revision, 6);
+    assert_eq!(reset.renderer_3d, Renderer3dState::default());
+
+    let undone_reset = run(&mut view, &[Undo {}], Vec2::ZERO, 6, "agent", false).unwrap();
+    assert_eq!(undone_reset.renderer_3d, committed.renderer_3d);
+
+    let redone_reset = run(&mut view, &[Redo {}], Vec2::ZERO, 7, "agent", false).unwrap();
+    assert_eq!(redone_reset.renderer_3d, Renderer3dState::default());
 }

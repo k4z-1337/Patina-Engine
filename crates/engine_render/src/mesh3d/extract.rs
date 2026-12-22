@@ -24,6 +24,7 @@ use crate::lighting::{
     DirectionalLight, LightHeight, LightReference, LightingSettings, SkyLight, SpotLight,
 };
 use crate::look::LookSettings;
+use super::pass::Tonemap3d;
 
 /// Maximum directional lights packed into `LightRig3dUniform` (`mesh3d.wgsl`).
 pub const MAX_DIR_LIGHTS_3D: usize = 4;
@@ -345,6 +346,9 @@ pub struct ExtractedScene3d {
     pub shadow_settings: Option<DirectionalShadowSettings3d>,
     /// Optional Milestone `M6` procedural sky-dome & analytical 3D height-fog snapshot.
     pub atmosphere: ExtractedAtmosphere3d,
+    /// Tone-mapping curve applied to `ShadingModel3d::Pbr` and `SkyDomeSettings3d` linear radiance
+    /// (`Tonemap3d::PbrNeutral` when absent from `Resources`).
+    pub tonemap: Tonemap3d,
     /// Visible `Mesh3d` entities sorted deterministically by `entity_bits`.
     pub meshes: Vec<ExtractedMeshItem3d>,
     /// Per-frame memoization table `(world_matrix, root_depth)` reused across frames to avoid
@@ -712,6 +716,7 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
             lights: ExtractedLightRig3d::default(),
             shadow_settings: None,
             atmosphere: ExtractedAtmosphere3d::default(),
+            tonemap: Tonemap3d::default(),
             meshes: Vec::new(),
             interp_cache: HashMap::new(),
             scratch_chain: Vec::with_capacity(16),
@@ -752,6 +757,7 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
         env_cloud_cover: env_res.map(|e| e.weather().cloud_cover),
         clock_phase_radians,
     };
+    scene.tonemap = res.get::<Tonemap3d>().copied().unwrap_or_default();
     scene.meshes.clear();
 
     // Extract 3D light rig independently of 2D `LookSettings::lighting.enabled` (`ADR-0010` §5.1).

@@ -647,6 +647,13 @@ impl Session {
                 {
                     "3D viewport camera"
                 }
+                Some(ops)
+                    if ops
+                        .iter()
+                        .all(|op| matches!(op, ViewportOp::SetRenderer3d { .. })) =>
+                {
+                    "3D renderer settings"
+                }
                 Some([ViewportOp::Studio { controls }]) if controls.playing.is_some() => {
                     "Studio Play state"
                 }
@@ -687,12 +694,14 @@ impl Session {
             "diagnostics_mode":status.diagnostics_mode,
             "camera_3d":status.camera_3d,
             "camera_3d_schema":ComponentRegistry::camera_3d_schema(),
+            "renderer_3d":status.renderer_3d,
+            "renderer_3d_schema":ComponentRegistry::renderer_3d_schema(),
             "studio_controls":status.studio_controls,
             "studio_controls_schema":ComponentRegistry::studio_controls_schema(),
             "layers":layers, "max_view_layers":MAX_VIEW_LAYERS,
             "center_world":status.center_world.to_array(),"display":display,
             "can_undo":status.can_undo, "can_redo":status.can_redo, "audit":audit,
-            "ops_schema":ComponentRegistry::viewport_ops_schema()});
+            "ops_schema":ComponentRegistry::current_viewport_ops_schema()});
         if pick.is_some() {
             result["pick"] = hit;
         }

@@ -1214,6 +1214,7 @@ impl Mesh3dState {
         self.sky_active = false;
         self.opaque_batch_count = 0;
         self.clear_color = extracted.resolve_clear_color(viewport_clear);
+        self.tonemap = extracted.tonemap;
 
         let inner = aperture.max(UVec2::ONE).as_vec2();
         let aspect = inner.x / inner.y;

@@ -42,8 +42,17 @@ macro_rules! named_object {
 pub mod geometry3d;
 pub mod gizmo3d;
 pub mod layers;
+pub mod renderer3d;
 pub mod studio;
 pub use layers::{LayerSet, MAX_VIEW_LAYERS};
+pub use renderer3d::{
+    RENDERER_3D_MAX_EXPOSURE, RENDERER_3D_MAX_SCALE_FACTOR, RENDERER_3D_MAX_SHADOW_DISTANCE_M,
+    RENDERER_3D_MAX_SHADOW_RESOLUTION, RENDERER_3D_MIN_EXPOSURE, RENDERER_3D_MIN_SCALE_FACTOR,
+    RENDERER_3D_MIN_SHADOW_DISTANCE_M, RENDERER_3D_MIN_SHADOW_RESOLUTION, RENDERER_3D_MSAA_SAMPLES,
+    RENDERER_3D_SHADOW_CASCADES, Renderer3dPatch, Renderer3dQuality, Renderer3dResolution,
+    Renderer3dRuntimeStatus, Renderer3dShading, Renderer3dState, Renderer3dTonemap,
+};
+use renderer3d::Renderer3dDelta;
 use studio::{StudioControls, StudioPatch, present};
 
 use crate::{
@@ -413,6 +422,8 @@ named_object! {
         SetDiagnostics { mode: DiagnosticsMode },
         #[serde(rename = "viewport.set_camera_3d")]
         SetCamera3d { camera: Camera3dPatch },
+        #[serde(rename = "viewport.set_renderer_3d")]
+        SetRenderer3d { renderer: Renderer3dPatch },
         #[serde(rename = "viewport.studio")]
         Studio { controls: StudioPatch },
         #[serde(rename = "viewport.undo")]
@@ -449,6 +460,7 @@ pub struct ViewStatus {
     pub projection: GridProjection,
     pub diagnostics_mode: DiagnosticsMode,
     pub camera_3d: Camera3dState,
+    pub renderer_3d: Renderer3dState,
     /// Actual settings on a read and target settings in a Studio preview.
     /// Absent when the map is parked or standalone.
     pub studio_controls: Option<StudioControls>,
@@ -475,6 +487,7 @@ struct Settings {
     diagnostics_mode: DiagnosticsMode,
     projection_pinned: bool,
     camera_3d: Camera3dState,
+    renderer_3d: Renderer3dState,
     studio: StudioControls,
 }
 
@@ -485,6 +498,7 @@ struct ViewEdit {
     projection: Option<GridProjection>,
     diagnostics_mode: Option<DiagnosticsMode>,
     camera_3d: Option<Camera3dState>,
+    renderer_3d: Renderer3dDelta,
     studio: StudioPatch,
     gesture: Option<u64>,
 }
@@ -494,6 +508,7 @@ impl ViewEdit {
         self.projection.is_none()
             && self.diagnostics_mode.is_none()
             && self.camera_3d.is_none()
+            && self.renderer_3d.is_empty()
             && self.studio.is_empty()
     }
 
@@ -501,6 +516,15 @@ impl ViewEdit {
         self.camera_3d.is_some()
             && self.projection.is_none()
             && self.diagnostics_mode.is_none()
+            && self.renderer_3d.is_empty()
+            && self.studio.is_empty()
+    }
+
+    fn renderer_3d_only(&self) -> bool {
+        !self.renderer_3d.is_empty()
+            && self.projection.is_none()
+            && self.diagnostics_mode.is_none()
+            && self.camera_3d.is_none()
             && self.studio.is_empty()
     }
 
@@ -523,6 +547,7 @@ impl ViewEdit {
         if let Some(camera_3d) = &mut self.camera_3d {
             std::mem::swap(&mut view.camera_3d, camera_3d);
         }
+        self.renderer_3d.swap(&mut view.renderer_3d);
     }
 }
 
@@ -545,6 +570,9 @@ impl EditorCommand<Settings> for ViewEdit {
         }
         if self.camera_3d_only() {
             return "Set 3D viewport camera";
+        }
+        if self.renderer_3d_only() {
+            return "Set 3D renderer settings";
         }
         match (self.projection, self.diagnostics_mode) {
             (Some(_), None) => "Set viewport projection",
@@ -577,10 +605,17 @@ impl EditorCommand<Settings> for ViewEdit {
         let Some(newer) = newer.downcast_mut::<Self>() else {
             return false;
         };
-        self.gesture.is_some()
-            && self.gesture == newer.gesture
-            && self.camera_3d_only()
-            && newer.camera_3d_only()
+        if self.gesture.is_none() || self.gesture != newer.gesture {
+            return false;
+        }
+        if self.camera_3d_only() && newer.camera_3d_only() {
+            return true;
+        }
+        if self.renderer_3d_only() && newer.renderer_3d_only() {
+            self.renderer_3d.adopt_missing_inverses(&newer.renderer_3d);
+            return true;
+        }
+        false
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -698,11 +733,18 @@ impl Viewport {
         self.settings.camera_3d
     }
 
+    /// Current transient M7 3D renderer state for this map.
+    #[must_use]
+    pub const fn renderer_3d(&self) -> Renderer3dState {
+        self.settings.renderer_3d
+    }
+
     pub fn status(&self, logical_center: Vec2) -> Result<ViewStatus, ViewError> {
         Ok(ViewStatus {
             projection: self.settings.projection,
             diagnostics_mode: self.settings.diagnostics_mode,
             camera_3d: self.settings.camera_3d,
+            renderer_3d: self.settings.renderer_3d,
             studio_controls: None,
             center_world: self.settings.projection.project(logical_center)?,
             revision: self.revision(),
@@ -874,6 +916,8 @@ impl Viewport {
                 let mut edit = ViewEdit::default();
                 let mut working_cam = self.settings.camera_3d;
                 let mut saw_cam = false;
+                let mut working_ren = self.settings.renderer_3d;
+                let mut saw_ren = false;
                 for &op in ops {
                     match op {
                         ViewportOp::SetProjection { projection } => {
@@ -890,6 +934,13 @@ impl Viewport {
                             }
                             working_cam = camera.apply_to(working_cam, camera_ctx.frame_target)?;
                             saw_cam = true;
+                        }
+                        ViewportOp::SetRenderer3d { renderer } => {
+                            if renderer.is_empty() {
+                                return Err(invalid_batch("empty 3D renderer change"));
+                            }
+                            working_ren = renderer.apply_to(working_ren)?;
+                            saw_ren = true;
                         }
                         ViewportOp::Studio { controls } => {
                             if controls.is_empty() {
@@ -932,6 +983,10 @@ impl Viewport {
                 if saw_cam {
                     edit.camera_3d =
                         (working_cam != self.settings.camera_3d).then_some(working_cam);
+                }
+                if saw_ren {
+                    edit.renderer_3d =
+                        Renderer3dDelta::from_states(&self.settings.renderer_3d, &working_ren);
                 }
                 (ChangeKind::Edit, edit)
             }
@@ -1052,7 +1107,7 @@ impl Viewport {
             if edit.is_noop() {
                 return Ok(result);
             }
-            if edit.camera_3d_only() {
+            if edit.camera_3d_only() || edit.renderer_3d_only() {
                 edit.gesture = camera_ctx.gesture;
             }
             result.can_undo = true;
@@ -1067,6 +1122,7 @@ impl Viewport {
         result.projection = target.projection;
         result.diagnostics_mode = target.diagnostics_mode;
         result.camera_3d = target.camera_3d;
+        result.renderer_3d = target.renderer_3d;
         result.center_world = target.projection.project(logical_center)?;
         if dry_run {
             return Ok(result);

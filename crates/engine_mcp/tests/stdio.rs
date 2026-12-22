@@ -668,3 +668,5 @@ mod review;
 mod discovery;
 #[path = "cases/gizmo3d_and_glb.rs"]
 mod gizmo3d_and_glb;
+#[path = "cases/renderer3d_controls.rs"]
+mod renderer3d_controls;
