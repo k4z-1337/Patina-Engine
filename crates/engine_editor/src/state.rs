@@ -31,6 +31,7 @@ use engine_script::{
 use glam::{IVec2, UVec2, Vec2};
 
 pub use camera::CameraRig3d;
+pub(crate) use camera::{CAMERA_3D_CLOSER, CAMERA_3D_FARTHER};
 /// The exported game's camera view in world pixels: the authored-scene player renders this
 /// `internal_size` and clamps its camera with half of it. Studio's game frame shows the same
 /// view, at a whole-number zoom (`2` in its `640 × 360` captures).
@@ -863,6 +864,24 @@ pub enum CommandAction {
     DeleteSelectedEntity,
     /// Share the open map with agents on this computer, or stop sharing it (ADR-0014).
     ToggleSharingWithAgents,
+}
+
+impl CommandAction {
+    /// Whether this acts on tiles, layers or a view that only a 2D map has.
+    pub fn needs_2d_map(self) -> bool {
+        matches!(
+            self,
+            Self::SelectTool(StudioTool::Brush | StudioTool::Eraser | StudioTool::Fill)
+                | Self::SelectLayerGround
+                | Self::SelectLayerDecor
+                | Self::SelectLayerCollision
+                | Self::ToggleProjection
+                | Self::ToggleCollisionOverlay
+                | Self::ToggleBounds
+                | Self::ToggleCameraFrame
+                | Self::ToggleView3d
+        )
+    }
 }
 
 /// Metadata row displayed in the `Ctrl+P` Command Palette.
@@ -7450,6 +7469,10 @@ end
     pub fn execute_command_action(&mut self, action: CommandAction) {
         use engine_scene::viewport::studio::{Drawer, FileFocus, StudioPatch, Theme};
         use engine_scene::viewport::{Camera3dPatch, ViewportOp};
+        if action.needs_2d_map() && document_space(&self.doc) == Space::ThreeD {
+            self.last_error_banner = Some("This needs a 2D map, and the open map is 3D.".into());
+            return;
+        }
         match action {
             CommandAction::OpenStartScreen => self.open_modal(StudioModal::StartScreen),
             CommandAction::LoadSampleScene => self.request_open_sample(),
@@ -7536,7 +7559,7 @@ end
             }),
             CommandAction::ToggleUiMode => self.set_workspace(StudioPatch {
                 drawer: Some(if self.ui_mode == UiMode::Simple {
-                    self.bottom_tab.into()
+                    self.shown_drawer().into()
                 } else {
                     Drawer::Closed
                 }),

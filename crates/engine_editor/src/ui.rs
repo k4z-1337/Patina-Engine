@@ -1257,9 +1257,14 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
             if !gizmos.is_empty() {
                 studio.set_workspace(gizmos);
             }
+            let space = document_space(&studio.doc);
             for (label, mut visible, action) in [
                 (
-                    "Tile Grid  (H)",
+                    if space == Space::ThreeD {
+                        "Ground Grid  (H)"
+                    } else {
+                        "Tile Grid  (H)"
+                    },
                     studio.camera().show_grid,
                     CommandAction::ToggleGrid,
                 ),
@@ -1279,6 +1284,9 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                     CommandAction::ToggleCameraFrame,
                 ),
             ] {
+                if action.needs_2d_map() && space == Space::ThreeD {
+                    continue;
+                }
                 if ui.checkbox(&mut visible, label).changed() {
                     studio.execute_command_action(action);
                 }
@@ -1303,9 +1311,15 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                     ui.close();
                 }
                 ui.separator();
-                draw_game_projection_menu(ui, studio);
-                ui.separator();
+                let space = document_space(&studio.doc);
+                if space == Space::TwoD {
+                    draw_game_projection_menu(ui, studio);
+                    ui.separator();
+                }
                 draw_projection_menu(ui, studio);
+                if space == Space::ThreeD {
+                    return;
+                }
                 ui.separator();
                 if ui.button("Edit Ground Layer  (Alt+1)").clicked() {
                     studio.execute_command_action(CommandAction::SelectLayerGround);
@@ -2016,10 +2030,15 @@ fn draw_prefab_browser(
                 });
         });
     });
+    let space = document_space(&studio.doc);
     ui.label(
-        RichText::new("Drag onto map, Shift+Click a cell, or click '+ Place':")
-            .size(12.5)
-            .color(p.text_secondary),
+        RichText::new(if space == Space::ThreeD {
+            "Drag onto the ground, or click '+ Place':"
+        } else {
+            "Drag onto map, Shift+Click a cell, or click '+ Place':"
+        })
+        .size(12.5)
+        .color(p.text_secondary),
     );
     ui.add_space(4.0);
 
@@ -2038,13 +2057,16 @@ fn draw_prefab_browser(
             .inner_margin(Margin::symmetric(8, 5))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let (well, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-                    ui.painter().rect_filled(
-                        well,
-                        CornerRadius::same(5),
-                        Color32::from_rgb(158, 212, 102),
-                    );
-                    paint_atlas_in_rect(ui, well.shrink(2.0), atlas_tex_id, prefab_thumb_uv(&pid));
+                    if space == Space::TwoD {
+                        let (well, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            well,
+                            CornerRadius::same(5),
+                            Color32::from_rgb(158, 212, 102),
+                        );
+                        let thumb = prefab_thumb_uv(&pid);
+                        paint_atlas_in_rect(ui, well.shrink(2.0), atlas_tex_id, thumb);
+                    }
 
                     let resp = ui.add(
                         egui::Label::new(
@@ -2078,11 +2100,15 @@ fn draw_prefab_browser(
                         });
                         paint_focus_ring(ui, &place_btn, studio.theme);
                         if place_btn
-                            .on_hover_text("Place an instance at the current cell cursor / center")
+                            .on_hover_text(if space == Space::ThreeD {
+                                "Place one where the view looks at the ground"
+                            } else {
+                                "Place an instance at the current cell cursor / center"
+                            })
                             .clicked()
                         {
                             studio.selected_prefab_id = pid.clone();
-                            let placed = if document_space(&studio.doc) == Space::ThreeD {
+                            let placed = if space == Space::ThreeD {
                                 studio.place_prefab_in_view(&pid)
                             } else {
                                 studio.place_prefab_at(&pid, studio.camera_center())
@@ -2423,7 +2449,11 @@ fn draw_inspector_panel(
 
     // Entity header card (`Rowan · Guide · npc.ranger`) with real pixel-art portrait!
     let ent_title = entity_short_name(&resolved);
-    let prefab_slug = rec_snapshot.prefab.as_deref().unwrap_or("custom.entity");
+    let space = document_space(&studio.doc);
+    let prefab_slug = rec_snapshot.prefab.as_deref().unwrap_or(match space {
+        Space::TwoD => "custom.entity",
+        Space::ThreeD => "Object",
+    });
     let thumb_uv = prefab_thumb_uv(prefab_slug);
 
     Frame::NONE
@@ -2433,13 +2463,16 @@ fn draw_inspector_panel(
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let (portrait_rect, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
-                ui.painter().rect_filled(
-                    portrait_rect,
-                    CornerRadius::same(7),
-                    Color32::from_rgb(169, 216, 108),
-                );
-                paint_atlas_in_rect(ui, portrait_rect.shrink(2.0), atlas_tex_id, thumb_uv);
+                if space == Space::TwoD {
+                    let (portrait_rect, _) =
+                        ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        portrait_rect,
+                        CornerRadius::same(7),
+                        Color32::from_rgb(169, 216, 108),
+                    );
+                    paint_atlas_in_rect(ui, portrait_rect.shrink(2.0), atlas_tex_id, thumb_uv);
+                }
 
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -2478,7 +2511,6 @@ fn draw_inspector_panel(
 
     ui.add_space(8.0);
 
-    let space = document_space(&studio.doc);
     if space == Space::ThreeD {
         if studio.pie.is_none() {
             draw_add_component_3d(ui, studio, entity_id, &resolved);
@@ -4154,18 +4186,20 @@ fn draw_projection_menu(ui: &mut Ui, studio: &mut StudioState) {
         }
     };
     let mut choice = None;
-    ui.strong("Editor view only  (I)")
-        .on_hover_text("Switch this tab's view independently of the saved game projection.");
-    for (_, projection, label) in projection_options() {
-        if ui
-            .selectable_label(status.projection == projection, label)
-            .on_hover_text("Press I in Edit mode to change this tab's view. The game projection stays the same.")
-            .clicked()
-        {
-            choice = Some(ViewportOp::SetProjection { projection });
+    if document_space(&studio.doc) == Space::TwoD {
+        ui.strong("Editor view only  (I)")
+            .on_hover_text("Switch this tab's view independently of the saved game projection.");
+        for (_, projection, label) in projection_options() {
+            if ui
+                .selectable_label(status.projection == projection, label)
+                .on_hover_text("Press I in Edit mode to change this tab's view. The game projection stays the same.")
+                .clicked()
+            {
+                choice = Some(ViewportOp::SetProjection { projection });
+            }
         }
+        ui.separator();
     }
-    ui.separator();
     for (label, enabled, op) in [
         ("Undo view change", status.can_undo, ViewportOp::Undo {}),
         ("Redo view change", status.can_redo, ViewportOp::Redo {}),
@@ -4751,6 +4785,9 @@ fn draw_command_palette(
             let q = studio.command_palette_query.trim().to_ascii_lowercase();
             let matches: Vec<_> = STUDIO_COMMANDS
                 .iter()
+                .filter(|c| {
+                    !(c.action.needs_2d_map() && document_space(&studio.doc) == Space::ThreeD)
+                })
                 .filter(|c| {
                     q.is_empty()
                         || c.label.to_ascii_lowercase().contains(&q)

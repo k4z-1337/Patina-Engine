@@ -969,6 +969,27 @@ fn a_shared_3d_map_refuses_what_needs_a_2d_one() {
         }
         let error = agent.viewport(studio, json!({"pick":[16.0,16.0]}), false);
         assert_eq!(error["code"], "scene_space_unsupported", "{error}");
+        for (op, path) in [
+            (
+                json!({"op":"viewport.studio","controls":{"context":"tiles"}}),
+                "ops[0].controls.context",
+            ),
+            (
+                json!({"op":"viewport.studio","controls":{"drawer":"tile_palette"}}),
+                "ops[0].controls.drawer",
+            ),
+            (
+                json!({"op":"viewport.set_projection","projection":"isometric_2_to_1"}),
+                "ops[0].projection",
+            ),
+        ] {
+            for dry_run in [true, false] {
+                let error =
+                    agent.viewport(studio, super::request(&view, op.clone(), dry_run), false);
+                assert_eq!(error["code"], "space_unsupported", "{error}");
+                assert_eq!(error["path"], path, "{error}");
+            }
+        }
         for source in ["studio_play", "debug_session"] {
             let args = json!({"op":"create","source":source,"note":"x","dry_run":false});
             let (error, failed) = pins(&mut agent, studio, args, None);

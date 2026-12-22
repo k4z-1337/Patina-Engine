@@ -55,6 +55,8 @@ pub(super) fn context(
     atlas: egui::TextureId,
 ) {
     let compact = ui.available_width() < 292.;
+    let space = document_space(&s.doc);
+    let shown = s.shown_context();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 1.;
         for (tab, icon, label) in [
@@ -62,7 +64,10 @@ pub(super) fn context(
             (SimpleTab::Place, Glyph::Plus, "Place"),
             (SimpleTab::Inspector, Glyph::Inspect, "Inspect"),
         ] {
-            if button(ui, s.theme, icon, label, label, s.simple_tab == tab).clicked() {
+            if tab == SimpleTab::Tiles && space == Space::ThreeD {
+                continue;
+            }
+            if button(ui, s.theme, icon, label, label, shown == tab).clicked() {
                 s.set_workspace(StudioPatch {
                     context: Some(tab.into()),
                     ..Default::default()
@@ -71,9 +76,9 @@ pub(super) fn context(
         }
     });
     ui.separator();
-    let (id, show_layers) = match s.simple_tab {
+    let (id, show_layers) = match shown {
         SimpleTab::Tiles => ("tiles", true),
-        SimpleTab::Place => ("place", true),
+        SimpleTab::Place => ("place", space == Space::TwoD),
         SimpleTab::Inspector => ("inspector", false),
     };
     state.visible_panels.push(id);
@@ -82,7 +87,7 @@ pub(super) fn context(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            match s.simple_tab {
+            match shown {
                 SimpleTab::Tiles => draw_tiles_tab_content(ui, s, state, atlas, compact),
                 SimpleTab::Place => draw_prefab_browser(ui, s, state, atlas),
                 SimpleTab::Inspector => draw_inspector_panel(ui, s, state, atlas),
@@ -129,7 +134,8 @@ pub(super) fn drawer(
         });
     });
     ui.separator();
-    state.visible_panels.push(match s.bottom_tab {
+    let shown = s.shown_drawer();
+    state.visible_panels.push(match shown {
         BottomTab::TilePalette => "tile_palette",
         BottomTab::Problems => "problems",
         BottomTab::UndoHistory => "undo_history",
@@ -139,7 +145,7 @@ pub(super) fn drawer(
     ScrollArea::vertical()
         .id_salt("workspace_output")
         .auto_shrink([false, false])
-        .show(ui, |ui| match s.bottom_tab {
+        .show(ui, |ui| match shown {
             BottomTab::TilePalette => draw_tile_palette_horizontal(ui, s, atlas),
             BottomTab::Problems => draw_problems_panel(ui, s),
             BottomTab::UndoHistory => draw_undo_history_panel(ui, s),
@@ -157,10 +163,15 @@ fn drawer_tabs(ui: &mut Ui, s: &mut StudioState) {
         (BottomTab::Comments, "Comments"),
         (BottomTab::TilePalette, "Tile palette"),
     ] {
-        if comments_only && tab != BottomTab::Comments {
+        if comments_only && tab != BottomTab::Comments
+            || tab == BottomTab::TilePalette && document_space(&s.doc) == Space::ThreeD
+        {
             continue;
         }
-        if ui.selectable_label(s.bottom_tab == tab, label).clicked() {
+        if ui
+            .selectable_label(s.shown_drawer() == tab, label)
+            .clicked()
+        {
             if tab == BottomTab::Comments {
                 crate::comments::open_dock(s);
             } else {

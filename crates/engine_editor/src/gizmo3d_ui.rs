@@ -28,7 +28,9 @@ use engine_scene::viewport::{Camera3dPatch, ViewportOp};
 use glam::{DQuat, DVec2, DVec3, Vec2};
 
 pub use crate::state::CameraRig3d;
-use crate::state::{SimpleTab, StudioState, StudioTool, UiMode};
+use crate::state::{
+    CAMERA_3D_CLOSER, CAMERA_3D_FARTHER, SimpleTab, StudioState, StudioTool, UiMode,
+};
 use crate::theme::palette_for;
 use crate::ui::StudioUiInteraction;
 use engine_scene::scene3d::{CAMERA, LIGHT};
@@ -533,7 +535,11 @@ pub fn draw_viewport_stage_3d(
                 }
             };
             ui_state.gizmo3d.wheel_dolly_gesture = Some((gesture, now_s));
-            let factor = if scroll_y > 0.0 { 0.88 } else { 1.14 };
+            let factor = if scroll_y > 0.0 {
+                CAMERA_3D_CLOSER
+            } else {
+                CAMERA_3D_FARTHER
+            };
             let mut next_rig = *studio.rig_3d();
             next_rig.dolly(factor);
             let _ = studio.apply_viewport_with_gesture(
