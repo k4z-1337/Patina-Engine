@@ -179,7 +179,14 @@ fn viewport_discovery_and_reader_preview() {
             );
         }
         let view = c.call("viewport", json!({}), true);
-        assert_eq!(view["ops_schema"], *schema);
+        assert_eq!(
+            *schema,
+            engine_scene::ComponentRegistry::viewport_ops_schema()
+        );
+        assert_eq!(
+            view["ops_schema"],
+            engine_scene::ComponentRegistry::current_viewport_ops_schema()
+        );
         assert_eq!(view["diagnostics_mode"], "off");
         assert_eq!(view["projection"], "orthogonal");
         assert_eq!(view["view_revision"], "0");
