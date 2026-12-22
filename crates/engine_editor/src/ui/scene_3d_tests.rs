@@ -436,6 +436,80 @@ fn a_typed_number_is_stored_as_typed() {
     }
 }
 
+/// Passing through a number box without typing edits nothing: not a number whose text leaves out
+/// some of it, and not one its range would refuse. Typing and leaving in one frame still counts.
+#[test]
+fn leaving_a_number_box_untouched_edits_nothing() {
+    let (_project, mut studio) = yard();
+    let id = *studio.doc.entities.keys().next().unwrap();
+    for (field, value) in [
+        ("xy", json!([4321.0987, -321.0987])),
+        ("z", json!(1234.5678)),
+    ] {
+        engine_scene::command_bus::SceneEdit::Set {
+            entity: id,
+            component: "engine.transform".into(),
+            field: field.into(),
+            value,
+        }
+        .execute(
+            &mut studio.undo,
+            &mut studio.doc,
+            &studio.registry,
+            &studio.prefabs,
+            None,
+        )
+        .unwrap();
+    }
+    // Past the field's 64, as a file edited elsewhere may hold it.
+    let own = &mut studio.doc.entities.get_mut(&id).unwrap().components;
+    own.get_mut(CAMERA).unwrap()["exposure"] = json!(900.0);
+    studio.select_entity(Some(id), false);
+    let mut window = side_panels();
+    window.wait(&mut studio, 2);
+    let before = (studio.doc.clone(), studio.undo.revision());
+    let exposure = |window: &Window| {
+        window
+            .rects_where(|_, v, _| matches!(v, Some("900" | "900.0")))
+            .last()
+            .expect("a box shows 900")
+            .center()
+    };
+
+    let at = exposure(&window);
+    window.click_at(&mut studio, at, egui::PointerButton::Primary);
+    window.key(&mut studio, Key::Enter, egui::Modifiers::NONE);
+    window.wait(&mut studio, 2);
+    assert!(
+        before == (studio.doc.clone(), studio.undo.revision()),
+        "a number out of its range was changed by leaving its box"
+    );
+    for tab in 0..60 {
+        window.key(&mut studio, Key::Tab, egui::Modifiers::NONE);
+        assert!(
+            before == (studio.doc.clone(), studio.undo.revision()),
+            "Tab {tab}: {:?}",
+            studio.doc.entity(id).unwrap().components
+        );
+    }
+    assert_eq!(studio.last_error_banner, None);
+
+    // Typed and left within one frame: the typing is kept.
+    let at = exposure(&window);
+    window.click_at(&mut studio, at, egui::PointerButton::Primary);
+    window.key(&mut studio, Key::A, egui::Modifiers::COMMAND);
+    let enter = egui::Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    window.frame(&mut studio, vec![egui::Event::Text("2".into()), enter]);
+    window.wait(&mut studio, 2);
+    assert_eq!(component(&studio, id, CAMERA)["exposure"], json!(2.0));
+}
+
 /// The whole window on a 3D map shows no tile, layer or 2D view control, its zoom buttons move the
 /// 3D camera, and the 2D map opened after it has its Tiles tab back.
 #[test]
@@ -586,4 +660,136 @@ fn the_3d_view_names_lights_and_cameras() {
     }
     studio.selected_entity = Some(post);
     assert!(painted(&mut studio).contains(&format!("Post · #{}", post.0)));
+}
+
+/// A placement that is refused says why, on a map of either space.
+#[test]
+fn a_refused_place_button_says_why() {
+    let (_project, mut studio) = yard();
+    let post = engine_scene::PrefabDocument::new_3d("post", "Post", "Props");
+    studio.prefabs.register(post);
+    for space in [Space::ThreeD, Space::TwoD] {
+        studio.new_scene(space, "Full", 32);
+        let (_, name, _) = studio.place_listed_prefabs()[0].clone();
+        // No ID is left for another object.
+        studio.doc.next_entity_id = u64::MAX;
+        studio.last_error_banner = None;
+        let before = studio.doc.clone();
+        let mut window = Window::new(
+            |ui, _, studio, state| {
+                draw_prefab_browser(ui, studio, state, egui::TextureId::default());
+            },
+            vec2(460., 3200.),
+        );
+        window.wait(&mut studio, 2);
+        window.click(&mut studio, &format!("Place {name} on map"));
+        let banner = studio.last_error_banner.clone().unwrap_or_default();
+        assert!(banner.contains("IDs exhausted"), "{space:?}: {banner}");
+        assert_eq!(studio.doc, before, "{space:?}");
+    }
+}
+
+/// A component is added by a field an edit may set. One whose every field is chosen at creation
+/// cannot be added to an object that exists, so it is not offered.
+#[test]
+fn a_component_with_a_creation_only_first_field_can_be_added() {
+    use engine_scene::registry::{EditPolicy, FieldDetail};
+    const NUMBER: FieldSpec = FieldSpec {
+        kind: FieldKind::Int {
+            min: None,
+            max: None,
+        },
+        default_value: || json!(0),
+        ..FieldSpec::BASE
+    };
+    static FIELDS: &[FieldSpec] = &[
+        FieldSpec {
+            name: "batch",
+            label: "Batch",
+            edit: EditPolicy::CreationOnly(FieldDetail::FieldCreationOnly),
+            ..NUMBER
+        },
+        FieldSpec {
+            name: "size",
+            label: "Size",
+            ..NUMBER
+        },
+    ];
+    let (_project, mut studio) = yard();
+    studio.registry.register(engine_scene::ComponentDescriptor {
+        stable_id: "game.tagged",
+        display_name: "Tagged",
+        category: "Game",
+        fields: FIELDS,
+        default_json: || json!({"batch": 0, "size": 0}),
+        apply_to_entity: |_, _, _| Ok(()),
+        ..engine_scene::ComponentDescriptor::BASE
+    });
+    // Both of its fields are creation-only.
+    studio
+        .registry
+        .register(super::viewport_tests::bounded_badge());
+    let id = studio.add_object_3d("Post", None, 0.0).unwrap();
+    let mut window = side_panels();
+    window.wait(&mut studio, 2);
+    window.click(&mut studio, "Add component");
+    assert!(!shown(&window, "Bounded"));
+    window.click(&mut studio, "Tagged");
+    assert_eq!(studio.last_error_banner, None);
+    let has = |studio: &StudioState| {
+        let object = studio.doc.entity(id).unwrap();
+        object.components.contains_key("game.tagged")
+    };
+    assert!(has(&studio));
+    assert!(studio.undo().unwrap().is_some());
+    assert!(!has(&studio));
+}
+
+/// The View menu offers the 2D overlays and the 3D viewport switch on a 2D map only.
+#[test]
+fn the_view_menu_of_a_3d_map_has_no_2d_gizmos() {
+    let (_project, mut studio) = yard();
+    for space in [Space::ThreeD, Space::TwoD] {
+        studio.new_scene(space, "Map", 32);
+        let mut window = Window::new(
+            |ui, _, studio, state| draw_title_menu_bar(ui, studio, state),
+            vec2(1280., 800.),
+        );
+        window.wait(&mut studio, 2);
+        window.click(&mut studio, "View");
+        assert!(shown(&window, "Focus Map View  (F11)"), "{space:?}");
+        for label in [
+            "3D Gizmo Viewport",
+            "Lighting gizmos",
+            "Physics gizmos",
+            "Rig gizmos",
+            "Spline gizmos",
+        ] {
+            let offered = shown(&window, label);
+            assert_eq!(offered, space == Space::TwoD, "{space:?}: {label}");
+        }
+    }
+}
+
+/// The 3D view calls an object what the Hierarchy does: its own name, or else its prefab's.
+#[test]
+fn the_3d_view_uses_the_name_a_prefab_gives() {
+    let (_project, mut studio) = yard();
+    let mut lamp = engine_scene::PrefabDocument::new_3d("lamp", "Lamp", "Props");
+    lamp.components
+        .insert("engine.light3d".into(), json!({"kind": "point"}));
+    lamp.components
+        .insert("engine.name".into(), json!({"value": "Street lamp"}));
+    studio.prefabs.register(lamp);
+    let id = studio.place_prefab_on_ground("lamp", [1.0, 0.0]).unwrap();
+    let texts = painted(&mut studio);
+    let label = format!("Street lamp · #{}", id.0);
+    assert!(texts.contains(&label), "{texts:?}");
+
+    studio
+        .set_entity_property(id, "engine.name", "value", json!("Gate lamp"), None)
+        .unwrap();
+    let texts = painted(&mut studio);
+    let label = format!("Gate lamp · #{}", id.0);
+    assert!(texts.contains(&label), "{texts:?}");
 }

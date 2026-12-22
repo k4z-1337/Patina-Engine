@@ -146,6 +146,27 @@ impl StudioState {
     }
 }
 
+/// A labelled line of text. Returns the gesture its change belongs to when it changes: typing is
+/// one while the box keeps focus.
+#[cfg(not(target_family = "wasm"))]
+fn text_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    text: &mut String,
+    ui_state: &mut crate::ui::StudioUiInteraction,
+    studio: &mut StudioState,
+) -> Option<u64> {
+    let edit = ui
+        .horizontal(|ui| {
+            ui.label(label);
+            ui.text_edit_singleline(text)
+        })
+        .inner;
+    // A prefab gesture edits no map: it is not watched there.
+    edit.changed()
+        .then(|| ui_state.typing_group(edit.id, &mut || studio.allocate_interaction_group()))
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn draw_tab(
     root: &mut egui::Ui,
@@ -219,29 +240,18 @@ pub(crate) fn draw_tab(
         let mut edits: Vec<(PrefabOp, Option<u64>)> = Vec::new();
         egui::ScrollArea::vertical().show(ui, |ui| {
             let mut name = value.display_name.clone();
-            ui.horizontal(|ui| {
-                ui.label("Name");
-                if ui.text_edit_singleline(&mut name).changed() {
-                    edits.push((PrefabOp::DisplayName(name), None));
-                }
-            });
+            if let Some(group) = text_row(ui, "Name", &mut name, ui_state, studio) {
+                edits.push((PrefabOp::DisplayName(name), Some(group)));
+            }
             let mut category = value.category.clone();
-            ui.horizontal(|ui| {
-                ui.label("Category");
-                if ui.text_edit_singleline(&mut category).changed() {
-                    edits.push((PrefabOp::Category(category), None));
-                }
-            });
+            if let Some(group) = text_row(ui, "Category", &mut category, ui_state, studio) {
+                edits.push((PrefabOp::Category(category), Some(group)));
+            }
             let mut thumbnail = value.thumbnail.clone().unwrap_or_default();
-            ui.horizontal(|ui| {
-                ui.label("Thumbnail");
-                if ui.text_edit_singleline(&mut thumbnail).changed() {
-                    edits.push((
-                        PrefabOp::Thumbnail((!thumbnail.is_empty()).then_some(thumbnail)),
-                        None,
-                    ));
-                }
-            });
+            if let Some(group) = text_row(ui, "Thumbnail", &mut thumbnail, ui_state, studio) {
+                let thumbnail = (!thumbnail.is_empty()).then_some(thumbnail);
+                edits.push((PrefabOp::Thumbnail(thumbnail), Some(group)));
+            }
             for (id, obj) in &value.components {
                 ui.push_id((path, id), |ui| {
                     let Some(desc) = studio.registry.get(id).cloned() else {
@@ -503,6 +513,40 @@ mod tests {
         assert_eq!(team, 7);
         window.rect_where("note", |_, v, _| v == Some("Team is set at creation"));
         window.rect_where("weight", |_, v, _| v == Some("0.1234"));
+    }
+
+    /// Typing in a prefab's Name, Category or Thumbnail is one step to undo for each box.
+    #[test]
+    fn typing_a_prefabs_own_text_is_one_undo_step_for_each_box() {
+        use crate::ui::place_browser_tests::Window;
+        const PATH: &str = "prefabs/gate.prefab.json";
+        let mut studio = StudioState::new_with_sample();
+        let mut prefab = PrefabDocument::new("game.gate", "Badge", "Props");
+        prefab.thumbnail = Some("art/a.png".into());
+        studio.prefab_drafts.hold(PATH, prefab.clone(), true);
+        let mut window = Window::new(
+            |ui, _, studio, state| draw_tab(ui, studio, state, PATH),
+            egui::vec2(600.0, 900.0),
+        );
+        window.wait(&mut studio, 2);
+        for (steps, shown) in [(1, "Badge"), (2, "Props"), (3, "art/a.png")] {
+            window.replace_text(&mut studio, shown, "g");
+            for key in ["a", "t", "e"] {
+                window.type_text(&mut studio, key);
+            }
+            let history = studio.prefab_drafts.get(PATH).unwrap().history();
+            assert_eq!(history, (steps, 0), "{shown}");
+        }
+        let typed = value(&studio, PATH);
+        assert_eq!(
+            (typed.display_name.as_str(), typed.category.as_str()),
+            ("gate", "gate")
+        );
+        assert_eq!(typed.thumbnail.as_deref(), Some("gate"));
+        for _ in 0..3 {
+            studio.edit_prefab(PATH, PrefabOp::Undo, None).unwrap();
+        }
+        assert_eq!(value(&studio, PATH), prefab);
     }
 
     #[test]

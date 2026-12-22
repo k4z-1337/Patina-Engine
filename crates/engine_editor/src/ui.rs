@@ -372,6 +372,7 @@ fn draw_studio_ui_frame(
         ui_state.drawn_surface = Some("digest");
         ui_state.visible_panels.push("digest");
         draw_reconnect_digest_game_frame_preview(root_ui, studio, ui_state, viewport_tex_id);
+        end_gestures_off_screen(&ctx, studio, ui_state);
         return;
     }
 
@@ -539,6 +540,7 @@ fn draw_studio_ui_frame(
             draw_command_palette(&ctx, studio, ui_state);
         }
         draw_active_modal(&ctx, studio, ui_state);
+        end_gestures_off_screen(&ctx, studio, ui_state);
         return;
     }
 
@@ -1231,18 +1233,13 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 studio.execute_command_action(CommandAction::ToggleFocusView);
                 ui.close();
             }
-            let mut view_3d = studio.view_3d_active();
-            if ui
-                .add_enabled_ui(
-                    engine_scene::viewport::gizmo3d::document_space(&studio.doc)
-                        != engine_scene::document::Space::ThreeD,
-                    |ui| ui.checkbox(&mut view_3d, "3D Gizmo Viewport"),
-                )
-                .inner
-                .changed()
-            {
-                studio.execute_command_action(CommandAction::ToggleView3d);
-                ui.close();
+            let space = document_space(&studio.doc);
+            if space == Space::TwoD {
+                let mut view_3d = studio.view_3d_active();
+                if ui.checkbox(&mut view_3d, "3D Gizmo Viewport").changed() {
+                    studio.execute_command_action(CommandAction::ToggleView3d);
+                    ui.close();
+                }
             }
             if ui
                 .add_enabled(!cold_welcome, egui::Button::new("3D Renderer (M7)…"))
@@ -1263,23 +1260,25 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 studio.execute_command_action(CommandAction::ToggleGizmoSpace);
                 ui.close();
             }
-            let current = studio.controls();
-            let mut toggle = |label: &str, mut enabled: bool| {
-                ui.checkbox(&mut enabled, label)
-                    .changed()
-                    .then_some(enabled)
-            };
-            let gizmos = engine_scene::viewport::studio::StudioPatch {
-                lighting_gizmos: toggle("Lighting gizmos", current.lighting_gizmos),
-                physics_gizmos: toggle("Physics gizmos", current.physics_gizmos),
-                rig_gizmos: toggle("Rig gizmos", current.rig_gizmos),
-                spline_gizmos: toggle("Spline gizmos", current.spline_gizmos),
-                ..Default::default()
-            };
-            if !gizmos.is_empty() {
-                studio.set_workspace(gizmos);
+            // These draw over the 2D view only.
+            if space == Space::TwoD {
+                let current = studio.controls();
+                let mut toggle = |label: &str, mut enabled: bool| {
+                    ui.checkbox(&mut enabled, label)
+                        .changed()
+                        .then_some(enabled)
+                };
+                let gizmos = engine_scene::viewport::studio::StudioPatch {
+                    lighting_gizmos: toggle("Lighting gizmos", current.lighting_gizmos),
+                    physics_gizmos: toggle("Physics gizmos", current.physics_gizmos),
+                    rig_gizmos: toggle("Rig gizmos", current.rig_gizmos),
+                    spline_gizmos: toggle("Spline gizmos", current.spline_gizmos),
+                    ..Default::default()
+                };
+                if !gizmos.is_empty() {
+                    studio.set_workspace(gizmos);
+                }
             }
-            let space = document_space(&studio.doc);
             for (label, mut visible, action) in [
                 (
                     if space == Space::ThreeD {
@@ -2135,11 +2134,16 @@ fn draw_prefab_browser(
                             } else {
                                 studio.place_prefab_at(&pid, studio.camera_center())
                             };
-                            if let Ok(new_id) = placed {
-                                studio.selected_entity = Some(new_id);
-                                studio.execute_command_action(CommandAction::SelectTool(
-                                    StudioTool::Move,
-                                ));
+                            match placed {
+                                Ok(new_id) => {
+                                    studio.selected_entity = Some(new_id);
+                                    studio.execute_command_action(CommandAction::SelectTool(
+                                        StudioTool::Move,
+                                    ));
+                                }
+                                Err(error) => {
+                                    studio.last_error_banner = Some(error.to_string());
+                                }
                             }
                         }
                     });
@@ -2251,8 +2255,12 @@ fn draw_add_component_3d(
             if resolved.contains_key(desc.stable_id) || desc.check_add(Space::ThreeD).is_err() {
                 continue;
             }
-            // Setting one field to its default adds the component, as over MCP.
-            let Some(field) = desc.fields_in(Space::ThreeD).next() else {
+            // Setting one field to its default adds the component, as over MCP. A creation-only
+            // field cannot be set on an object that exists.
+            let Some(field) = desc
+                .fields_in(Space::ThreeD)
+                .find(|f| desc.creation_only(Space::ThreeD, f.name, None).is_none())
+            else {
                 continue;
             };
             if ui.button(desc.display_name).clicked() {
@@ -2911,9 +2919,10 @@ fn unused_in(
         })
 }
 
-/// After a frame's input: a gesture refused for reaching what another actor changed during it
-/// says so once, and typing whose field lost focus ends. (A pointer gesture ends when the
-/// pointer is released.)
+/// After a frame's input, before egui ends the pass: a gesture refused for reaching what another
+/// actor changed during it says so once, and typing ends when its field lost focus or was not
+/// drawn. egui drops the focus of a field that is gone only once the pass is over, and asks for
+/// no other frame. (A pointer gesture ends when the pointer is released.)
 pub(crate) fn settle_gestures(
     ctx: &egui::Context,
     studio: &mut StudioState,
@@ -2925,7 +2934,8 @@ pub(crate) fn settle_gestures(
         studio.log(LogLevel::Warn, msg);
     }
     if let Some((id, gesture)) = ui_state.focus_group
-        && !ctx.memory(|m| m.has_focus(id))
+        && !(ctx.memory(|m| m.has_focus(id))
+            && ctx.viewport(|v| v.this_pass.used_ids.contains_key(&id)))
     {
         ui_state.focus_group = None;
         studio.undo.end_gesture(gesture);
@@ -2940,9 +2950,24 @@ pub(crate) fn settle_gestures(
     }
 }
 
+/// Ends every gesture in a frame that draws neither the map nor the Inspector: the control it was
+/// made with is not there to go on with it or to end it.
+fn end_gestures_off_screen(
+    ctx: &egui::Context,
+    studio: &mut StudioState,
+    ui_state: &mut StudioUiInteraction,
+) {
+    // First, so that a refusal not shown yet still is.
+    settle_gestures(ctx, studio, ui_state);
+    crate::gizmo3d_ui::finish_gizmo_drag_3d(studio, ui_state);
+    if let Some(gesture) = ui_state.active_pointer_group.take() {
+        studio.undo.end_gesture(gesture);
+    }
+}
+
 impl StudioUiInteraction {
     /// The gesture of typing into field `id`, the same while it keeps focus.
-    fn typing_group(&mut self, id: Id, alloc: &mut dyn FnMut() -> u64) -> u64 {
+    pub(crate) fn typing_group(&mut self, id: Id, alloc: &mut dyn FnMut() -> u64) -> u64 {
         match self.focus_group {
             Some((field, group)) if field == id => group,
             _ => {
@@ -3093,29 +3118,37 @@ fn text_field(
 /// The decimals a slider's rail sets.
 const SLIDER_DECIMALS: usize = 2;
 
-/// The decimals a number box shows, and the largest change its rounding makes.
+/// The decimals a number box shows, unless its options say otherwise.
 const NUMBER_DECIMALS: usize = 4;
-const NUMBER_ROUNDING: f64 = 0.000_051;
 
-/// A number box, with the options `set` adds, that keeps what is typed as it is. Leaving a box
-/// parses its text again, so a change no larger than the text's rounding is no edit.
-fn number_box(
+/// A number box, with the options `set` adds, that changes `value` only by typing, a drag or a
+/// step. egui also reads a box's text again as focus leaves it. That text is rounded and is held
+/// to the range, and what was typed is stored by then, so that reading is dropped.
+pub(crate) fn number_box<N: egui::emath::Numeric>(
     ui: &mut Ui,
-    value: &mut f64,
+    value: &mut N,
     set: impl for<'a> FnOnce(egui::DragValue<'a>) -> egui::DragValue<'a>,
 ) -> egui::Response {
     let was = *value;
-    let number = ui.add(set(egui::DragValue::new(value)).max_decimals(NUMBER_DECIMALS));
-    if number.lost_focus() && (*value - was).abs() <= NUMBER_ROUNDING {
+    // Whether the box is typed in this frame, found as `DragValue` finds it: Tab takes the focus
+    // here, while Enter takes it only after the frame's typing is read.
+    let id = ui.next_auto_id();
+    let typing = ui.is_enabled()
+        && ui.memory_mut(|m| {
+            m.interested_in_focus(id, ui.layer_id());
+            m.has_focus(id)
+        });
+    let number = ui.add(set(
+        egui::DragValue::new(value).max_decimals(NUMBER_DECIMALS)
+    ));
+    if number.lost_focus() && !typing {
         *value = was;
     }
     number
 }
 
-/// The decimals the rotation and direction fields show. Leaving one parses its text again, so a
-/// smaller change then is that rounding and not an edit.
+/// The decimals the rotation and direction fields show.
 const TURN_DECIMALS: usize = 3;
-const TURN_ROUNDING: f64 = 0.000_51;
 
 /// A rotation as yaw, pitch and roll in degrees above its stored `[x, y, z, w]`, which is what
 /// an edit writes ([`engine_scene::rotation::EulerDraft`], and over MCP
@@ -3145,15 +3178,12 @@ fn rotation_fields(
             .zip(shown)
             .zip(["Yaw: ", "Pitch: ", "Roll: "])
         {
-            let drag = egui::DragValue::new(angle)
-                .prefix(name)
-                .suffix("°")
-                .max_decimals(TURN_DECIMALS)
-                .speed(field.step.unwrap_or(1.0));
-            let number = ui.add(drag);
-            if number.lost_focus() && (*angle - was).abs() <= TURN_ROUNDING {
-                *angle = was;
-            }
+            number_box(ui, angle, |drag| {
+                drag.prefix(name)
+                    .suffix("°")
+                    .max_decimals(TURN_DECIMALS)
+                    .speed(field.step.unwrap_or(1.0))
+            });
             edited |= *angle != was;
         }
     });
@@ -3196,16 +3226,15 @@ fn direction_fields(
     ui.horizontal(|ui| {
         for (axis, name) in ["X: ", "Y: ", "Z: "].into_iter().enumerate() {
             let mut value = stored[axis];
-            let drag = egui::DragValue::new(&mut value)
-                .prefix(name)
-                .max_decimals(TURN_DECIMALS)
-                .speed(field.step.unwrap_or(0.05));
-            let number = ui.add(drag);
+            let number = number_box(ui, &mut value, |drag| {
+                drag.prefix(name)
+                    .max_decimals(TURN_DECIMALS)
+                    .speed(field.step.unwrap_or(0.05))
+            });
             if number.drag_started() {
                 ui.ctx().data_mut(|d| d.insert_temp(id, stored));
             }
-            let rounded = number.lost_focus() && (value - stored[axis]).abs() <= TURN_ROUNDING;
-            if value == stored[axis] || rounded || !value.is_finite() {
+            if value == stored[axis] || !value.is_finite() {
                 continue;
             }
             // A drag scales the other two from where it began, so one that passes 1 and comes
@@ -3557,7 +3586,8 @@ pub(crate) fn render_field_widget(
                 } else {
                     let mut updated_map = obj.clone();
                     let mut any_changed = false;
-                    // The text field typed in, if any: typing is a gesture while it has focus.
+                    // The text or number box typed in, if any: typing is a gesture while it has
+                    // focus.
                     let mut typed = None;
                     for (k, v) in obj {
                         ui.horizontal(|ui| {
@@ -3573,21 +3603,19 @@ pub(crate) fn render_field_widget(
                                 Value::Number(num) => {
                                     if let Some(iv) = num.as_i64() {
                                         let mut cur_i = iv;
-                                        if ui.add(egui::DragValue::new(&mut cur_i)).changed()
-                                            && cur_i != iv
-                                        {
+                                        let r = number_box(ui, &mut cur_i, |drag| drag);
+                                        if r.changed() && cur_i != iv {
                                             updated_map.insert(k.clone(), json!(cur_i));
                                             any_changed = true;
+                                            typed = r.has_focus().then_some(r.id);
                                         }
                                     } else if let Some(fv) = num.as_f64() {
                                         let mut cur_f = fv;
-                                        if ui
-                                            .add(egui::DragValue::new(&mut cur_f).speed(0.1))
-                                            .changed()
-                                            && (cur_f - fv).abs() > 1e-6
-                                        {
+                                        let r = number_box(ui, &mut cur_f, |drag| drag.speed(0.1));
+                                        if r.changed() && (cur_f - fv).abs() > 1e-6 {
                                             updated_map.insert(k.clone(), json!(cur_f));
                                             any_changed = true;
+                                            typed = r.has_focus().then_some(r.id);
                                         }
                                     }
                                 }
@@ -4267,7 +4295,9 @@ fn handle_viewport_authoring_pointer(
 
     if shift_held && response.clicked_by(egui::PointerButton::Primary) {
         let pid = studio.selected_prefab_id.clone();
-        let _ = studio.place_prefab_at(&pid, world_pos);
+        if let Err(error) = studio.place_prefab_at(&pid, world_pos) {
+            studio.last_error_banner = Some(error.to_string());
+        }
         return;
     }
 
@@ -11020,9 +11050,8 @@ mod inspector_gesture_tests {
         let fields: &'static [FieldSpec] = studio.registry.get(NAME.0).unwrap().fields;
         let field = fields.iter().find(|f| f.name == NAME.1).unwrap();
         let current = name(studio, id);
-        let mut edited = None;
         let mut out = ctx.run_ui(input, |ui| {
-            edited = render_field_widget(
+            let edited = render_field_widget(
                 ui,
                 id,
                 NAME.0,
@@ -11031,12 +11060,12 @@ mod inspector_gesture_tests {
                 ui_state,
                 &mut || studio.start_gesture(),
             );
+            if let Some((value, group)) = edited {
+                let _ = studio.set_entity_property(id, NAME.0, NAME.1, value, group);
+            }
+            settle_gestures(ctx, studio, ui_state);
         });
         out.textures_delta.clear();
-        if let Some((value, group)) = edited {
-            let _ = studio.set_entity_property(id, NAME.0, NAME.1, value, group);
-        }
-        settle_gestures(ctx, studio, ui_state);
     }
 
     fn name(studio: &StudioState, id: SceneEntityId) -> String {
@@ -11221,5 +11250,83 @@ mod inspector_gesture_tests {
             ),
             "{refused:?}"
         );
+    }
+
+    /// A field that is gone from the frame, with the component an agent removed say, is no longer
+    /// typed in, though egui drops its focus only after that frame and asks for no other.
+    #[test]
+    fn typing_ends_in_the_first_frame_without_its_field() {
+        let ctx = egui::Context::default();
+        let mut studio = StudioState::new_with_sample();
+        let id = studio
+            .place_prefab_at("npc.villager", Vec2::new(-192.0, 64.0))
+            .unwrap();
+        let mut ui_state = StudioUiInteraction::default();
+        let mut time = 0.0;
+        for events in [
+            Vec::new(),
+            click(egui::pos2(300.0, 10.0)),
+            typed("x"),
+            // Still in the field, typing nothing.
+            Vec::new(),
+        ] {
+            frame(&ctx, &mut studio, &mut ui_state, id, events, &mut time);
+        }
+        let (field, _) = ui_state.focus_group.expect("typing");
+        assert!(studio.undo.has_live_gesture());
+
+        let input = egui::RawInput {
+            time: Some(time + 0.1),
+            ..Default::default()
+        };
+        let mut still_focused = false;
+        let mut out = ctx.run_ui(input, |_| {
+            still_focused |= ctx.memory(|m| m.has_focus(field));
+            settle_gestures(&ctx, &mut studio, &mut ui_state);
+        });
+        out.textures_delta.clear();
+        assert!(still_focused, "egui reports the focus until the pass ends");
+        assert_eq!(ui_state.focus_group, None);
+        assert!(!studio.undo.has_live_gesture());
+    }
+
+    /// The Start Screen and the digest preview draw no map and no Inspector, so typing and drags
+    /// end there. A gesture left live would refuse agents for as long as either is shown.
+    #[test]
+    fn a_frame_without_the_workspace_ends_typing_and_drags() {
+        let none = egui::TextureId::default();
+        for (digest, typing) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("digest {digest}, typing {typing}");
+            let ctx = egui::Context::default();
+            crate::theme::install_studio_fonts(&ctx);
+            let mut studio = StudioState::new_with_sample();
+            if digest {
+                studio.apply_digest_banner_preview_showcase();
+                assert!(studio.digest_banner_preview, "{case}");
+            } else {
+                studio.open_modal(StudioModal::StartScreen);
+            }
+            let mut ui_state = StudioUiInteraction::new();
+            let gesture = studio.start_gesture();
+            if typing {
+                ui_state.focus_group = Some((Id::unique("an Inspector field"), gesture));
+            } else {
+                ui_state.active_pointer_group = Some(gesture);
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                draw_studio_ui(ui, &mut studio, &mut ui_state, none, none, 0.0);
+            });
+            out.textures_delta.clear();
+            assert!(!studio.undo.has_live_gesture(), "{case}");
+            assert_eq!(ui_state.focus_group, None, "{case}");
+            assert_eq!(ui_state.active_pointer_group, None, "{case}");
+        }
     }
 }

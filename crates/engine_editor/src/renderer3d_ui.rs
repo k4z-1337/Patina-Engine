@@ -1011,24 +1011,6 @@ fn draw_runtime_status_card(ui: &mut Ui, studio: &StudioState, cur: &Renderer3dS
         });
 }
 
-/// Decimals displayed by `number_box_f64` and maximum rounding delta produced when leaving an
-/// unedited focused box (`0.5 * 10^-4`), matching `number_box` in Studio's Inspector (`ui.rs`).
-const NUMBER_DECIMALS: usize = 4;
-const NUMBER_ROUNDING: f64 = 0.000_051;
-
-fn number_box_f64(
-    ui: &mut Ui,
-    value: &mut f64,
-    set: impl for<'a> FnOnce(egui::DragValue<'a>) -> egui::DragValue<'a>,
-) -> egui::Response {
-    let was = *value;
-    let number = ui.add(set(egui::DragValue::new(value)).max_decimals(NUMBER_DECIMALS));
-    if number.lost_focus() && (*value - was).abs() <= NUMBER_ROUNDING {
-        *value = was;
-    }
-    number
-}
-
 #[allow(clippy::too_many_arguments)]
 fn slider_f64(
     ui: &mut Ui,
@@ -1061,7 +1043,7 @@ fn slider_f64(
                 if rail.changed() {
                     val = val.clamp(lo, hi);
                 }
-                let number = number_box_f64(ui, &mut val, |drag| {
+                let number = crate::ui::number_box(ui, &mut val, |drag| {
                     let mut d = drag
                         .range(lo..=hi)
                         .clamp_existing_to_range(false)

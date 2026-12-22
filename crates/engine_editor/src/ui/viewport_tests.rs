@@ -1417,3 +1417,82 @@ fn the_inspector_edits_a_rotation_in_degrees() {
     window.click(&mut studio, "Set to no turn");
     assert_eq!(heading(&studio), [0.0, 0.0, 0.0, 1.0]);
 }
+
+/// Typing a number inside a JSON field is one step to undo, and leaving one untouched is none.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_number_in_a_json_field_is_typed_as_one_undo_step() {
+    static FIELDS: &[FieldSpec] = &[FieldSpec {
+        name: "notes",
+        label: "Notes",
+        kind: FieldKind::Json,
+        default_value: || json!({}),
+        ..FieldSpec::BASE
+    }];
+    let mut studio = StudioState::new_with_sample();
+    studio.new_blank_scene("Notes", 32);
+    studio.registry.register(engine_scene::ComponentDescriptor {
+        stable_id: "game.notes",
+        display_name: "Notes card",
+        category: "Game",
+        fields: FIELDS,
+        default_json: || json!({"notes": {}}),
+        apply_to_entity: |_, _, _| Ok(()),
+        ..engine_scene::ComponentDescriptor::BASE
+    });
+    let id = studio.selected_entity.unwrap();
+    // Only this component, so that its numbers are the only ones.
+    let record = studio.doc.entities.get_mut(&id).unwrap();
+    record.prefab = None;
+    record.components.clear();
+    // A box shows neither the weight nor the serial exactly.
+    let start = json!({"notes":
+        {"count": 71, "serial": 9_007_199_254_740_993_i64, "weight": 4321.0987}});
+    record.components.insert("game.notes".into(), start);
+    let mut window = Window::new(
+        |ui, ctx, studio, state| {
+            draw_inspector_panel(ui, studio, state, egui::TextureId::default());
+            // As the whole window does: gestures end with the focus or the button.
+            settle_gestures(ctx, studio, state);
+            if ui.input(|i| !i.pointer.any_down())
+                && let Some(gesture) = state.active_pointer_group.take()
+            {
+                studio.undo.end_gesture(gesture);
+            }
+        },
+        vec2(420., 2400.),
+    );
+    window.wait(&mut studio, 3);
+    let (before, entries) = (studio.doc.clone(), studio.undo.undo_len());
+
+    for shown in ["4321", "900719925474099"] {
+        let number = window
+            .rect_where(shown, |_, v, _| v.is_some_and(|v| v.starts_with(shown)))
+            .center();
+        window.click_at(&mut studio, number, PointerButton::Primary);
+        window.key(&mut studio, Key::Enter, Modifiers::NONE);
+        window.wait(&mut studio, 2);
+        assert_eq!(studio.doc, before, "leaving a box writes nothing: {shown}");
+    }
+    assert_eq!(studio.undo.undo_len(), entries);
+
+    let count = window
+        .rect_where("count", |_, v, _| v == Some("71"))
+        .center();
+    window.click_at(&mut studio, count, PointerButton::Primary);
+    window.key(&mut studio, Key::A, Modifiers::COMMAND);
+    for key in ["5", "2", "8"] {
+        window.type_text(&mut studio, key);
+    }
+    window.key(&mut studio, Key::Enter, Modifiers::NONE);
+    window.wait(&mut studio, 2);
+    let notes = &studio.doc.entities[&id].components["game.notes"]["notes"];
+    assert_eq!(notes["count"], json!(528));
+    assert_eq!(
+        studio.undo.undo_len(),
+        entries + 1,
+        "one entry for the typing"
+    );
+    assert!(studio.undo().unwrap().is_some());
+    assert_eq!(studio.doc, before);
+}

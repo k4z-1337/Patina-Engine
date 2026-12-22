@@ -876,12 +876,12 @@ fn draw_scene_entities_3d(
         if is_primary || marker {
             let top_world = t.position_m + DVec3::Y * (half_ext.y * 0.5 + 0.35);
             if let Ok(Some(top_sc)) = displayed.world_to_screen(top_world) {
-                let own_name = rec
-                    .components
+                // Its own, or the one its prefab gives.
+                let name = components
                     .get("engine.name")
                     .and_then(|name| name["value"].as_str())
                     .filter(|name| !name.is_empty());
-                let label = own_name.or(rec.prefab.as_deref()).map_or_else(
+                let label = name.or(rec.prefab.as_deref()).map_or_else(
                     || format!("Entity #{}", id.0),
                     |name| format!("{name} · #{}", id.0),
                 );
