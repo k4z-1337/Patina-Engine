@@ -467,12 +467,11 @@ pub(crate) fn space_refused(refused: &engine_scene::document::SpaceRefusal) -> V
     error
 }
 /// The tools that place, read or run only what a 2D map holds: tiles, sprites, paths, 2D
-/// animation, brains, the game camera and Play. On a 3D map each is refused as Play and export are.
+/// animation, brains and menus. On a 3D map each is refused as export is.
 const FOR_2D_MAPS: &[&str] = &[
     "ai_simulate",
     "animator_sample",
     "destruction",
-    "game_frame",
     "nav_path",
     "net_preset",
     "playtest_bot_run",
@@ -1445,19 +1444,19 @@ impl Session {
                 FOR_2D_MAPS
                     .iter()
                     .copied()
-                    .chain(["debug_session", "scene_export", "scene_export_web"])
+                    .chain(["scene_export", "scene_export_web"])
                     .collect::<Vec<_>>()
             );
             // Parts of tools that otherwise work on the map.
             out["calls"] = json!([
                 "debug_pins op create",
+                "debug_session hz other than 60, op hit, movement, speed, capture position, step and step_until entity, condition.kind enter_region and event",
                 "scene_validate routes, journey, budget",
                 "transaction_apply ops tile.paint, tile.fill, terrain.paint, sprite.place, tilemap.place, layer.tileset.set",
                 "viewport ops viewport.set_projection",
                 "viewport ops viewport.studio controls.context tiles, controls.drawer tile_palette, controls.tool brush, eraser, fill, controls.view_3d false",
-                "viewport ops viewport.studio controls.playing",
                 "viewport pick",
-                "viewport play",
+                "viewport play movement, interact",
             ]);
             out
         })

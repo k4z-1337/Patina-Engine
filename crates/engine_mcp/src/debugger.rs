@@ -46,7 +46,7 @@ use engine_physics_rapier2d::{
 use engine_scene::destruction::Destructible;
 use engine_scene::{
     ComponentRegistry, LdtkEntityMeta, PrefabRegistry, PreviewSession, SceneDocument,
-    SceneEntityId, SceneLayerKind, TILE_CHUNK_SIDE, starter::PlayerSpawn,
+    SceneEntityId, SceneLayerKind, TILE_CHUNK_SIDE, document::Space, starter::PlayerSpawn,
 };
 use glam::{UVec2, Vec2};
 use serde::{Deserialize, Serialize};
@@ -54,6 +54,9 @@ use serde_json::{Value, json};
 
 use crate::schema::{Access, Tool};
 use crate::session::{ToolResult, arguments, decimal, failure};
+
+mod session_3d;
+use session_3d::Session3d;
 
 const MAX_RECORDED_TICKS: usize = 18_000;
 const MAX_STEP_TICKS: u64 = 600;
@@ -184,6 +187,8 @@ impl IsolatedSim {
         hz: u32,
         root: Option<&Path>,
     ) -> Result<Self, String> {
+        // A 3D map runs in a `Session3d`. This is also what a pin replays in, and pins are 2D.
+        doc.require_2d().map_err(|e| e.to_string())?;
         let preview = PreviewSession::start(doc, registry, prefabs).map_err(|e| e.to_string())?;
         Self::with_preview(preview, doc, registry, prefabs, hz, root)
     }
@@ -399,7 +404,13 @@ impl IsolatedSim {
         PlayerSpawn::default().move_speed * ts
     }
 
+    /// Runs one tick. One that fails leaves [`Self::tick`] as it was, though the world may have
+    /// begun to change: [`ActiveDebugSession::step_one`] then builds it again.
     fn apply_step(&mut self, input: &DebugStepInput) -> Result<(), String> {
+        let tick = self
+            .tick
+            .checked_add(1)
+            .ok_or_else(|| "the session's tick counter is full".to_owned())?;
         let dt = 1.0f32 / self.hz as f32;
         let movement = Vec2::from_array(input.movement);
         if !movement.is_finite() || !input.speed.is_finite() || input.speed < 0.0 {
@@ -416,7 +427,6 @@ impl IsolatedSim {
             movement
         };
         if let Some(hit) = &input.hit {
-            let tick = self.tick.saturating_add(1);
             let events = self
                 .preview
                 .app
@@ -435,7 +445,6 @@ impl IsolatedSim {
                 self.push_destruction_event(tick, &event);
             }
         }
-        self.tick = self.tick.saturating_add(1);
         let target_id = input
             .entity
             .map(SceneEntityId)
@@ -484,7 +493,7 @@ impl IsolatedSim {
             let blocked_y = moved.contacts[1].is_some();
             if blocked_x || blocked_y {
                 self.push_event(json!({
-                    "tick": self.tick,
+                    "tick": tick,
                     "kind": "collision_blocked",
                     "entity": scene_id.0.to_string(),
                     "blocked_x": blocked_x,
@@ -504,7 +513,7 @@ impl IsolatedSim {
                 .unwrap_or_default();
             for contact in contacts {
                 self.push_event(json!({
-                    "tick": self.tick,
+                    "tick": tick,
                     "kind": "dynamic_contact",
                     "entered": contact.entered,
                     "first": contact.pair.first,
@@ -514,11 +523,11 @@ impl IsolatedSim {
             step_destruction(&mut self.preview.app.world, &mut self.preview.app.resources);
             if let Some(out) = self.preview.app.resources.remove::<DestructionEvents>() {
                 for event in &out.events {
-                    self.push_destruction_event(self.tick, event);
+                    self.push_destruction_event(tick, event);
                 }
                 if let Some(i) = out.issue {
                     self.push_event(json!({
-                        "tick": self.tick,
+                        "tick": tick,
                         "kind": "destruction_issue",
                         "code": i.code,
                         "path": i.path,
@@ -536,6 +545,7 @@ impl IsolatedSim {
             &mut self.preview.app.world,
             &mut self.preview.app.resources,
         );
+        self.tick = tick;
         Ok(())
     }
 
@@ -635,10 +645,10 @@ impl IsolatedSim {
     }
 
     fn entity_summary(&self) -> Vec<Value> {
-        self.preview
-            .map
-            .scene_to_ecs
-            .iter()
+        // By ID, so that two reads of one moment are the same.
+        let by_id: BTreeMap<_, _> = self.preview.map.scene_to_ecs.iter().collect();
+        by_id
+            .into_iter()
             .filter_map(|(id, &e)| {
                 let pos = self.preview.world().get::<&Transform>(e).ok()?.xy();
                 Some(json!({
@@ -1027,6 +1037,8 @@ fn render_debug_preview(doc: &SceneDocument, sim: Option<&IsolatedSim>, focus: V
 #[derive(Default)]
 pub struct DebuggerState {
     active: Option<ActiveDebugSession>,
+    /// The session of a 3D map. Starting either ends the other.
+    active_3d: Option<Session3d>,
 }
 
 struct ActiveDebugSession {
@@ -1036,6 +1048,17 @@ struct ActiveDebugSession {
     frozen: bool,
     recorded: Vec<RecordedStep>,
     writer: Option<JournalWriter<File>>,
+}
+
+fn now() -> std::time::Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+fn session_id(project_root: &Path, now: std::time::Duration) -> String {
+    let prefix = studio_project_prefix(project_root);
+    format!("{prefix}{}-{}", now.as_nanos(), std::process::id())
 }
 
 impl ActiveDebugSession {
@@ -1048,11 +1071,8 @@ impl ActiveDebugSession {
         frozen: bool,
     ) -> Result<Self, String> {
         let hz = sim.hz;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        let prefix = studio_project_prefix(project_root);
-        let session_id = format!("{prefix}{}-{}", now.as_nanos(), std::process::id());
+        let now = now();
+        let session_id = session_id(project_root, now);
         let session_dir = data_root.join("debug-sessions").join(&session_id);
         let header = SessionHeader {
             schema_version: 1,
@@ -1084,25 +1104,53 @@ impl ActiveDebugSession {
     }
 
     fn step_one(&mut self, input: DebugStepInput) -> Result<String, String> {
-        // Stepping forward from a scrubbed earlier tick truncates the future branch cleanly
-        // and starts a fresh rolling branch (journal writer cannot rewind on disk).
         let current_len = usize::try_from(self.sim.tick).unwrap_or(self.recorded.len());
-        if current_len < self.recorded.len() {
-            self.recorded.truncate(current_len);
-            self.writer = None;
-        }
-        if self.recorded.len() >= MAX_RECORDED_TICKS {
+        if current_len >= MAX_RECORDED_TICKS {
             return Err(format!(
                 "debug session reached rolling limit of {MAX_RECORDED_TICKS} ticks"
             ));
         }
-        self.sim.apply_step(&input)?;
-        let digest = self.sim.state_digest()?;
+        let stepped = self
+            .sim
+            .apply_step(&input)
+            .and_then(|()| self.sim.state_digest());
+        let digest = match stepped {
+            Ok(digest) => digest,
+            Err(e) => {
+                // The tick may have failed halfway, so the world is made again from the ticks
+                // that ran.
+                let failed = json!(self.sim.tick.saturating_add(1));
+                let mut events = std::mem::take(&mut self.sim.events);
+                events.retain(|event| event["tick"] != failed);
+                let (sim, _) = self.replayed(current_len).map_err(|why| {
+                    format!("{e}. The session could not go back either ({why}): start a new one")
+                })?;
+                self.sim = sim;
+                self.sim.events = events;
+                return Err(e);
+            }
+        };
+        // Stepping forward from a scrubbed earlier tick truncates the future branch cleanly
+        // and starts a fresh rolling branch (journal writer cannot rewind on disk).
+        if current_len < self.recorded.len() {
+            self.recorded.truncate(current_len);
+            self.writer = None;
+        }
         if let Some(writer) = &mut self.writer {
-            let input_val = serde_json::to_value(&input).map_err(|e| e.to_string())?;
-            writer.record(self.sim.tick, &input_val, &[], || {
-                Ok(self.sim.canonical_state_value())
-            })?;
+            let written = serde_json::to_value(&input)
+                .map_err(|e| e.to_string())
+                .and_then(|input| {
+                    writer.record(self.sim.tick, &input, &[], || {
+                        Ok(self.sim.canonical_state_value())
+                    })
+                });
+            // The tick stands. A journal with a gap would not replay, so it ends here.
+            if let Err(e) = written {
+                self.writer = None;
+                self.sim.push_event(json!({
+                    "tick": self.sim.tick, "kind": "journal_stopped", "reason": e,
+                }));
+            }
         }
         self.recorded.push(RecordedStep {
             input,
@@ -1118,6 +1166,16 @@ impl ActiveDebugSession {
                 "tick {target_tick} exceeds recorded range 0..={max_tick}"
             ));
         }
+        let limit = usize::try_from(target_tick).map_err(|_| "tick out of range".to_owned())?;
+        let (fresh, digest) = self.replayed(limit)?;
+        self.sim = fresh;
+        self.frozen = true;
+        Ok(digest)
+    }
+
+    /// The simulation again after its first `ticks` recorded steps, each checked against its
+    /// recorded digest, and the digest there.
+    fn replayed(&self, ticks: usize) -> Result<(IsolatedSim, String), String> {
         let mut fresh = IsolatedSim::new(
             &self.sim.doc,
             &self.sim.registry,
@@ -1125,8 +1183,7 @@ impl ActiveDebugSession {
             self.sim.hz,
             self.sim.root.as_deref(),
         )?;
-        let limit = usize::try_from(target_tick).map_err(|_| "tick out of range".to_owned())?;
-        for step in &self.recorded[..limit] {
+        for step in self.recorded.iter().take(ticks) {
             fresh.apply_step(&step.input)?;
             let actual = fresh.state_digest()?;
             if actual != step.digest {
@@ -1137,9 +1194,7 @@ impl ActiveDebugSession {
             }
         }
         let digest = fresh.state_digest()?;
-        self.sim = fresh;
-        self.frozen = true;
-        Ok(digest)
+        Ok((fresh, digest))
     }
 }
 
@@ -1175,8 +1230,74 @@ struct StepCondition {
     tick: Option<u64>,
 }
 
+impl StepCondition {
+    /// Refuses, before a tick runs, a condition that names no known kind or lacks what its kind
+    /// needs.
+    fn check(&self) -> Result<(), Value> {
+        let (missing, message, path, hint) = match self.kind.as_str() {
+            "tick" => (
+                self.tick.is_none(),
+                "tick requires condition.tick",
+                "condition.tick",
+                "Supply the tick to stop at.",
+            ),
+            "enter_region" if self.entity.is_none() => (
+                true,
+                "enter_region requires condition.entity",
+                "condition.entity",
+                "Supply a decimal entity ID.",
+            ),
+            "enter_region" => (
+                self.min.is_none() || self.max.is_none(),
+                "enter_region requires condition.min and condition.max",
+                "condition",
+                "Provide [x, y] min and max bounds.",
+            ),
+            "field_change" if self.entity.is_none() => (
+                true,
+                "field_change requires condition.entity",
+                "condition.entity",
+                "Supply a decimal entity ID.",
+            ),
+            "field_change" if self.component.is_none() => (
+                true,
+                "field_change requires condition.component",
+                "condition.component",
+                "Supply a registered component ID.",
+            ),
+            "field_change" => (
+                self.field.is_none(),
+                "field_change requires condition.field",
+                "condition.field",
+                "Supply a component field key.",
+            ),
+            "event" => return Ok(()),
+            other => {
+                return Err(debug_err(
+                    "invalid_arguments",
+                    format!("unknown condition kind `{other}`"),
+                    "condition.kind",
+                    "Use enter_region, field_change, event, or tick.",
+                ));
+            }
+        };
+        if missing {
+            return Err(debug_err("invalid_arguments", message, path, hint));
+        }
+        Ok(())
+    }
+}
+
 fn debug_err(code: &str, msg: impl ToString, path: &str, hint: &str) -> Value {
     failure(code, msg, path, hint)
+}
+
+/// `error` of a call that runs ticks, with the tick the session stands at and how many ran.
+fn progress(mut error: Value, tick: u64, ran: u64) -> Value {
+    error["tick"] = json!(tick);
+    error["ticks_run"] = json!(ran);
+    error["mutated"] = json!(ran > 0);
+    error
 }
 
 /// `debug_session` start refused because Play refuses the scene (`PreviewSession::start`),
@@ -1244,6 +1365,19 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
         ..
     } = *ctx;
     let a: SessionArgs = arguments(args)?;
+    let starts = a.op == "start";
+    if starts && doc.space().is_ok_and(|space| space == Space::ThreeD) {
+        let (session, reply) = Session3d::start(ctx, &a)?;
+        state.active = None;
+        state.active_3d = Some(session);
+        return Ok(reply);
+    }
+    if !starts
+        && a.op != "stop"
+        && let Some(session) = &mut state.active_3d
+    {
+        return session.call(ctx, &a);
+    }
     match a.op.as_str() {
         "start" => {
             let hz = a.hz.unwrap_or(20);
@@ -1291,10 +1425,12 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 "scene_revision": scene_revision.to_string(),
             });
             state.active = Some(active);
+            state.active_3d = None;
             Ok(resp)
         }
         "stop" => {
-            let stopped = state.active.take().map(|s| s.session_id);
+            let flat = state.active.take().map(|s| s.session_id);
+            let stopped = flat.or(state.active_3d.take().map(|s| s.session_id));
             Ok(json!({
                 "stopped": stopped.is_some(),
                 "session_id": stopped,
@@ -1365,14 +1501,11 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
             };
             let prev_events = active.sim.events.len();
             let mut digest = String::new();
-            for _ in 0..ticks {
+            for ran in 0..ticks {
                 digest = active.step_one(input.clone()).map_err(|e| {
-                    debug_err(
-                        "debug_session_error",
-                        e,
-                        "step",
-                        "Check movement/entity args.",
-                    )
+                    let hint = "Check movement/entity args.";
+                    let error = debug_err("debug_session_error", e, "step", hint);
+                    progress(error, active.sim.tick, ran)
                 })?;
             }
             let new_events: Vec<Value> = active
@@ -1482,6 +1615,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                     "Provide kind: enter_region, field_change, or tick.",
                 )
             })?;
+            cond.check()?;
             let max_ticks = a.max_ticks.unwrap_or(120);
             if !(1..=MAX_STEP_TICKS).contains(&max_ticks) {
                 return Err(debug_err(
@@ -1502,38 +1636,14 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 .map(|s| decimal(s, "condition.entity"))
                 .transpose()?
                 .map(SceneEntityId);
-            let baseline_field = if cond.kind == "field_change" {
-                let id = cond_entity.ok_or_else(|| {
-                    debug_err(
-                        "invalid_arguments",
-                        "field_change requires condition.entity",
-                        "condition.entity",
-                        "Supply a decimal entity ID.",
-                    )
-                })?;
-                let comp = cond.component.as_deref().ok_or_else(|| {
-                    debug_err(
-                        "invalid_arguments",
-                        "field_change requires condition.component",
-                        "condition.component",
-                        "Supply a registered component ID.",
-                    )
-                })?;
-                let field = cond.field.as_deref().ok_or_else(|| {
-                    debug_err(
-                        "invalid_arguments",
-                        "field_change requires condition.field",
-                        "condition.field",
-                        "Supply a component field key.",
-                    )
-                })?;
-                active
-                    .sim
-                    .inspect_entity_components(id)
-                    .and_then(|m| m.get(comp).and_then(|v| v.get(field)).cloned())
-            } else {
-                None
+            // The field a field_change watches.
+            let watched = |sim: &IsolatedSim| {
+                sim.inspect_entity_components(cond_entity?)?
+                    .get(cond.component.as_deref()?)?
+                    .get(cond.field.as_deref()?)
+                    .cloned()
             };
+            let baseline_field = watched(&active.sim);
             let target = entity
                 .map(SceneEntityId)
                 .or_else(|| active.sim.default_actor());
@@ -1560,56 +1670,20 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 .map_err(|e| debug_err("debug_session_error", e, "step_until", "Retry."))?;
             for _ in 0..max_ticks {
                 digest = active.step_one(input.clone()).map_err(|e| {
-                    debug_err(
-                        "debug_session_error",
-                        e,
-                        "step_until",
-                        "Check step arguments.",
-                    )
+                    let hint = "Check step arguments.";
+                    let error = debug_err("debug_session_error", e, "step_until", hint);
+                    progress(error, active.sim.tick, ticks_run)
                 })?;
                 ticks_run += 1;
                 matched = match cond.kind.as_str() {
                     "tick" => cond.tick.is_some_and(|t| active.sim.tick >= t),
-                    "enter_region" => {
-                        let Some(id) = cond_entity else {
-                            return Err(debug_err(
-                                "invalid_arguments",
-                                "enter_region requires condition.entity",
-                                "condition.entity",
-                                "Supply a decimal entity ID.",
-                            ));
-                        };
-                        let (Some(min), Some(max)) = (cond.min, cond.max) else {
-                            return Err(debug_err(
-                                "invalid_arguments",
-                                "enter_region requires condition.min and condition.max",
-                                "condition",
-                                "Provide [x, y] min and max bounds.",
-                            ));
-                        };
-                        active.sim.entity_position(id).is_some_and(|p| {
+                    "enter_region" => cond_entity
+                        .and_then(|id| active.sim.entity_position(id))
+                        .zip(cond.min.zip(cond.max))
+                        .is_some_and(|(p, (min, max))| {
                             p.x >= min[0] && p.x <= max[0] && p.y >= min[1] && p.y <= max[1]
-                        })
-                    }
-                    "field_change" => {
-                        let (Some(id), Some(comp), Some(field)) = (
-                            cond_entity,
-                            cond.component.as_deref(),
-                            cond.field.as_deref(),
-                        ) else {
-                            return Err(debug_err(
-                                "invalid_arguments",
-                                "field_change requires condition.entity, condition.component and condition.field",
-                                "condition",
-                                "Provide entity, component and field.",
-                            ));
-                        };
-                        let now = active
-                            .sim
-                            .inspect_entity_components(id)
-                            .and_then(|m| m.get(comp).and_then(|v| v.get(field)).cloned());
-                        now != baseline_field
-                    }
+                        }),
+                    "field_change" => watched(&active.sim) != baseline_field,
                     "event" => {
                         let tick_now = active.sim.tick;
                         active
@@ -1624,14 +1698,8 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                                 })
                             })
                     }
-                    other => {
-                        return Err(debug_err(
-                            "invalid_arguments",
-                            format!("unknown condition kind `{other}`"),
-                            "condition.kind",
-                            "Use enter_region, field_change, event, or tick.",
-                        ));
-                    }
+                    // Any other kind was refused above.
+                    _ => false,
                 };
                 if matched {
                     active.frozen = true;
@@ -2837,6 +2905,84 @@ fn parse_divergent_tick(msg: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use engine_scene::EntityRecord;
+
+    /// A map with a body at 16, 16 and one past the range collision covers, which cannot move.
+    fn with_a_lost_entity() -> (ComponentRegistry, PrefabRegistry, SceneDocument) {
+        let mut registry = ComponentRegistry::with_engine_defaults();
+        let mut prefabs = PrefabRegistry::new();
+        engine_scene::starter::register_starter_pack(&mut registry, &mut prefabs);
+        let mut doc = SceneDocument::new_template("Lost", 32);
+        for (id, x) in [(1, 16.0), (2, 1.0e12)] {
+            let id = SceneEntityId(id);
+            let place = ("engine.transform".to_owned(), json!({"xy":[x,16.0]}));
+            let record = EntityRecord {
+                extra: Default::default(),
+                id,
+                prefab: None,
+                components: [place].into(),
+            };
+            doc.entities.insert(id, record);
+        }
+        doc.next_entity_id = 3;
+        (registry, prefabs, doc)
+    }
+
+    fn walk(entity: u64) -> DebugStepInput {
+        DebugStepInput {
+            entity: Some(entity),
+            movement: [1.0, 0.0],
+            speed: DEFAULT_SPEED,
+            hit: None,
+        }
+    }
+
+    /// A step that fails changes neither the tick, the world nor the ticks recorded after it.
+    #[test]
+    fn a_failed_step_changes_nothing() {
+        let (project, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (registry, prefabs, doc) = with_a_lost_entity();
+        let begin = || {
+            let sim = IsolatedSim::new(&doc, &registry, &prefabs, 20, None).unwrap();
+            ActiveDebugSession::start(project.path(), data.path(), &doc, &prefabs, sim, true)
+                .unwrap()
+        };
+        let mut active = begin();
+        let digests: Vec<_> = (0..5).map(|_| active.step_one(walk(1)).unwrap()).collect();
+        active.scrub_to(3).unwrap();
+        for _ in 0..2 {
+            let error = active.step_one(walk(2)).unwrap_err();
+            assert!(error.contains("coordinate range"), "{error}");
+            assert_eq!((active.sim.tick, active.recorded.len()), (3, digests.len()));
+            assert_eq!(active.sim.state_digest().unwrap(), digests[2]);
+            assert!(active.writer.is_some());
+        }
+        assert_eq!(active.scrub_to(5).unwrap(), digests[4]);
+        active.scrub_to(3).unwrap();
+        assert_eq!(active.step_one(walk(1)).unwrap(), digests[3]);
+        assert_eq!(active.recorded.len(), 4);
+    }
+
+    /// A journal that cannot be written ends there and says so. The tick it was of stands.
+    #[test]
+    fn a_failed_journal_ends_without_losing_the_tick() {
+        let (project, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (registry, prefabs, doc) = with_a_lost_entity();
+        let begin = || {
+            let sim = IsolatedSim::new(&doc, &registry, &prefabs, 20, None).unwrap();
+            ActiveDebugSession::start(project.path(), data.path(), &doc, &prefabs, sim, true)
+                .unwrap()
+        };
+        let mut active = begin();
+        let first = active.step_one(walk(1)).unwrap();
+        // The journal of a session still at tick 0 refuses tick 2.
+        active.writer = begin().writer;
+        let second = active.step_one(walk(1)).unwrap();
+        assert!(active.writer.is_none());
+        assert_eq!(active.sim.events.back().unwrap()["kind"], "journal_stopped");
+        assert_eq!((active.sim.tick, active.recorded.len()), (2, 2));
+        assert_eq!(active.scrub_to(1).unwrap(), first);
+        assert_eq!(active.scrub_to(2).unwrap(), second);
+    }
 
     #[test]
     fn legacy_null_entity_journal_replays_compatibly_and_nonfinite_move_speed_is_safe() {

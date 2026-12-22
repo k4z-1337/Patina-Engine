@@ -98,6 +98,18 @@ fn an_agent_plays_and_steps_the_game_studio_shows() {
         assert_eq!(stepped["state_digest"], half, "{stepped}");
         assert_eq!(studio.play_state_digest_3d().unwrap(), half);
 
+        // The agent's own debugger, beside Play, runs the same game.
+        let mut debug = |studio: &mut StudioState, args: Value| {
+            let call = json!({"name":"debug_session","arguments":args});
+            let reply = agent.rpc(studio, "tools/call", call);
+            assert_eq!(reply["isError"], false, "{reply}");
+            reply["structuredContent"]["state_digest"].clone()
+        };
+        assert_eq!(debug(studio, json!({"op":"start"})), start);
+        assert_eq!(debug(studio, json!({"op":"step","ticks":30})), half);
+        assert_eq!(debug(studio, json!({"op":"scrub","tick":0})), start);
+        assert_eq!(studio.play_state_digest_3d().unwrap(), half);
+
         // What a 3D map has no use for is refused before a tick runs.
         for (args, path) in [
             (json!({"ticks":1,"movement":[1.0,0.0]}), "play.movement"),
@@ -142,6 +154,12 @@ fn a_dark_map_plays_with_a_warning_and_one_without_a_camera_does_not() {
                 assert_eq!(error[key], *value, "{key}: {error}");
             }
             assert!(studio.pie.is_none());
+        }
+        let call = json!({"name":"debug_session","arguments":{"op":"start"}});
+        let reply = agent.rpc(studio, "tools/call", call);
+        assert_eq!(reply["isError"], true, "{reply}");
+        for (key, value) in expected.as_object().unwrap() {
+            assert_eq!(reply["structuredContent"][key], *value, "{key}: {reply}");
         }
         // `game_frame` in Edit draws the map as Play starts it, so it refuses it alike.
         let error = crate::observation::still(studio, &mut |_| panic!("nothing to draw"));

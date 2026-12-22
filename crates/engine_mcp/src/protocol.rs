@@ -177,7 +177,10 @@ impl Server {
                                 | "sprite_import_stage"
                                 | "sprite_reimport"
                                 | "sprite_import_edit"
-                        )) {
+                        ))
+                    // The 2D schematic stays in the reply, where its clients read it.
+                    || (name == "debug_session" && data["capture_mode"] == "gpu_3d")
+                {
                     data.as_object_mut().and_then(|v| v.remove("image"))
                 } else {
                     None

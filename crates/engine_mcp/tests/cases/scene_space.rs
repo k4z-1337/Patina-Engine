@@ -224,12 +224,14 @@ fn a_3d_map_and_prefab_open_in_both_hosts_and_name_what_they_cannot_do() {
     assert_eq!(reason["code"], "scene_space_unsupported", "{reason}");
     let hint = reason["hint"].clone();
     let tools: Vec<_> = reason["tools"].as_array().unwrap().iter().collect();
-    for tool in ["debug_session", "scene_export", "playtest_bot_run"] {
+    for tool in ["scene_export", "playtest_bot_run"] {
         assert!(tools.contains(&&json!(tool)), "{reason}");
+    }
+    for tool in ["debug_session", "game_frame", "viewport"] {
+        assert!(!tools.contains(&&json!(tool)), "{reason}");
     }
     for tool in tools {
         let args = match tool.as_str().unwrap() {
-            "debug_session" => json!({"op":"start"}),
             "scene_export" => json!({"target":"web","expected_revision":"0","dry_run":true}),
             "scene_export_web" => json!({"expected_revision":"0"}),
             "sprite_place" => {

@@ -664,6 +664,8 @@ mod viewport;
 #[path = "cases/review.rs"]
 mod review;
 
+#[path = "cases/debug_session_3d.rs"]
+mod debug_session_3d;
 #[path = "cases/discovery.rs"]
 mod discovery;
 #[path = "cases/gizmo3d_and_glb.rs"]

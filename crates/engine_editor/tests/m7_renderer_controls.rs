@@ -138,6 +138,16 @@ fn pump<T>(studio: &mut StudioState, mut ready: impl FnMut() -> Option<T>) -> T 
 
 impl SharedBridgeClient {
     fn connect(studio: &mut StudioState, sessions: &Path, name: &str, write: bool) -> Self {
+        Self::connect_as(studio, sessions, name, write, false)
+    }
+
+    fn connect_as(
+        studio: &mut StudioState,
+        sessions: &Path,
+        name: &str,
+        write: bool,
+        execute: bool,
+    ) -> Self {
         let root = studio
             .files
             .project_root
@@ -151,7 +161,7 @@ impl SharedBridgeClient {
         let bridge = thread::spawn(move || {
             let grant = engine_session::Request {
                 write,
-                execute: false,
+                execute,
                 scene: None,
             };
             let (stream, _) = engine_session::attach_in(&sessions, &root, &grant)
@@ -2559,4 +2569,259 @@ fn studio_labels_name_no_milestone() {
     for text in commands.chain(window.iter().chain(&inspector).map(String::as_str)) {
         assert!(!names_a_milestone(text), "{text}");
     }
+}
+
+/// The largest difference of one colour channel between two pictures of one size.
+fn furthest(a: &[u8], b: &[u8]) -> u8 {
+    assert_eq!(a.len(), b.len());
+    let apart = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b));
+    apart.max().unwrap_or(0)
+}
+
+fn decode(png: &[u8]) -> Vec<u8> {
+    let decoder = png::Decoder::new(io::Cursor::new(png));
+    let mut reader = decoder.read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    pixels.truncate(info.buffer_size());
+    pixels
+}
+
+/// The canvas, `game_frame` and `debug_session` draw one 3D game: the same moment is the same
+/// picture and the same digest from each, a model changed on disk reaches none of them during
+/// Play, and a frame that cannot be drawn gives each the same reason.
+#[test]
+fn every_door_draws_the_same_moment_of_a_3d_game() {
+    use engine_editor::viewport_gpu::{StudioAtlasData, WgpuViewportRenderer};
+    use engine_scene::SceneEntityId;
+
+    const FRAME: [u32; 2] = [640, 360];
+    const YARD: &str = "scenes/yard.scene.json";
+    let _gpu_lock = hold_headless_gpu();
+    let expected_backend = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
+    let required = expected_backend.is_some()
+        || std::env::var("ENGINE_GPU_TESTS")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let (instance, adapter, device, queue) = match offscreen_device_with_instance() {
+        Ok(gpu) => gpu,
+        Err(err) => {
+            assert!(!required, "GPU required to compare 3D game frames: {err}");
+            eprintln!("skipped: no GPU adapter");
+            eprintln!("  offscreen GPU: {err}");
+            return;
+        }
+    };
+    let info = adapter.get_info();
+    let backend = info.backend;
+    if let Some(expected) = expected_backend {
+        assert!(
+            backend.to_str().eq_ignore_ascii_case(&expected),
+            "{backend}"
+        );
+    }
+
+    let project = tempfile::tempdir().unwrap();
+    let sessions_dir = tempfile::tempdir().unwrap();
+    let sessions = sessions_dir.path().join("s");
+    let root = project.path();
+    let mut studio = StudioState::new_with_sample();
+    studio.bootstrap_and_open_sample_project(root).unwrap();
+    let model = root.join("models/crate.glb");
+    fs::create_dir_all(model.parent().unwrap()).unwrap();
+    fs::write(&model, build_test_box_glb()).unwrap();
+
+    let mut doc = engine_scene::starter::maps::blank_3d("Yard", &studio.registry).unwrap();
+    let named = |doc: &engine_scene::SceneDocument, component: &str| -> SceneEntityId {
+        let mut all = doc.entities.values();
+        all.find(|e| e.components.contains_key(component))
+            .unwrap()
+            .id
+    };
+    let (camera, block) = (named(&doc, "engine.camera3d"), named(&doc, "engine.mesh3d"));
+    let mut placed = doc.entities[&block].clone();
+    placed.id = SceneEntityId(doc.next_entity_id);
+    doc.next_entity_id += 1;
+    for (component, value) in [
+        ("engine.transform", json!({"xy":[-1.5, 0.5],"z":0.0})),
+        (
+            "engine.mesh3d",
+            json!({"source":"glb","glb":"models/crate.glb"}),
+        ),
+    ] {
+        placed.components.insert(component.to_owned(), value);
+    }
+    doc.entities.insert(placed.id, placed);
+    doc.entities.get_mut(&block).unwrap().components.insert(
+        "engine.linear_motion3d".to_owned(),
+        json!({"delta_m":[2.0, 0.0, 0.0],"duration_ticks":40}),
+    );
+    doc.save_to_path(&root.join(YARD)).unwrap();
+    studio.open_project_directory(root).unwrap();
+    studio.open_scene_from(&root.join(YARD)).unwrap();
+
+    let mut vp2d = WgpuViewportRenderer::new(&device, &queue, &StudioAtlasData::build());
+    let gpu = (device.clone(), queue.clone());
+    let mut r3d = StudioRenderer3d::new(instance, adapter, gpu.0, gpu.1, None, 320, 180);
+    studio.set_host_gpu(backend.to_str(), &info.name);
+    studio
+        .start_sharing(Some(&sessions), Arc::new(|| {}))
+        .unwrap();
+    let mut agent = SharedBridgeClient::connect_as(&mut studio, &sessions, "player", true, true);
+    let mut call = |agent: &mut SharedBridgeClient,
+                    studio: &mut StudioState,
+                    r3d: &mut StudioRenderer3d,
+                    name: &str,
+                    args: Value,
+                    picture_refused: bool| {
+        agent.id += 1;
+        let request = json!({"jsonrpc":"2.0","id":agent.id,"method":"tools/call",
+            "params":{"name":name,"arguments":args}});
+        writeln!(agent.input, "{request}").unwrap();
+        agent.input.flush().unwrap();
+        let reply = pump_with_gpu(studio, &mut vp2d, r3d, &device, &queue, || {
+            agent.replies.try_recv().ok()
+        });
+        let result = &reply["result"];
+        let picture = result["content"][1]["data"].as_str().map(|data| {
+            use base64::Engine as _;
+            let png = base64::engine::general_purpose::STANDARD.decode(data);
+            decode(&png.unwrap())
+        });
+        let refused = result["structuredContent"]["code"].is_string();
+        assert_eq!(refused, picture_refused, "{result}");
+        (result["structuredContent"].clone(), picture)
+    };
+    let playing = |view: &Value, on: bool| {
+        json!({"expected_revision":view["revision"],"expected_view_revision":view["view_revision"],
+            "dry_run":false,"ops":[{"op":"viewport.studio","controls":{"playing":on}}]})
+    };
+
+    // Edit shows the map as Play and the debugger start it.
+    let (_, edit) = call(
+        &mut agent,
+        &mut studio,
+        &mut r3d,
+        "game_frame",
+        json!({}),
+        false,
+    );
+    let edit = edit.unwrap();
+    let start = json!({"op":"start"});
+    let (started, _) = call(
+        &mut agent,
+        &mut studio,
+        &mut r3d,
+        "debug_session",
+        start,
+        false,
+    );
+    assert_eq!(started["warnings"], json!([]), "{started}");
+    let capture = json!({"op":"capture"});
+    let (reply, picture) = call(
+        &mut agent,
+        &mut studio,
+        &mut r3d,
+        "debug_session",
+        capture.clone(),
+        false,
+    );
+    assert_eq!(reply["backend"], backend.to_str(), "{reply}");
+    assert!(furthest(&edit, &picture.unwrap()) <= 2);
+
+    let (view, _) = call(
+        &mut agent,
+        &mut studio,
+        &mut r3d,
+        "viewport",
+        json!({}),
+        false,
+    );
+    let (_, none) = call(
+        &mut agent,
+        &mut studio,
+        &mut r3d,
+        "viewport",
+        playing(&view, true),
+        false,
+    );
+    assert!(none.is_none() && studio.pie.is_some());
+    let status = r3d.render_studio_3d(None, &studio, FRAME, None);
+    assert_eq!((status.active, status.surface), (true, Some("game_3d")));
+    assert!(furthest(&edit, &r3d.readback_rgba8().unwrap()) <= 2);
+
+    // Twenty ticks on, with another model on disk.
+    fs::write(
+        &model,
+        build_colored_box_glb([0.0; 3], 1.0, [1.0, 0.0, 0.0, 1.0], 0),
+    )
+    .unwrap();
+    let step = json!({"play":{"ticks":20}});
+    let (stepped, _) = call(&mut agent, &mut studio, &mut r3d, "viewport", step, false);
+    let digest = stepped["play"]["state_digest"].as_str().unwrap().to_owned();
+    let state = json!({"state":true});
+    let (live, shown) = call(
+        &mut agent,
+        &mut studio,
+        &mut r3d,
+        "game_frame",
+        state,
+        false,
+    );
+    let shown = shown.unwrap();
+    assert!(live.to_string().contains(&digest), "{live}");
+    assert!(furthest(&edit, &shown) > 40, "the block has moved");
+    let step = json!({"op":"step","ticks":20});
+    let (stepped, _) = call(
+        &mut agent,
+        &mut studio,
+        &mut r3d,
+        "debug_session",
+        step,
+        false,
+    );
+    assert_eq!(stepped["state_digest"], digest);
+    let (_, picture) = call(
+        &mut agent,
+        &mut studio,
+        &mut r3d,
+        "debug_session",
+        capture,
+        false,
+    );
+    assert!(furthest(&shown, &picture.unwrap()) <= 2);
+    r3d.render_studio_3d(None, &studio, FRAME, None);
+    assert!(furthest(&shown, &r3d.readback_rgba8().unwrap()) <= 2);
+
+    // The person turns the camera off: the canvas and the agent get one refusal, and Play goes on.
+    let off = |on: bool| (camera, "engine.camera3d", "active", json!(on));
+    let (id, component, field, value) = off(false);
+    studio
+        .set_entity_property(id, component, field, value, None)
+        .unwrap();
+    let status = r3d.render_studio_3d(None, &studio, FRAME, None);
+    assert!(!status.active);
+    let refused = r3d.game_refused().unwrap().wire();
+    assert_eq!(refused["code"], "no_active_camera");
+    let (error, none) = call(
+        &mut agent,
+        &mut studio,
+        &mut r3d,
+        "game_frame",
+        json!({}),
+        true,
+    );
+    assert!(none.is_none());
+    for key in ["code", "path", "expected", "got", "hint"] {
+        assert_eq!(error[key], refused[key], "{key}: {error}");
+    }
+    let (id, component, field, value) = off(true);
+    studio
+        .set_entity_property(id, component, field, value, None)
+        .unwrap();
+    assert!(r3d.render_studio_3d(None, &studio, FRAME, None).active);
+    assert!(r3d.game_refused().is_none());
+    assert!(furthest(&shown, &r3d.readback_rgba8().unwrap()) <= 2);
+    studio.stop_play();
+    r3d.end_game();
+    agent.close(&mut studio);
 }

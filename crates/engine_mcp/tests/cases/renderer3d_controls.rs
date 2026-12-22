@@ -241,7 +241,7 @@ fn m7_renderer_3d_controls_discover_read_preview_validate_commit_reset_and_undo_
 }
 
 /// A one-triangle model, with its glTF changed by `edit`.
-fn test_glb(edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+pub(super) fn test_glb(edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
     let positions: [[f32; 3]; 3] = [[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 1.0, 0.0]];
     let indices: [u16; 3] = [0, 1, 2];
     let mut bin = Vec::new();
@@ -348,6 +348,42 @@ fn assert_decoded_png_non_blank(png_bytes: &[u8], expected_size: [u32; 2], label
         "{label}: expected shaded non-blank image, got {} distinct RGB colours (luma range {min_luma}..={max_luma})",
         distinct.len()
     );
+}
+
+/// Whether this machine draws at all, on the backend the run expects. A run that needs a GPU
+/// fails without one. The probe is closed again, so that only the server's device is open.
+fn gpu_opens() -> bool {
+    let expected_backend = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
+    let gpu_required = expected_backend.is_some()
+        || std::env::var("ENGINE_GPU_TESTS")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    match engine_mcp::renderer3d::open_offscreen_gpu() {
+        Ok((instance, adapter, device, queue)) => {
+            if let Some(exp) = &expected_backend {
+                let info = adapter.get_info();
+                assert!(
+                    info.backend.to_str().eq_ignore_ascii_case(exp),
+                    "expected GPU backend {exp}, got {:?} ({})",
+                    info.backend,
+                    info.name
+                );
+            }
+            // Drop probe handles before spawning the child `patina-mcp` GPU capture process so
+            // only one headless Vulkan/GL device is live at a time.
+            drop((queue, device, adapter, instance));
+            true
+        }
+        Err(err) => {
+            assert!(
+                !gpu_required,
+                "GPU required for standalone M7 capture_3d test: {err}"
+            );
+            eprintln!("skipped: no GPU adapter");
+            eprintln!("  offscreen GPU: {err}");
+            false
+        }
+    }
 }
 
 #[test]
@@ -489,35 +525,8 @@ fn m7_capture_3d_validates_bounds_survives_headless_without_gpu_and_captures_png
     //    so two software Vulkan devices never coexist in the `stdio` test binary; fails closed when
     //    `ENGINE_GPU_TESTS=1` or `PATINA_EXPECT_GPU_BACKEND` is set and no adapter can open):
     let _gpu_guard = super::hold_headless_gpu();
-    let expected_backend = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
-    let gpu_required = expected_backend.is_some()
-        || std::env::var("ENGINE_GPU_TESTS")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    match engine_mcp::renderer3d::open_offscreen_gpu() {
-        Ok((instance, adapter, device, queue)) => {
-            if let Some(exp) = &expected_backend {
-                let info = adapter.get_info();
-                assert!(
-                    info.backend.to_str().eq_ignore_ascii_case(exp),
-                    "expected GPU backend {exp}, got {:?} ({})",
-                    info.backend,
-                    info.name
-                );
-            }
-            // Drop probe handles before spawning the child `patina-mcp` GPU capture process so
-            // only one headless Vulkan/GL device is live at a time.
-            drop((queue, device, adapter, instance));
-        }
-        Err(err) => {
-            assert!(
-                !gpu_required,
-                "GPU required for standalone M7 capture_3d test: {err}"
-            );
-            eprintln!("skipped: no GPU adapter");
-            eprintln!("  offscreen GPU: {err}");
-            return;
-        }
+    if !gpu_opens() {
+        return;
     }
     let mut ro = Client::with_capabilities(
         command(root, "map.scene.json", false),
@@ -693,4 +702,65 @@ fn capture_3d_says_what_is_wrong_with_a_model() {
             );
         }
     }
+}
+
+/// A 3D `debug_session` draws its own moment on the GPU: the box moves between two of them, one
+/// scrubbed back to is the same picture, and a model changed on disk is not drawn.
+#[test]
+fn debug_session_draws_the_moment_it_stands_at() {
+    use super::debug_session_3d::{CRATE, debugger, project, yard};
+    use base64::Engine as _;
+    let (dir, data) = (project(&yard()), tempfile::tempdir().unwrap());
+    let _gpu_guard = super::hold_headless_gpu();
+    if !gpu_opens() {
+        return;
+    }
+    let mut c = debugger(dir.path(), data.path(), &[]);
+    let mut capture = |args: serde_json::Value| {
+        let args = json!({"name":"debug_session","arguments":args});
+        let reply = c.rpc("tools/call", args)["result"].clone();
+        assert_eq!(reply["isError"], false, "{reply}");
+        let image = reply["content"][1]["data"].as_str().map(|data| {
+            base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap()
+        });
+        (reply["structuredContent"].clone(), image)
+    };
+    let (start, none) = capture(json!({"op":"start"}));
+    assert!(none.is_none());
+    let (first, picture) = capture(json!({"op":"capture"}));
+    assert_eq!(
+        (&first["capture_mode"], &first["width"], &first["height"]),
+        (&json!("gpu_3d"), &json!(640), &json!(360)),
+        "{first}"
+    );
+    assert_eq!(first["state_digest"], start["state_digest"]);
+    if let Ok(backend) = std::env::var("PATINA_EXPECT_GPU_BACKEND") {
+        assert!(
+            first["backend"]
+                .as_str()
+                .unwrap()
+                .eq_ignore_ascii_case(&backend)
+        );
+    }
+    let picture = picture.unwrap();
+    assert_decoded_png_non_blank(&picture, [640, 360], "the yard at tick 0");
+
+    capture(json!({"op":"step","ticks":20}));
+    let (_, moved) = capture(json!({"op":"capture"}));
+    assert_ne!(moved.as_ref(), Some(&picture));
+    // Turned to the crate, the same moment is another picture.
+    let (_, turned) = capture(json!({"op":"capture","entity":"4"}));
+    assert_ne!(turned, moved);
+
+    let bigger = test_glb(|doc| doc["nodes"][0]["scale"] = json!([3.0, 3.0, 3.0]));
+    std::fs::write(dir.path().join(CRATE), bigger).unwrap();
+    capture(json!({"op":"scrub","tick":0}));
+    let (again, same) = capture(json!({"op":"capture"}));
+    assert_eq!(same, Some(picture));
+    assert_eq!(again["state_digest"], first["state_digest"]);
+    capture(json!({"op":"start"}));
+    let (_, changed) = capture(json!({"op":"capture"}));
+    assert_ne!(changed, same);
 }

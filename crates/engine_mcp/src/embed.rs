@@ -153,7 +153,7 @@ pub fn game_frame_unavailable(got: &str) -> Value {
         "code":"game_frame_unavailable", "path":"game_frame", "mutated":false,
         "message":"The session cannot render Studio's game frame.",
         "expected":"a Studio-hosted session with a renderer", "got":got,
-        "hint":"Attach to a map shared by Studio, or use debug_session capture with execute permission for a CPU schematic."
+        "hint":"Attach to a map shared by Studio, or use debug_session capture with execute permission for a CPU schematic of a 2D map or a GPU picture of a 3D one."
     })
 }
 
@@ -174,7 +174,8 @@ pub fn require_2d(doc: &engine_scene::SceneDocument) -> Result<(), Value> {
     doc.require_2d().map_err(crate::session::scene_error)
 }
 
-/// Maximum fixed 20 Hz ticks one `viewport` `play` step call may advance (30 seconds).
+/// Maximum fixed ticks one `viewport` `play` step call may advance: 30 seconds of a 2D map at
+/// 20 Hz, 10 seconds of a 3D one at 60 Hz.
 pub const MAX_PLAY_STEP_TICKS: u32 = 600;
 
 /// One bounded, deterministic fixed-tick input and step request for live Studio Play.

@@ -73,6 +73,7 @@ engine_scene = { workspace = true, features = ["save"] }
 engine_save.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+base64 = "0.22"
 engine_session.workspace = true
 pollster.workspace = true
 
