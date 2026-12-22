@@ -937,3 +937,49 @@ fn the_dock_verifies_an_agents_debug_session_pin_as_verify_replay_does() {
         artist.close(studio);
     });
 }
+
+/// On a 3D map Studio shares, what plays or picks a 2D one gives the space's own refusal, never
+/// advice to start Play or an answer read from the 2D view.
+#[test]
+fn a_shared_3d_map_refuses_what_needs_a_2d_one() {
+    hosted(false, |studio, sessions| {
+        let root = studio.files.project_root.clone().unwrap();
+        let sky = root.join("scenes/sky.scene.json");
+        let map = engine_scene::SceneDocument::new_3d("Sky");
+        std::fs::write(&sky, map.to_json_pretty().unwrap()).unwrap();
+        studio.files.register_map_entry("scenes/sky.scene.json");
+        studio.open_project_file("scenes/sky.scene.json");
+        assert_eq!(studio.doc, map);
+        // Sharing keeps to the map it began with.
+        studio.stop_sharing();
+        studio
+            .start_sharing(Some(sessions), std::sync::Arc::new(|| {}))
+            .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        studio.pin_store_root = Some(data.path().to_owned());
+        let hint = studio.no_game_reason().unwrap();
+        let mut agent = Client::with_grants(studio, sessions, "agent", true, true);
+        let view = agent.read(studio);
+        let start = json!({"op":"viewport.studio","controls":{"playing":true}});
+        let play = |dry_run: bool| super::request(&view, start.clone(), dry_run);
+        for args in [play(true), play(false), json!({"play":{"ticks":1}})] {
+            let error = agent.viewport(studio, args, false);
+            assert_eq!(error["code"], "scene_space_unsupported", "{error}");
+            assert_eq!(error["hint"], hint, "{error}");
+        }
+        let error = agent.viewport(studio, json!({"pick":[16.0,16.0]}), false);
+        assert_eq!(error["code"], "scene_space_unsupported", "{error}");
+        for source in ["studio_play", "debug_session"] {
+            let args = json!({"op":"create","source":source,"note":"x","dry_run":false});
+            let (error, failed) = pins(&mut agent, studio, args, None);
+            assert!(failed, "{error}");
+            assert_eq!(
+                error["code"], "scene_space_unsupported",
+                "{source}: {error}"
+            );
+        }
+        assert!(listing(data.path()).is_empty());
+        assert!(studio.pie.is_none());
+        agent.close(studio);
+    });
+}

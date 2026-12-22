@@ -253,6 +253,71 @@ fn a_component_already_broken_is_repaired_a_field_at_a_time() {
     assert_eq!(map.range(), &json!({"min": 44.0, "max": 45.0}));
 }
 
+/// One wrong field hides the rule, so mending it is not what broke the rule.
+#[test]
+fn a_component_with_a_wrong_field_is_repaired_a_field_at_a_time() {
+    let mut map = Map::holding(Space::ThreeD, json!({"min": "low", "max": -5.0}));
+    map.run(json!([set("min", 1.0)]), true).unwrap();
+    map.studio(&edit(set("min", 1.0)), None).unwrap();
+    assert_eq!(map.range(), &json!({"min": 1.0, "max": -5.0}));
+    map.history
+        .undo(&mut map.doc, &map.registry, &map.prefabs)
+        .unwrap();
+    map.run(json!([set("min", 1.0)]), false).unwrap();
+    map.run(json!([set("max", 2.0)]), false).unwrap();
+    map.refused(&json!([set("max", 0.0)]), 0);
+}
+
+/// A batch may complete the entity it spawns, and is refused for what it leaves.
+#[test]
+fn a_spawn_in_a_batch_is_judged_with_the_batch() {
+    let mut map = Map::holding(Space::ThreeD, json!({}));
+    let start = map.doc.clone();
+    let spawn = json!({"op": "entity.spawn", "position": [0.0, 0.0, 0.0],
+        "components": {RANGE: {"min": 11.0}}});
+    let mut raise = set("max", 20.0);
+    raise["entity"] = json!("2");
+    let elsewhere = json!({"op": "scene.property.set", "field": "scene_id", "value": "yard"});
+    map.refused(&json!([elsewhere, spawn]), 1);
+    let mut low = raise.clone();
+    low["value"] = json!(5.0);
+    map.refused(&json!([spawn, low]), 1);
+
+    let both = json!([spawn, raise]);
+    map.run(both.clone(), true).unwrap();
+    map.run(both.clone(), false).unwrap();
+    let made = map.doc.clone();
+    assert_eq!(
+        made.entity(SceneEntityId(2)).unwrap().components[RANGE],
+        json!({"min": 11.0, "max": 20.0})
+    );
+    map.history
+        .undo(&mut map.doc, &map.registry, &map.prefabs)
+        .unwrap();
+    assert_eq!(map.doc.entities, start.entities);
+    map.history
+        .redo(&mut map.doc, &map.registry, &map.prefabs)
+        .unwrap();
+    assert_eq!(map.doc, made);
+
+    // Studio's batch is judged the same way.
+    let mut map = Map::holding(Space::ThreeD, json!({}));
+    let edits: Vec<SceneEdit> = serde_json::from_value(both).unwrap();
+    for (edits, accepted) in [(&edits[..1], false), (&edits[..], true)] {
+        let made = SceneEdit::execute_all(
+            edits,
+            "Test",
+            &mut map.history,
+            &mut map.doc,
+            &map.registry,
+            &map.prefabs,
+            None,
+        );
+        assert_eq!(made.is_ok(), accepted);
+    }
+    assert_eq!(map.doc.entities, made.entities);
+}
+
 #[test]
 fn a_new_entity_must_keep_the_rule() {
     let mut map = Map::holding(Space::ThreeD, json!({}));

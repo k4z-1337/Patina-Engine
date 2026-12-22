@@ -141,6 +141,9 @@ pub struct PrefabRegistry {
     pub(crate) project_root: Option<std::path::PathBuf>,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) project_sources: BTreeMap<String, String>,
+    /// Prefabs still registered whose project file a later scan no longer found.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) gone_sources: std::collections::BTreeSet<String>,
     pub(crate) prefabs: BTreeMap<String, PrefabDocument>,
 }
 
@@ -150,6 +153,8 @@ impl PrefabRegistry {
         Self {
             #[cfg(not(target_family = "wasm"))]
             project_sources: BTreeMap::new(),
+            #[cfg(not(target_family = "wasm"))]
+            gone_sources: std::collections::BTreeSet::new(),
             prefabs: BTreeMap::new(),
             #[cfg(all(not(target_family = "wasm"), feature = "material-authoring"))]
             project_root: None,

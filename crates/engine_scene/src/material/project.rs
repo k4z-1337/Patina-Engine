@@ -310,6 +310,10 @@ pub(crate) fn validate_bindings(
     let Some(root) = &prefabs.project_root else {
         return Ok(());
     };
+    // The edit itself is refused in 3D, which has no use for the component.
+    if doc.require_2d().is_err() {
+        return Ok(());
+    }
     let mut changed = BTreeMap::new();
     for (index, edit) in edits.iter().enumerate() {
         let index = u32::try_from(index).expect("bounded scene transaction");

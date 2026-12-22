@@ -2284,7 +2284,7 @@ impl StudioState {
         };
         let rel = format!("scenes/{}.scene.json", map_slug(&imported.name));
         let old_path = self.current_map_path();
-        self.set_replacement_map_target(&rel)?;
+        self.set_replacement_map_target(&rel, Space::TwoD)?;
         if self.pie.is_some() {
             self.stop_play();
         }
@@ -2845,7 +2845,7 @@ impl StudioState {
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
         if self
-            .set_replacement_map_target(&Sample::MeadowbrookSample.target())
+            .set_replacement_map_target(&Sample::MeadowbrookSample.target(), Space::TwoD)
             .is_err()
         {
             return;
@@ -3392,9 +3392,12 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        if let Err(err) = self.set_replacement_map_target(&new_scene_target(&name)) {
+        if let Err(err) = self.set_replacement_map_target(&new_scene_target(&name), space) {
             // The dialog stays open with the name as typed, saying why.
-            if matches!(err, SceneSdkError::MapTargetExists { .. }) {
+            if matches!(
+                err,
+                SceneSdkError::MapTargetExists { .. } | SceneSdkError::MapFile(_)
+            ) {
                 self.modal = Some(StudioModal::NewScene {
                     space,
                     name,
@@ -3439,21 +3442,21 @@ impl StudioState {
         rel: &str,
     ) -> Result<Option<engine_upgrade::fs::ProjectRead>, SceneSdkError> {
         let generation = self.active_project_read()?;
-        self.set_replacement_map_target(rel)?;
+        self.set_replacement_map_target(rel, Space::TwoD)?;
         Ok(generation)
     }
 
     /// Installs the new/sample target only after checking for a conflicting unsaved document,
     /// and that nothing is at the target yet ([`Self::ensure_new_map_target_free`]).
     #[cfg(not(target_family = "wasm"))]
-    fn set_replacement_map_target(&mut self, rel: &str) -> Result<(), SceneSdkError> {
+    fn set_replacement_map_target(&mut self, rel: &str, space: Space) -> Result<(), SceneSdkError> {
         let target = self.project_target(rel);
         self.check_active_lease(Some(&target), true)?;
         if let Err(err) = self.ensure_map_target_available(&target) {
             self.last_error_banner = Some(err.to_string());
             return Err(err);
         }
-        self.ensure_new_map_target_free(rel)?;
+        self.ensure_new_map_target_free(rel, space)?;
         // Choosing a sample template explicitly makes its authoring prefabs available.
         self.place_offers_starter = true;
         if self.prefabs.get("player.spawn").is_none() {
@@ -3478,14 +3481,17 @@ impl StudioState {
     /// Refuses a new, sample or imported map's target when anything is there already (a map,
     /// opened or not, any other file, a folder or a link, even a broken one), so creating the
     /// map can never replace a file: [`SceneSdkError::MapTargetExists`], also shown as the
-    /// banner. Nothing is written either way.
+    /// banner. So is a crash-recovery copy the map in `space` could not recover
+    /// ([`engine_scene::file_ops::maps::ensure_recovery_fits`]). Nothing is written either way.
     #[cfg(not(target_family = "wasm"))]
-    fn ensure_new_map_target_free(&mut self, rel: &str) -> Result<(), SceneSdkError> {
+    fn ensure_new_map_target_free(&mut self, rel: &str, space: Space) -> Result<(), SceneSdkError> {
         let target = self.project_target(rel);
         if !Self::path_has_storage_root(self.files.project_root.as_deref(), &target) {
             return Ok(());
         }
-        maps::ensure_new_map_target_free(&target, rel).inspect_err(|err| {
+        let free = maps::ensure_new_map_target_free(&target, rel)
+            .and_then(|()| engine_scene::file_ops::maps::ensure_recovery_fits(&target, rel, space));
+        free.inspect_err(|err| {
             self.last_error_banner = Some(err.to_string());
             self.log(LogLevel::Error, err.to_string());
         })
@@ -3512,7 +3518,11 @@ impl StudioState {
             PendingDestructiveAction::OpenPracticeTrialTemplate => Sample::PracticeTrial.target(),
             _ => return Ok(()),
         };
-        let Err(err) = self.ensure_new_map_target_free(&rel) else {
+        let space = match pending {
+            PendingDestructiveAction::NewScene { space, .. } => *space,
+            _ => Space::TwoD,
+        };
+        let Err(err) = self.ensure_new_map_target_free(&rel, space) else {
             return Ok(());
         };
         self.modal = match pending {
@@ -5789,6 +5799,14 @@ impl StudioState {
             })?;
         }
         Ok(projection)
+    }
+
+    /// The refusal of anything that plays the open map, when it is 3D.
+    pub(crate) fn no_game(&self) -> Option<Box<engine_scene::document::SpaceRefusal>> {
+        match self.doc.require_2d() {
+            Err(SceneSdkError::Space(refused)) => Some(refused),
+            _ => None,
+        }
     }
 
     /// Why the open map cannot be played or exported whatever it holds, if so: it is 3D, which

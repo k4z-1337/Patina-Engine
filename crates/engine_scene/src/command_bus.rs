@@ -671,6 +671,7 @@ impl SceneEdit {
         } else {
             let mut staged = doc.clone();
             for cmd in &mut commands {
+                PlaceEntityCommand::judge_with_batch(cmd.as_mut());
                 cmd.apply(&mut staged, registry, prefabs)?;
             }
             check(history, &commands)?;
@@ -962,6 +963,7 @@ impl SceneTransaction<'_> {
                 continue;
             }
             let mut cmd = edit.command(None);
+            PlaceEntityCommand::judge_with_batch(cmd.as_mut());
             cmd.apply(&mut staged, registry, prefabs)
                 .map_err(|source| TransactionError::InvalidEdit {
                     index: u32::try_from(index).expect("batch is bounded"),

@@ -245,6 +245,21 @@ fn a_3d_map_and_prefab_open_in_both_hosts_and_name_what_they_cannot_do() {
     let route = json!({"routes":[{"from":[0,0],"to":[1,0]}]});
     let error = c.call("scene_validate", route, false);
     assert_eq!(error["code"], "scene_space_unsupported", "{error}");
+    // Nor is the part of a tool that needs a 2D map, and none of it writes anything.
+    let budget = json!({"budget":{"run_id":"1","frame_max_us":16000}});
+    let pin = |dry_run: bool| json!({"op":"create","source":"debug_session","entity":"1","note":"x","dry_run":dry_run});
+    for (tool, args) in [
+        ("scene_validate", budget),
+        ("viewport", json!({"pick":[16.0,16.0]})),
+        ("debug_pins", pin(true)),
+        ("debug_pins", pin(false)),
+    ] {
+        let error = c.call(tool, args, false);
+        assert_eq!(error["code"], "scene_space_unsupported", "{tool}: {error}");
+        assert!(reason["calls"].to_string().contains(tool), "{reason}");
+    }
+    let pins = c.call("debug_pins", json!({"op":"list"}), true);
+    assert!(!pins.to_string().contains("DBG-"), "{pins}");
     drop(c);
 
     let mut studio = StudioState::new_with_sample();
@@ -535,4 +550,93 @@ fn a_3d_recovery_copy_is_refused_by_name_and_the_codes_are_documented() {
             "{code}: {found}"
         );
     }
+}
+
+/// An open 3D map that names a script follows its rename as a closed one does, as an unsaved
+/// edit that undoing the rename takes back.
+#[test]
+fn an_open_3d_map_follows_a_renamed_script() {
+    const SKY: &str = "scenes/sky.scene.json";
+    const GUIDE: &str = "behaviors/guide.pscript";
+    let (project, _) = with_3d_files();
+    let root = project.path();
+    let mut map = serde_json::to_value(SceneDocument::new_3d("Sky")).unwrap();
+    map["entities"] = json!({"1":{"id":1,"components":{"patina.behavior":{"asset":GUIDE}}}});
+    map["next_entity_id"] = json!(2);
+    let text = map.to_string();
+    fs::write(root.join(SKY), &text).unwrap();
+    let mut c = Client::launch(super::command(root, SKY, true));
+    let named = |c: &mut Client| {
+        let entity = c.call("entity_get", json!({"entity":"1"}), true);
+        entity["components"]["patina.behavior"]["asset"].clone()
+    };
+    let args = json!({"op":"rename","path":GUIDE,"new_name":"mentor","expected_revision":"0","dry_run":false});
+    let done = c.call("project_file_edit", args, true);
+    assert_eq!(named(&mut c), "behaviors/mentor.pscript", "{done}");
+    assert_eq!(fs::read_to_string(root.join(SKY)).unwrap(), text);
+    let files = c.call("project_files", json!({}), true);
+    let undo = json!({"op":"undo","expected_revision":files["revision"],"dry_run":false});
+    c.call("project_file_edit", undo, true);
+    assert_eq!(named(&mut c), GUIDE);
+}
+
+/// What a refused edit of a 3D map says it wants, and got, is the 3D field's.
+#[test]
+fn a_refused_3d_edit_names_the_field_at_fault_and_its_3d_bounds() {
+    let project = meadowbrook_copy();
+    let mut c = open(project.path(), true);
+    let call = |c: &mut Client, args: Value| c.call("project_file_edit", args, true);
+    call(
+        &mut c,
+        json!({"op":"new_scene","new_name":"Yard","space":"3d","expected_revision":"0","dry_run":false}),
+    );
+    call(
+        &mut c,
+        json!({"op":"open","path":"scenes/yard.scene.json","expected_revision":"0","dry_run":false}),
+    );
+    let info = c.call("session_info", json!({}), true);
+    let refused = |c: &mut Client, edits: Value| {
+        let args = json!({"expected_revision":info["revision"],"label":"Try","dry_run":true,"edits":edits});
+        c.call("transaction_apply", args, false)
+    };
+    let set = |component: &str, field: &str, value: Value| json!({"op":"component.set","entity":"1","component":component,"field":field,"value":value});
+    // The camera's far plane is 250 m, and `near` is what the agent set.
+    let error = refused(
+        &mut c,
+        json!([set("engine.camera3d", "near", json!(300.0))]),
+    );
+    assert_eq!(error["path"], "edits[0].engine.camera3d.far", "{error}");
+    assert_eq!(error["got"], 250.0, "{error}");
+    let error = refused(
+        &mut c,
+        json!([set("engine.transform", "scale_xy", json!("big"))]),
+    );
+    let bounds = error["expected"].to_string();
+    assert!(bounds.contains("0.001"), "{error}");
+    let listing = c.call("project_files", json!({}), true);
+    // A 2D component is refused as one, even on an object made from a 3D prefab.
+    call(
+        &mut c,
+        json!({"op":"create","path":"post.prefab.json","space":"3d","expected_revision":listing["revision"],"dry_run":false}),
+    );
+    let spawn = json!([{"op":"entity.spawn","prefab":"post","position":[0.0,0.0,0.0]}]);
+    let args =
+        json!({"expected_revision":info["revision"],"label":"Place","dry_run":false,"edits":spawn});
+    let placed = c.call("transaction_apply", args, true);
+    let mut paint = set(
+        "engine.material2d",
+        "material",
+        json!("materials/a.material.json"),
+    );
+    paint["entity"] = json!("4");
+    let args = json!({"expected_revision":placed["revision"],"label":"Try","dry_run":true,"edits":[paint]});
+    let error = c.call("transaction_apply", args, false);
+    assert!(
+        error["path"]
+            .as_str()
+            .unwrap()
+            .contains("engine.material2d"),
+        "{error}"
+    );
+    assert_eq!(error["detail"]["code"], "space_unsupported", "{error}");
 }

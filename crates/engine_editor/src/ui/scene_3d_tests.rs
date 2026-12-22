@@ -80,7 +80,7 @@ fn the_inspector_of_a_3d_map_offers_only_what_3d_uses() {
     let mut window = side_panels();
     window.wait(&mut studio, 2);
     assert!(!shown(&window, "Play x2 · movement sandbox"));
-    assert!(!shown(&window, "Add Projection"));
+    assert!(!shown(&window, "Add Game projection"));
 
     let id = studio.add_object_3d("Post", None, 0.0).unwrap();
     window.wait(&mut studio, 2);
@@ -225,6 +225,33 @@ fn a_3d_prefab_is_placed_on_the_ground() {
 #[test]
 fn looking_at_an_object_edits_nothing() {
     let (_project, mut studio) = yard();
+    // Off every step a slider's rail has, as a drag without snap leaves it.
+    let edits: Vec<_> = [
+        ("engine.transform", "xy", json!([1.234_567, -0.765_432])),
+        ("engine.transform", "z", json!(1.234_567)),
+        ("engine.transform", "scale_z", json!(0.123_456)),
+        (CAMERA, "exposure", json!(0.053_217)),
+    ]
+    .into_iter()
+    .map(
+        |(component, field, value)| engine_scene::command_bus::SceneEdit::Set {
+            entity: *studio.doc.entities.keys().next().unwrap(),
+            component: component.into(),
+            field: field.into(),
+            value,
+        },
+    )
+    .collect();
+    for edit in edits {
+        edit.execute(
+            &mut studio.undo,
+            &mut studio.doc,
+            &studio.registry,
+            &studio.prefabs,
+            None,
+        )
+        .unwrap();
+    }
     let mut window = side_panels();
     let ids: Vec<_> = studio.doc.entities.keys().copied().collect();
     let before = (studio.doc.clone(), studio.undo.revision());
@@ -350,4 +377,54 @@ fn a_placed_3d_prefab_has_a_gizmo_and_can_be_framed() {
         (focus[0] - 40.0).abs() < 1e-3 && (focus[2] - 7.5).abs() < 1e-3,
         "{focus:?}"
     );
+}
+
+/// A number typed into a box is the number stored, whatever steps its slider has.
+#[test]
+fn a_typed_number_is_stored_as_typed() {
+    let (_project, mut studio) = yard();
+    let id = *studio.doc.entities.keys().next().unwrap();
+    studio.select_entity(Some(id), false);
+    let mut window = side_panels();
+    window.wait(&mut studio, 2);
+    for (component, field, from, typed, stored) in [
+        ("engine.transform", "z", 77.0, "1.25", 1.25),
+        ("engine.transform", "scale_z", 78.0, "0.1", 0.1),
+        ("engine.transform", "scale_z", 78.0, "0.3", 0.3),
+        (CAMERA, "exposure", 57.0, "0.05", 0.05),
+        // Out of range is brought into it.
+        (CAMERA, "exposure", 57.0, "900", 64.0),
+    ] {
+        let edit = engine_scene::command_bus::SceneEdit::Set {
+            entity: id,
+            component: component.into(),
+            field: field.into(),
+            value: json!(from),
+        };
+        edit.execute(
+            &mut studio.undo,
+            &mut studio.doc,
+            &studio.registry,
+            &studio.prefabs,
+            None,
+        )
+        .unwrap();
+        window.wait(&mut studio, 2);
+        let text = format!("{from}");
+        let at = window
+            .rects_where(|_, v, _| v.is_some_and(|v| v == text || v == format!("{text}.0")))
+            .last()
+            .unwrap_or_else(|| panic!("no box shows {text}"))
+            .center();
+        window.click_at(&mut studio, at, egui::PointerButton::Primary);
+        for key in typed.chars() {
+            window.type_text(&mut studio, &key.to_string());
+            window.wait(&mut studio, 1);
+        }
+        window.key(&mut studio, Key::Enter, egui::Modifiers::NONE);
+        window.wait(&mut studio, 2);
+        let now = studio.resolve_effective_components(id).unwrap();
+        assert_eq!(now[component][field], json!(stored), "{field} {typed}");
+        assert_eq!(studio.last_error_banner, None, "{field} {typed}");
+    }
 }

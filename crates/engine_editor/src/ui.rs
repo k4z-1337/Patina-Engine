@@ -2159,7 +2159,7 @@ fn draw_entity_hierarchy(ui: &mut Ui, studio: &mut StudioState) {
 }
 
 /// Brings the selected entity, at `xy` of a 2D map, into view.
-fn frame_entity(studio: &mut StudioState, xy: Vec2) {
+pub(crate) fn frame_entity(studio: &mut StudioState, xy: Vec2) {
     if document_space(&studio.doc) == Space::ThreeD {
         crate::gizmo3d_ui::frame_selection_3d(studio);
     } else {
@@ -3011,9 +3011,27 @@ fn text_field(
     Some((json!(text), group))
 }
 
-/// The decimals a slider shows, and the largest change its rounding makes.
+/// The decimals a slider's rail sets.
 const SLIDER_DECIMALS: usize = 2;
-const SLIDER_ROUNDING: f64 = 0.005_01;
+
+/// The decimals a number box shows, and the largest change its rounding makes.
+const NUMBER_DECIMALS: usize = 4;
+const NUMBER_ROUNDING: f64 = 0.000_051;
+
+/// A number box, with the options `set` adds, that keeps what is typed as it is. Leaving a box
+/// parses its text again, so a change no larger than the text's rounding is no edit.
+fn number_box(
+    ui: &mut Ui,
+    value: &mut f64,
+    set: impl for<'a> FnOnce(egui::DragValue<'a>) -> egui::DragValue<'a>,
+) -> egui::Response {
+    let was = *value;
+    let number = ui.add(set(egui::DragValue::new(value)).max_decimals(NUMBER_DECIMALS));
+    if number.lost_focus() && (*value - was).abs() <= NUMBER_ROUNDING {
+        *value = was;
+    }
+    number
+}
 
 /// The decimals the rotation and direction fields show. Leaving one parses its text again, so a
 /// smaller change then is that rounding and not an edit.
@@ -3237,27 +3255,36 @@ pub(crate) fn render_field_widget(
                 ""
             };
             let resp = if let (Some(lo), Some(hi)) = (min, max) {
-                ui.add(
-                    egui::Slider::new(&mut v, lo..=hi)
-                        // Not `Always`, which rounds the stored value just by drawing it.
-                        .clamping(egui::SliderClamping::Edits)
-                        .step_by(step)
-                        .max_decimals(SLIDER_DECIMALS)
-                        .suffix(suffix),
-                )
+                ui.horizontal(|ui| {
+                    let rail = ui.add(
+                        egui::Slider::new(&mut v, lo..=hi)
+                            // Not `Always`, which rounds the stored value just by drawing it.
+                            .clamping(egui::SliderClamping::Edits)
+                            .step_by(step)
+                            .max_decimals(SLIDER_DECIMALS)
+                            // Its own number box would put what is typed on the rail's steps.
+                            .show_value(false),
+                    );
+                    if rail.changed() {
+                        // Rounding can leave the range.
+                        v = v.clamp(lo, hi);
+                    }
+                    let number = number_box(ui, &mut v, |drag| {
+                        drag.range(lo..=hi)
+                            .clamp_existing_to_range(false)
+                            .speed(step)
+                            .suffix(suffix)
+                    });
+                    rail.union(number)
+                })
+                .inner
             } else {
-                ui.add(egui::DragValue::new(&mut v).speed(step).suffix(suffix))
+                number_box(ui, &mut v, |drag| drag.speed(step).suffix(suffix))
             };
             if resp.hovered() || resp.has_focus() {
                 resp.clone().on_hover_text(field.tooltip);
             }
-            // Leaving a slider's number parses the text it shows, which is rounded.
-            let least = if min.is_some() && max.is_some() {
-                SLIDER_ROUNDING
-            } else {
-                1e-6
-            };
-            if resp.changed() && (v - orig).abs() > least {
+            if resp.changed() && (v - orig).abs() > 1e-6 {
                 let grp = Some(
                     *ui_state
                         .active_pointer_group
@@ -3303,8 +3330,8 @@ pub(crate) fn render_field_widget(
             let step = field.step.unwrap_or(1.0);
             let mut changed = false;
             ui.horizontal(|ui| {
-                let rx = ui.add(egui::DragValue::new(&mut x).prefix("X: ").speed(step));
-                let ry = ui.add(egui::DragValue::new(&mut y).prefix("Y: ").speed(step));
+                let rx = number_box(ui, &mut x, |drag| drag.prefix("X: ").speed(step));
+                let ry = number_box(ui, &mut y, |drag| drag.prefix("Y: ").speed(step));
                 changed = rx.changed() || ry.changed();
             });
             if changed && ((x - ox).abs() > 1e-6 || (y - oy).abs() > 1e-6) {
@@ -3366,8 +3393,8 @@ pub(crate) fn render_field_widget(
             let (mut v, mut changed) = (orig.clone(), false);
             ui.horizontal(|ui| {
                 for (c, axis) in v.iter_mut().zip(["X: ", "Y: ", "Z: "]) {
-                    let drag = egui::DragValue::new(c).prefix(axis);
-                    changed |= ui.add(drag.speed(field.step.unwrap_or(0.1))).changed();
+                    let step = field.step.unwrap_or(0.1);
+                    changed |= number_box(ui, c, |drag| drag.prefix(axis).speed(step)).changed();
                 }
             });
             if changed && v.iter().zip(&orig).any(|(a, b)| (a - b).abs() > 1e-6) {

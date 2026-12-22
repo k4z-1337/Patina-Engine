@@ -312,3 +312,46 @@ fn an_ldtk_import_onto_a_taken_target_is_refused() {
     assert_refused(&project, &mut studio, &rel, "ldtk");
     assert_eq!(fs::read(project.path(&rel)).unwrap(), KEEP);
 }
+
+/// A crash can leave unsaved work of a map that was never saved, or is gone. A new map of the
+/// other space could not recover it and would replace it at the first autosave, so its name is
+/// refused; one of the same space is made and offers it.
+#[test]
+fn new_scene_leaves_unsaved_work_of_the_other_space_alone() {
+    use engine_scene::{SceneDocument, document::Space};
+    let copy = "scenes/north.scene.json.autosave.json";
+    let flat = SceneDocument::new_template("North", 32);
+    for (left, taken) in [
+        (flat.to_json_pretty().unwrap(), Space::ThreeD),
+        (
+            SceneDocument::new_3d("North").to_json_pretty().unwrap(),
+            Space::TwoD,
+        ),
+    ] {
+        let project = Project::new();
+        fs::write(project.path(copy), &left).unwrap();
+        let mut studio = project.open();
+        let (doc, tree) = (studio.doc.clone(), project.tree());
+        studio.request_new_scene_in(taken, "North", 32);
+        let Some(StudioModal::NewScene {
+            refused: Some(why), ..
+        }) = &studio.modal
+        else {
+            panic!("{:?}", studio.modal);
+        };
+        assert!(why.contains("recovery"), "{why}");
+        studio.new_scene(taken, "North", 32);
+        assert_eq!((&studio.doc, project.tree()), (&doc, tree));
+        assert_eq!(fs::read_to_string(project.path(copy)).unwrap(), left);
+
+        let same = if taken == Space::TwoD {
+            Space::ThreeD
+        } else {
+            Space::TwoD
+        };
+        studio.new_scene(same, "North", 32);
+        assert_eq!(studio.modal, None);
+        assert_eq!(studio.scene_path, project.path("scenes/north.scene.json"));
+        assert_eq!(fs::read_to_string(project.path(copy)).unwrap(), left);
+    }
+}

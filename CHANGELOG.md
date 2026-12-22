@@ -14,24 +14,30 @@ All notable changes to the engine repository are documented in this file.
     and Studio turns their buttons off and says why.
   - `session_info`, `scene_summary` and `prefab_read` give the `space`, and
     `project_files` marks 3D prefabs. In a 3D map `session_info.unavailable` gives the
-    reason and lists the tools that need a 2D map.
+    reason and lists the `tools` that need a 2D map, and the `calls` of other tools that
+    do, such as `viewport` `pick`.
   - Renaming a script now updates a 3D map, prefab or recovery copy that names it. Before,
     the rename was refused.
+  - New Scene refuses a name that still has unsaved work from a crash, if that work is of
+    the other kind, 2D or 3D. The new map could not recover it and would replace it.
 - Prefabs can be created: in Studio with Files > **+ New** > **New prefab…**, and over
   MCP with `project_file_edit` `create` and a path ending in `.prefab.json`. A new
   prefab holds a name and a transform, and its ID is its file name.
   - Undo File Action removes one again. It is refused with `file_changed` once the
     prefab was edited, and with `file_in_use` while a map or a map's recovery copy
-    uses it. A prefab ID already in use is refused with `prefab_id_duplicate`.
+    uses it. It is refused with `recovery_present` while a crash-recovery copy of the
+    prefab is beside it. A prefab ID already in use is refused with `prefab_id_duplicate`.
   - The dry run of an undo now refuses whatever the undo itself would refuse, for
     scripts too.
 - Studio's Inspector no longer changes a value by showing it. A slider rounded a stored
   number to two decimals as soon as the object was selected, which made an edit nobody
-  asked for. Text that a field refuses now stays in its box with the reason, and
+  asked for. Leaving a number box without typing changes nothing either, and a typed
+  number is stored as typed, where a slider's box used to move it to the slider's
+  nearest step. Text that a field refuses now stays in its box with the reason, and
   **Put back** returns to the stored value.
 - An edit that newly breaks a rule between two fields of a component, such as a value
   that must stay below another, is refused with that rule's reason. A batch is judged
-  by what it leaves. A component already broken in the file can still be repaired one
+  by what it leaves, new objects included. A component already broken in the file can still be repaired one
   field at a time.
 - **Rust API compatibility.**
   - `ProjectFileHost` gains the required methods `prefab_registry` and

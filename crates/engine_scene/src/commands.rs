@@ -459,9 +459,19 @@ pub struct PlaceEntityCommand {
     initial_overrides: BTreeMap<String, Value>,
     assigned_id: Option<SceneEntityId>,
     label_text: String,
+    /// One of several edits, whose rules between fields are judged once all are applied.
+    in_batch: bool,
 }
 
 impl PlaceEntityCommand {
+    /// Leaves the rules between fields of `command`, when it places an entity, to the batch it
+    /// is part of: a later edit of the batch may complete the entity.
+    pub(crate) fn judge_with_batch(command: &mut dyn EditorCommand) {
+        if let Some(place) = command.as_any_mut().downcast_mut::<Self>() {
+            place.in_batch = true;
+        }
+    }
+
     /// Places an instance of `prefab_id` at `position` with optional initial component overrides.
     pub fn from_prefab_with_overrides(
         prefab_id: impl Into<String>,
@@ -476,6 +486,7 @@ impl PlaceEntityCommand {
             initial_overrides,
             assigned_id: None,
             label_text,
+            in_batch: false,
         }
     }
 
@@ -496,6 +507,7 @@ impl PlaceEntityCommand {
             initial_overrides: components,
             assigned_id: None,
             label_text: label.into(),
+            in_batch: false,
         }
     }
 
@@ -578,7 +590,9 @@ impl EditorCommand for PlaceEntityCommand {
             prefab: self.prefab_id.clone(),
             components: comps,
         };
-        if let Some(broken) = rules::new_fault(&record, space, registry, prefabs) {
+        if !self.in_batch
+            && let Some(broken) = rules::new_fault(&record, space, registry, prefabs)
+        {
             return Err(broken);
         }
 
@@ -615,6 +629,17 @@ impl EditorCommand for PlaceEntityCommand {
         Ok(())
     }
 
+    fn rule_faults(
+        &self,
+        doc: &SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Vec<RuleFault> {
+        self.assigned_id
+            .map(|id| rules::faults_of(doc, id, registry, prefabs))
+            .unwrap_or_default()
+    }
+
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
@@ -634,9 +659,33 @@ pub struct SetPropertyCommand {
     had_component_entry: bool,
     drag_group: Option<u64>,
     label_text: String,
+    /// The field already names a file that is moving ([`Self::following`]).
+    follows: bool,
 }
 
 impl SetPropertyCommand {
+    /// Points a stored file reference at the file's new path. The value takes no part in what a
+    /// document may hold, so one stored where its space has no use for it still follows its file.
+    #[cfg(feature = "project-files")]
+    pub(crate) fn following(
+        entity_id: SceneEntityId,
+        component_id: &str,
+        field_name: &str,
+        path: &str,
+        drag_group: Option<u64>,
+    ) -> Self {
+        Self {
+            follows: true,
+            ..Self::new(
+                entity_id,
+                component_id,
+                field_name,
+                Value::String(path.to_owned()),
+                drag_group,
+            )
+        }
+    }
+
     /// Constructs a validated property edit command.
     pub fn new(
         entity_id: SceneEntityId,
@@ -657,6 +706,7 @@ impl SetPropertyCommand {
             had_component_entry: false,
             drag_group,
             label_text,
+            follows: false,
         }
     }
 }
@@ -691,7 +741,11 @@ impl EditorCommand for SetPropertyCommand {
     ) -> Result<(), SceneSdkError> {
         // 1. Check the edit policy, then the component, field, and value constraints FIRST
         // (atomic no-op on error!).
-        let space = doc.space()?;
+        let space = if self.follows {
+            Space::TwoD
+        } else {
+            doc.space()?
+        };
         if let Some(desc) = registry.get(&self.component_id) {
             let stored = doc
                 .entities
@@ -2334,7 +2388,8 @@ fn keep_step<D>(
             .flat_map(|&k| entries[k].command.rule_faults(doc, registry, prefabs))
             .collect()
     };
-    let broken = faults(entries, doc);
+    let mut broken = faults(entries, doc);
+    broken.retain(|fault| fault.between);
     if broken.is_empty() {
         return Ok(());
     }

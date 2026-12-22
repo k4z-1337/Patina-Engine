@@ -157,6 +157,14 @@ pub fn game_frame_unavailable(got: &str) -> Value {
     })
 }
 
+/// Refuses a 3D `doc` for a host's game view, as the tools refuse it.
+///
+/// # Errors
+/// `scene_space_unsupported`, as an agent reads it.
+pub fn require_2d(doc: &engine_scene::SceneDocument) -> Result<(), Value> {
+    doc.require_2d().map_err(crate::session::scene_error)
+}
+
 /// Maximum fixed 20 Hz ticks one `viewport` `play` step call may advance (30 seconds).
 pub const MAX_PLAY_STEP_TICKS: u32 = 600;
 

@@ -1158,7 +1158,10 @@ impl Lender for SharedMap<'_, '_> {
             .render
             .as_mut()
             .ok_or_else(|| game_frame_unavailable("no renderer in this pump"))?;
-        let mut capture = |s: &StudioState| crate::observation::live(s, request, &mut **render);
+        let mut capture = |s: &StudioState| {
+            engine_mcp::embed::require_2d(&s.doc)?;
+            crate::observation::live(s, request, &mut **render)
+        };
         let studio = &mut *self.studio;
         if studio.undo.origin() == self.origin {
             return capture(studio);
@@ -1347,6 +1350,23 @@ fn game_frame_failure_returns_the_parked_tab_and_keeps_the_current_play_session(
     assert_eq!(studio.scene_path, active);
     assert_eq!(studio.undo.origin(), active_origin);
     assert!(studio.pie.is_some());
+}
+
+#[test]
+fn a_3d_map_has_no_game_frame() {
+    let mut studio = StudioState::new_with_sample();
+    studio.doc = engine_scene::SceneDocument::new_3d("Yard");
+    let origin = studio.undo.origin();
+    let mut never = |_: &StudioState| panic!("nothing is drawn");
+    let error = SharedMap {
+        studio: &mut studio,
+        origin,
+        activity: Default::default(),
+        render: Some(&mut never),
+    }
+    .game_frame()
+    .unwrap_err();
+    assert_eq!(error["code"], "scene_space_unsupported", "{error}");
 }
 
 #[cfg(test)]

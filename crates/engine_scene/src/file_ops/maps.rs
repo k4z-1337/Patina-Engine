@@ -173,6 +173,29 @@ pub fn read_ldtk(root: &Path, rel: &str) -> Result<String, SceneSdkError> {
     })
 }
 
+/// Refuses a new map in `space` at `target` (`rel` in the project) when a crash-recovery copy
+/// left there could not be recovered into it, being of the other space or unreadable: the map's
+/// own autosave would replace the only copy. One it can take is offered as usual.
+///
+/// # Errors
+/// `recovery_present`, with why the copy cannot be taken.
+pub fn ensure_recovery_fits(
+    target: &Path,
+    rel: &str,
+    space: crate::document::Space,
+) -> Result<(), SceneSdkError> {
+    match crate::document::map_recovery_offer(target, space) {
+        Some(Err(why)) => Err(issue(
+            "recovery_present",
+            &format!("{rel}{}", engine_upgrade::RECOVERY_COPY_SUFFIX),
+            "no recovery copy, or one the new map can recover",
+            why.to_string(),
+            "Use another name. To keep the unsaved work, make the map with the copy's own space, 2D or 3D, and recover it.",
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn no_recovery(target: &Path, rel: &str) -> Result<(), SceneSdkError> {
     let recovery = format!("{rel}{}", engine_upgrade::RECOVERY_COPY_SUFFIX);
     match fs::symlink_metadata(autosave_path_for(target)) {
