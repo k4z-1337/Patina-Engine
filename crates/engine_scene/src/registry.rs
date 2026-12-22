@@ -1033,9 +1033,9 @@ pub struct ComponentDescriptor {
     pub edit: EditPolicy,
     /// Checks rules that span several fields, on the component's complete resolved object
     /// (its defaults under what [`crate::EntityRecord::resolve_components`] gives), each field
-    /// already valid on its own. Run with [`Self::validate_resolved_object`]. A sparse
-    /// override cannot be judged by it, so [`Self::validate_object`] and [`Self::attach`]
-    /// never call it, and no edit, Play or export runs it yet.
+    /// already valid on its own. [`Self::validate_resolved_object`] runs it, and so does
+    /// [`Self::attach`], which Play, validation and export load a scene with. A sparse
+    /// override cannot be judged by it, so [`Self::validate_object`] never calls it.
     pub validate_resolved: Option<ResolvedCheck>,
     /// The documents the component is used in. In any other it is refused with
     /// [`FieldDetail::SpaceUnsupported`].
@@ -1347,8 +1347,8 @@ impl ComponentDescriptor {
     }
 
     /// The object an edit stores when it adds this component to a document in `space`: its
-    /// defaults there without the creation-only fields, which read as their defaults while not stored. Storing one would
-    /// fix it, and the component could not be removed again.
+    /// defaults there without the creation-only fields, which read as their defaults while not
+    /// stored. Storing one would fix it, and the component could not be removed again.
     #[cfg(feature = "project-files")]
     pub(crate) fn added_object(&self, space: Space) -> Value {
         let mut object = self.default_for(space);

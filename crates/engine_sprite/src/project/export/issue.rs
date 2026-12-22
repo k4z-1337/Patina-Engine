@@ -24,9 +24,7 @@ pub struct ExportIssue {
 
 /// A typed field refusal as an export issue carries it: the component, field and `axis` (the
 /// array item, when the field is a vector), the `detail` with its stable `code`
-/// (`out_of_range`, `f32_overflow`, `non_finite`, `quat_not_unit`, `vec3_not_unit`,
-/// `not_one_of`, `space_unsupported`) and
-/// parameters, the JSON refused as `got`, and the detail's repair `hint`. `field` is empty when
+/// ([`engine_scene::registry::FieldDetail::code`]) and parameters, the JSON refused as `got`, and the detail's repair `hint`. `field` is empty when
 /// the whole component is refused. MCP's `debug_session` start carries the same object.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ExportFieldRefusal {
