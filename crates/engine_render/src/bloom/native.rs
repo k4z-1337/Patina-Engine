@@ -6,6 +6,15 @@ use super::{
 };
 
 impl BloomChain {
+    /// Bytes of every level chain held, in all slots.
+    pub(crate) fn target_bytes(&self) -> u64 {
+        self.slots
+            .iter()
+            .flat_map(|slot| &slot.levels)
+            .map(|level| crate::gpu::texture_bytes(&level.texture))
+            .sum()
+    }
+
     pub(super) fn select_grid(
         &mut self,
         gpu: &GpuContext,

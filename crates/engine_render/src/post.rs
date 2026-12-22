@@ -916,6 +916,14 @@ impl PostStack {
         self.bloom.as_ref().and_then(BloomChain::level0_texture)
     }
 
+    /// Bytes of the post target and the bloom chains held now.
+    #[cfg(feature = "mesh3d")]
+    pub(crate) fn target_bytes(&self) -> u64 {
+        self.target()
+            .map_or(0, |t| crate::gpu::texture_bytes(t.texture()))
+            + self.bloom.as_ref().map_or(0, BloomChain::target_bytes)
+    }
+
     pub(crate) fn invalidate_image(&mut self, id: u64) {
         self.fog.invalidate_image(id);
     }

@@ -244,6 +244,20 @@ pub(super) struct NativeState {
 }
 
 impl NativeState {
+    pub(super) fn target_bytes(&self) -> u64 {
+        self.targets.as_ref().map_or(0, |t| {
+            [
+                Some(&t.depth),
+                t.msaa.as_ref(),
+                t.scaled.as_ref().map(|(view, _)| view),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|view| crate::gpu::texture_bytes(view.texture()))
+            .sum()
+        })
+    }
+
     pub(super) fn release_targets(&mut self) {
         self.targets = None;
         self.frame = None;

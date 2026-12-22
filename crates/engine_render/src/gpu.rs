@@ -542,6 +542,15 @@ impl Msaa4Support {
     }
 }
 
+/// Nominal bytes of a single-mip texture, without driver padding.
+#[cfg(feature = "mesh3d")]
+pub(crate) fn texture_bytes(texture: &wgpu::Texture) -> u64 {
+    texture
+        .format()
+        .theoretical_memory_footprint(texture.size())
+        * u64::from(texture.sample_count())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

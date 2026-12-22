@@ -2030,9 +2030,17 @@ fn hosted_mcp_capture_3d_uses_studio_renderer_supports_parked_maps_and_refuses_n
             false,
         )
         .unwrap();
-    // Warm steady-state pipeline/LUT/shrink allocations at Studio's 320x180 view size + one small
-    // off-size capture first, then assert a large 1024x1024 (2048x2048 native 4x MSAA) capture
-    // retains zero extra `wgpu` user textures after returning!
+    // The same settings drawn at 1024x1024 show what a capture would leave behind: at least a
+    // 2048x2048 depth and colour texture, four samples each where the GPU has them.
+    let _ = r3d.render_studio_3d(None, &studio, [1024, 1024], None);
+    let unreleased = r3d.inner_renderer().frame_target_bytes_3d();
+    assert!(
+        unreleased >= 2048 * 2048 * 8,
+        "the byte count must see the large targets, got {unreleased}"
+    );
+
+    // Back to Studio's own view size, then one small off-size capture so the texture count
+    // below starts from a steady state.
     let _ = r3d.render_studio_3d(None, &studio, [320, 180], None);
     let _ = r3d
         .capture_studio_3d_png(&studio, [256, 256], Some([0, 0, 64, 64]), None, None)
@@ -2053,10 +2061,17 @@ fn hosted_mcp_capture_3d_uses_studio_renderer_supports_parked_maps_and_refuses_n
         .unwrap();
     assert_eq!(big_cap.status.native_size_px, [2048, 2048]);
     assert_eq!(r3d.target_size(), [320, 180]);
+    // Only the 64x64 post target that the release shrinks to may stay.
+    let kept = r3d.inner_renderer().frame_target_bytes_3d();
+    assert!(
+        kept <= 64 * 64 * 4,
+        "an off-size capture kept {kept} bytes of GPU targets"
+    );
     let _ = device.poll(wgpu::PollType::Wait {
         submission_index: None,
         timeout: None,
     });
+    // A handle count says nothing about size. It only shows that captures do not pile up.
     if let (Some(before), Some(after)) = (
         tex_before,
         r3d.inner_renderer()
@@ -2067,7 +2082,7 @@ fn hosted_mcp_capture_3d_uses_studio_renderer_supports_parked_maps_and_refuses_n
     ) {
         assert!(
             after <= before,
-            "transient large-capture GPU textures must be released after off-size capture: before={before}, after={after}"
+            "captures must not pile up GPU textures: before={before}, after={after}"
         );
     }
 

@@ -76,6 +76,11 @@ impl<T> PerSlot<T> {
         }
     }
 
+    #[cfg(feature = "mesh3d")]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        self.0.iter().flatten()
+    }
+
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.0.iter_mut().filter_map(Option::as_mut)
     }

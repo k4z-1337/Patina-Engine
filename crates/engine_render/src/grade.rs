@@ -308,6 +308,22 @@ impl GradePass {
         self.allocations
     }
 
+    /// Bytes of the scratch and lamp-share textures held, in all slots.
+    #[cfg(feature = "mesh3d")]
+    pub(crate) fn target_bytes(&self) -> u64 {
+        use crate::gpu::texture_bytes;
+        self.slots
+            .iter()
+            .map(|slot| {
+                texture_bytes(&slot.texture)
+                    + slot
+                        .share
+                        .as_ref()
+                        .map_or(0, |view| texture_bytes(view.texture()))
+            })
+            .sum()
+    }
+
     fn ensure_lut(
         &mut self,
         gpu: &GpuContext,

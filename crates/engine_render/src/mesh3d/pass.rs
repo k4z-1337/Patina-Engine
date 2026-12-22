@@ -1120,6 +1120,11 @@ impl Mesh3dState {
         self.stats = Mesh3dFrameStats::default();
     }
 
+    /// Bytes of the native targets and the shadow atlas held now.
+    pub(crate) fn target_bytes(&self) -> u64 {
+        self.native.target_bytes() + self.shadow_binding.resident_atlas_bytes()
+    }
+
     /// Returns `true` when a `Depth24Plus` directional shadow atlas texture is currently resident.
     pub fn has_resident_shadow_atlas(&self) -> bool {
         self.shadow_binding.has_resident_atlas()

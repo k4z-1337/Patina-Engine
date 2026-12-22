@@ -1579,6 +1579,17 @@ impl Renderer {
         }
     }
 
+    /// Nominal bytes of the textures a 3D frame holds: native colour and depth, shadow atlas,
+    /// grade copy, post target and bloom. Leaves out the pixel scene canvas, the 2D shadow
+    /// mask, uploaded art and driver padding.
+    #[doc(hidden)]
+    pub fn frame_target_bytes_3d(&self) -> u64 {
+        self.mesh3d
+            .as_ref()
+            .map_or(0, crate::mesh3d::Mesh3dState::target_bytes)
+            + self.look.target_bytes()
+    }
+
     #[doc(hidden)]
     pub fn has_resident_shadow_atlas_3d(&self) -> bool {
         self.mesh3d

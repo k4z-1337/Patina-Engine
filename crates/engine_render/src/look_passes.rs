@@ -388,6 +388,12 @@ impl LookPasses {
             + self.post.allocations()
     }
 
+    /// Bytes of the grade, post and bloom textures held now.
+    #[cfg(feature = "mesh3d")]
+    pub(crate) fn target_bytes(&self) -> u64 {
+        self.grade.as_ref().map_or(0, GradePass::target_bytes) + self.post.target_bytes()
+    }
+
     pub(crate) fn invalidate_image(&mut self, image: u64) {
         if let Some(pass) = &mut self.lit {
             pass.invalidate_image(image);
