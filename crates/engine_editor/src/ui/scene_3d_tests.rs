@@ -310,10 +310,10 @@ fn a_3d_map_is_made_from_the_new_scene_window() {
     assert_eq!(studio.doc, expected);
 }
 
-/// Play and Export are off on a 3D map, whoever asks, and say the reason MCP gives. The
-/// first-steps card says which of its steps need a 2D map.
+/// Export is off on a 3D map and says the reason MCP gives, while Play runs and completes its
+/// first-step item. The first-steps card says painting needs a 2D map.
 #[test]
-fn a_3d_map_offers_no_play_or_export_and_says_why() {
+fn a_3d_map_plays_while_export_and_painting_stay_2d_only() {
     let (_project, mut studio) = yard();
     let reason = studio.no_game_reason().unwrap();
     assert!(reason.contains("3D"), "{reason}");
@@ -324,16 +324,22 @@ fn a_3d_map_offers_no_play_or_export_and_says_why() {
     assert_eq!(studio.last_error_banner, None);
     let mut window = whole_window();
     window.wait(&mut studio, 3);
-    assert!(shown(&window, "Painting and Play need a 2D map."));
+    assert!(shown(&window, "Painting needs a 2D map."));
+    studio.execute_command_action(CommandAction::TogglePlayStop);
+    assert!(studio.pie.is_some());
+    assert_eq!(studio.last_error_banner, None);
     studio.execute_command_action(CommandAction::TogglePlayStop);
     assert!(studio.pie.is_none());
-    let banner = studio.last_error_banner.as_deref().unwrap_or_default();
-    assert!(banner.contains(&reason), "{banner}");
+    assert!(
+        studio
+            .first_steps()
+            .done(engine_scene::first_steps::Step::Play)
+    );
 
     studio.new_scene(Space::TwoD, "Flat", 32);
     assert_eq!(studio.no_game_reason(), None);
     window.wait(&mut studio, 3);
-    assert!(!shown(&window, "Painting and Play need a 2D map."));
+    assert!(!shown(&window, "Painting needs a 2D map."));
 }
 
 /// A placed 3D prefab is an object like any other: it has a gizmo, and a problem with it brings

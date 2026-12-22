@@ -537,7 +537,7 @@ pub fn fingerprint_content(
 
 /// Refuses a 3D scene that holds tile layers: nothing in 3D reads or edits them, so they could
 /// not be seen or removed in Patina.
-pub(super) fn refuse_tile_layers(doc: &SceneDocument) -> Result<(), SceneSdkError> {
+pub(crate) fn refuse_tile_layers(doc: &SceneDocument) -> Result<(), SceneSdkError> {
     if doc.tile_layers.is_empty() {
         return Ok(());
     }

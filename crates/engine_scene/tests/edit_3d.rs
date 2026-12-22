@@ -601,7 +601,15 @@ fn validation_judges_a_3d_scene_as_3d() {
         .map(|p| (p.entity.map(|id| id.0), p.code))
         .collect()
     };
-    assert_eq!(problems(&map), []);
+    let expected_readiness: &[(Option<u64>, Option<&'static str>)] = if cfg!(feature = "mesh3d") {
+        &[
+            (None, Some("no_active_camera")),
+            (None, Some("no_active_light")),
+        ]
+    } else {
+        &[]
+    };
+    assert_eq!(problems(&map), expected_readiness);
 
     // One fault to an entity, each as a file could hold it, and each with its own code.
     for (id, prefab, components) in [

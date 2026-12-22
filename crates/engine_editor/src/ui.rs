@@ -411,23 +411,28 @@ fn draw_studio_ui_frame(
         if ctx.input(|i| i.key_pressed(Key::F9)) && studio.modal.is_none() {
             ui_state.comments.toggle(studio);
         }
-        let editing = ctx.egui_wants_keyboard_input() || studio.workspace.mcp;
-        let movement = if editing {
-            Vec2::ZERO
+        if document_space(&studio.doc) == Space::ThreeD {
+            studio.advance_play(dt_secs, Vec2::ZERO, false);
         } else {
-            let keyboard = gather_play_movement_input(&ctx);
-            if keyboard == Vec2::ZERO && studio.modal.is_none() && !studio.command_palette_open {
-                ui_state.pad_movement
+            let editing = ctx.egui_wants_keyboard_input() || studio.workspace.mcp;
+            let movement = if editing {
+                Vec2::ZERO
             } else {
-                keyboard
-            }
-        };
-        let interact = !editing
-            && ctx.input(|i| {
-                i.key_pressed(Key::Space)
-                    || (i.key_pressed(Key::E) && !(i.modifiers.command && i.modifiers.shift))
-            });
-        studio.advance_play(dt_secs, movement, interact);
+                let keyboard = gather_play_movement_input(&ctx);
+                if keyboard == Vec2::ZERO && studio.modal.is_none() && !studio.command_palette_open
+                {
+                    ui_state.pad_movement
+                } else {
+                    keyboard
+                }
+            };
+            let interact = !editing
+                && ctx.input(|i| {
+                    i.key_pressed(Key::Space)
+                        || (i.key_pressed(Key::E) && !(i.modifiers.command && i.modifiers.shift))
+                });
+            studio.advance_play(dt_secs, movement, interact);
+        }
         ctx.request_repaint();
     } else {
         ui_state.comments.stop();
@@ -4042,6 +4047,60 @@ fn draw_central_workspace(
                     ui, ctx, rect, &response, studio, ui_state,
                 );
                 game_menu_ui::draw(ui, rect, studio);
+                return;
+            }
+
+            if document_space(&studio.doc) == Space::ThreeD && studio.pie.is_some() {
+                ui_state.viewport_rect = Some(rect);
+                ui_state.hovered_world_pos = None;
+                ui_state.renderer3d_glb_target = None;
+                ui_state.renderer3d_pixel_size =
+                    [rect.width(), rect.height()].map(|s| f64::from(s) * f64::from(ppp));
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(18, 23, 29));
+                if let Some(tex_id) = ui_state.renderer3d_tex_id {
+                    ui.painter().image(
+                        tex_id,
+                        rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::ZERO,
+                    Stroke::new(2.0, p.copper),
+                    StrokeKind::Inside,
+                );
+                let pill_text = if studio.comment_paused() {
+                    format!(
+                        "Play · Paused (F9) · Tick {} · 60 Hz",
+                        studio.pie.as_ref().map_or(0, |pie| pie.world_tick)
+                    )
+                } else {
+                    format!(
+                        "Play · Tick {} · 60 Hz · Esc Stop",
+                        studio.pie.as_ref().map_or(0, |pie| pie.world_tick)
+                    )
+                };
+                let pill_pos = Pos2::new(rect.min.x + 12.0, rect.min.y + 12.0);
+                let galley = ui.painter().layout_no_wrap(
+                    pill_text,
+                    egui::FontId::proportional(12.0),
+                    p.text_primary,
+                );
+                let pill_rect =
+                    Rect::from_min_size(pill_pos, galley.size() + egui::vec2(16.0, 10.0));
+                ui.painter()
+                    .rect_filled(pill_rect, CornerRadius::same(6), p.bg_overlay);
+                ui.painter().rect_stroke(
+                    pill_rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, p.copper),
+                    StrokeKind::Inside,
+                );
+                ui.painter()
+                    .galley(pill_pos + egui::vec2(8.0, 5.0), galley, p.text_primary);
                 return;
             }
 

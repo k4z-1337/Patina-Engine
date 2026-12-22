@@ -110,6 +110,34 @@ impl StudioRenderer3d {
         glb_override: Option<(&str, CameraRig3d)>,
     ) -> Renderer3dRuntimeStatus {
         let project_root = resolve_project_root(studio);
+        let out_px = requested_output_px.map(Into::into);
+        if glb_override.is_none()
+            && engine_scene::viewport::gizmo3d::document_space(&studio.doc)
+                == engine_scene::document::Space::ThreeD
+            && let Some(pie) = studio.pie.as_ref()
+        {
+            match self.inner.render_game_world_to_display_target(
+                Some(&project_root),
+                pie.session.world(),
+                out_px,
+            ) {
+                Ok((status, resized)) => {
+                    if resized && let (Some(ui), Some(id)) = (egui_renderer, self.egui_tex_id) {
+                        ui.update_egui_texture_from_wgpu_texture(
+                            &self.inner.inner_renderer().gpu().device,
+                            self.inner.target_view(),
+                            wgpu::FilterMode::Linear,
+                            id,
+                        );
+                    }
+                    return status;
+                }
+                Err(err) => {
+                    log::error!("3D Play viewport render refused: {err}");
+                    return self.inner.inactive_status();
+                }
+            }
+        }
         let settings = studio.renderer_3d();
         let selected = collect_selected(studio);
         let clear_rgba8 = clear_for_theme(studio.theme);
@@ -135,9 +163,7 @@ impl StudioRenderer3d {
             clear_rgba8,
             target,
         };
-        let (status, resized) = self
-            .inner
-            .render_to_display_target(&inputs, requested_output_px.map(Into::into));
+        let (status, resized) = self.inner.render_to_display_target(&inputs, out_px);
         if resized && let (Some(ui), Some(id)) = (egui_renderer, self.egui_tex_id) {
             ui.update_egui_texture_from_wgpu_texture(
                 &self.inner.inner_renderer().gpu().device,
@@ -147,6 +173,39 @@ impl StudioRenderer3d {
             );
         }
         status
+    }
+
+    /// Captures a clean `width × height` (`640×360`) RGBA8 3D game frame for `studio` in either
+    /// 3D Play mode (`studio.pie`'s live world) or 3D Edit mode (instantiating `studio.doc` into a
+    /// temporary world), without disturbing Studio's live `egui` display texture.
+    pub fn capture_game_frame_3d(
+        &mut self,
+        studio: &StudioState,
+        width: u32,
+        height: u32,
+    ) -> Result<engine_debug::RgbaImage, String> {
+        let project_root = resolve_project_root(studio);
+        if let Some(pie) = studio.pie.as_ref() {
+            let (img, _) = self.inner.capture_game_world_rgba8(
+                Some(&project_root),
+                pie.session.world(),
+                [width, height],
+                None,
+            )?;
+            return Ok(img);
+        }
+        let mut scratch_world = engine_core::World::new();
+        studio
+            .doc
+            .instantiate(&mut scratch_world, &studio.registry, &studio.prefabs)
+            .map_err(|e| e.to_string())?;
+        let (img, _) = self.inner.capture_game_world_rgba8(
+            Some(&project_root),
+            &scratch_world,
+            [width, height],
+            None,
+        )?;
+        Ok(img)
     }
 
     /// Captures a PNG screenshot of `studio`'s 3D Viewport Stage or `.glb` Inspector into a

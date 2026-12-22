@@ -878,6 +878,10 @@ impl SceneValidator for StarterSceneValidator {
     ) {
         // Painted terrain, the painted map's bounds and patrols are a 2D map's.
         if doc.space().is_ok_and(|space| space == Space::ThreeD) {
+            #[cfg(feature = "mesh3d")]
+            crate::play3d::camera_and_light_problems_3d(doc, registry, prefabs, out);
+            #[cfg(not(feature = "mesh3d"))]
+            let _ = (registry, prefabs, out);
             return;
         }
         let total_tiles: usize = doc

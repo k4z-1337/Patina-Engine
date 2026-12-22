@@ -156,6 +156,11 @@ fn load(world: &mut World, res: &mut Resources) {
     else {
         return;
     };
+    if let Err(error) = doc.require_2d() {
+        eprintln!("2D player refused non-2D scene: {error}");
+        res.remove::<Loading>();
+        return;
+    }
     let projection = match doc.game_projection() {
         Ok(projection) => projection,
         Err(error) => {

@@ -209,6 +209,21 @@ struct CachedGlbScene {
     last_used_frame: u64,
 }
 
+#[derive(Clone, PartialEq)]
+struct GameMeshOwnerSig {
+    id: SceneEntityId,
+    parent: Option<SceneEntityId>,
+    mesh: Option<AuthoredMesh3d>,
+    stamp: Option<GlbStamp>,
+}
+
+struct CachedGameBatch3d {
+    signature: Vec<GameMeshOwnerSig>,
+    world: World,
+    entities: BTreeMap<SceneEntityId, engine_core::Entity>,
+    _resolved: engine_mesh::ResolvedMeshes3d,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct MaterialCacheKey {
     rgba8: [u8; 4],
@@ -264,6 +279,7 @@ pub struct PreviewRenderer3d {
     glb_override_cache: BTreeMap<(u64, bool), Handle<StandardMaterial3d>>,
     glb_cache: BTreeMap<String, CachedGlbScene>,
     retired_glb_scenes: Vec<GltfSceneAsset>,
+    cached_game_batch: Option<CachedGameBatch3d>,
     frame_index: u64,
     target_tex: wgpu::Texture,
     target_view: wgpu::TextureView,
@@ -343,6 +359,7 @@ impl PreviewRenderer3d {
             glb_override_cache: BTreeMap::new(),
             glb_cache: BTreeMap::new(),
             retired_glb_scenes: Vec::new(),
+            cached_game_batch: None,
             frame_index: 0,
             target_tex,
             target_view,
@@ -670,6 +687,12 @@ impl PreviewRenderer3d {
             .insert(DirectionalShadowSettings3d::disabled());
         let _ = self.sim_resources.remove::<SkyDomeSettings3d>();
         let _ = self.sim_resources.remove::<HeightFogSettings3d>();
+        let _ = self
+            .sim_resources
+            .remove::<engine_core::RenderOrderContract3d>();
+        let _ = self
+            .sim_resources
+            .remove::<engine_render::mesh3d::Camera3dOverride>();
         self.sim_resources.insert(LookSettings {
             quality: LookQuality::High,
             gl_quality_cap: LookQuality::High,
@@ -780,6 +803,12 @@ impl PreviewRenderer3d {
         self.sim_resources.insert(map_tonemap(settings.tonemap));
         let _ = self.sim_resources.remove::<SkyDomeSettings3d>();
         let _ = self.sim_resources.remove::<HeightFogSettings3d>();
+        let _ = self
+            .sim_resources
+            .remove::<engine_core::RenderOrderContract3d>();
+        let _ = self
+            .sim_resources
+            .remove::<engine_render::mesh3d::Camera3dOverride>();
         let _ = self.sim_resources.remove::<DirectionalShadowSettings3d>();
         let _ = self.sim_resources.remove::<LookSettings>();
 
@@ -843,6 +872,527 @@ impl PreviewRenderer3d {
         }
     }
 
+    /// Drops any cached live 3D game-world mesh resolution batch so unused `.glb` assets release
+    /// on the next `AssetServer::pump`.
+    pub fn drop_cached_game_batch(&mut self) {
+        self.cached_game_batch = None;
+    }
+
+    /// Renders a live 3D game [`World`] into `self.target_tex` (`surface = "game_3d"`), resizing
+    /// the primary display target if needed. Uses the winning active visible authored [`Camera3d`]
+    /// and authored lights/meshes with zero editor floor, proxy boxes, beacon, or fallback sun.
+    pub fn render_game_world_to_display_target(
+        &mut self,
+        project_root: Option<&Path>,
+        world: &World,
+        requested_output_px: [f64; 2],
+    ) -> Result<(Renderer3dRuntimeStatus, bool), String> {
+        let [w, h] = requested_output_px;
+        let resized = self.ensure_size(whole_px(w), whole_px(h));
+        let external = ExternalTarget {
+            view: self.target_view.clone(),
+            size: UVec2::new(self.target_size[0], self.target_size[1]),
+            format: Self::TARGET_FORMAT,
+        };
+        let status =
+            self.render_game_world_into_target(project_root, world, &external, None, "game_3d")?;
+        Ok((status, resized))
+    }
+
+    /// Renders a live 3D game [`World`] into a dedicated offscreen `[width, height]` texture
+    /// (`640×360` for `game_frame`, `--screenshot-game-frame`, and `debug_session` `capture`),
+    /// reading back straight RGBA8 pixels without disturbing Studio's live `egui` target.
+    pub fn capture_game_world_rgba8(
+        &mut self,
+        project_root: Option<&Path>,
+        world: &World,
+        requested_size_px: [u32; 2],
+        focus_entity: Option<SceneEntityId>,
+    ) -> Result<(RgbaImage, Renderer3dRuntimeStatus), String> {
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.capture_game_world_rgba8_inner(
+                project_root,
+                world,
+                requested_size_px,
+                focus_entity,
+            )
+        }));
+        match caught {
+            Ok(result) => result,
+            Err(panic) => {
+                self.renderer.drop_frame_passes();
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    fn capture_game_world_rgba8_inner(
+        &mut self,
+        project_root: Option<&Path>,
+        world: &World,
+        requested_size_px: [u32; 2],
+        focus_entity: Option<SceneEntityId>,
+    ) -> Result<(RgbaImage, Renderer3dRuntimeStatus), String> {
+        let [w, h] = requested_size_px;
+        if w == 0 || h == 0 {
+            return Err(format!(
+                "Requested 3D game capture size {w}x{h} must be non-zero."
+            ));
+        }
+        if w > self.max_texture_dimension_2d || h > self.max_texture_dimension_2d {
+            return Err(format!(
+                "Game frame {w}x{h} exceeds the GPU's {}px limit.",
+                self.max_texture_dimension_2d
+            ));
+        }
+        let needs_shrink = requested_size_px != self.target_size;
+        let capture_tex = create_target_texture(
+            &self.renderer.gpu().device,
+            w,
+            h,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let capture_view = capture_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let external = ExternalTarget {
+            view: capture_view,
+            size: UVec2::new(w, h),
+            format: Self::TARGET_FORMAT,
+        };
+        let status_res = self.render_game_world_into_target(
+            project_root,
+            world,
+            &external,
+            focus_entity,
+            "game_3d",
+        );
+        let status = match status_res {
+            Ok(s) => s,
+            Err(err) => {
+                drop(external);
+                drop(capture_tex);
+                if needs_shrink {
+                    self.release_transient_capture_targets();
+                }
+                return Err(err);
+            }
+        };
+        let rgba8_res = read_texture_rgba8(self.renderer.gpu(), &capture_tex);
+        drop(external);
+        drop(capture_tex);
+        if needs_shrink {
+            self.release_transient_capture_targets();
+        }
+        let rgba8 = rgba8_res.map_err(|e| format!("Could not read back 3D game pixels: {e}"))?;
+        let image = RgbaImage::from_raw(w, h, rgba8)?;
+        Ok((image, status))
+    }
+
+    /// Captures an offscreen PNG + SHA-256 of a live 3D game [`World`] (used by MCP `debug_session` `capture`).
+    pub fn capture_game_world_png(
+        &mut self,
+        project_root: Option<&Path>,
+        world: &World,
+        requested_size_px: [u32; 2],
+        focus_entity: Option<SceneEntityId>,
+    ) -> Result<Capture3dRaw, String> {
+        let [w, h] = requested_size_px;
+        let (img, status) =
+            self.capture_game_world_rgba8(project_root, world, requested_size_px, focus_entity)?;
+        let png = crop_and_encode_png(&img.rgba8, [w, h], [0, 0, w, h])?;
+        let sha256 = sha256_hex(&png);
+        Ok(Capture3dRaw {
+            png,
+            sha256,
+            size: [w, h],
+            crop: [0, 0, w, h],
+            backend: self.backend_name.to_owned(),
+            adapter: self.adapter_name.clone(),
+            status,
+        })
+    }
+
+    fn sync_game_batch(
+        &mut self,
+        project_root: Option<&Path>,
+        source: &World,
+    ) -> Result<(), String> {
+        let mut records = Vec::new();
+        for (entity, id) in source
+            .query::<(engine_core::Entity, &SceneEntityId)>()
+            .iter()
+        {
+            records.push((*id, entity));
+        }
+        records.sort_unstable_by_key(|(id, _)| *id);
+
+        let mut signature = Vec::with_capacity(records.len());
+        for &(id, entity) in &records {
+            let parent = source
+                .get::<&engine_ecs::Parent>(entity)
+                .ok()
+                .and_then(|p| source.get::<&SceneEntityId>(p.0).ok().map(|r| *r));
+            let mesh = source
+                .get::<&AuthoredMesh3d>(entity)
+                .ok()
+                .map(|m| (*m).clone());
+            let stamp = if let Some(m) = &mesh
+                && m.source == AuthoredMeshSource3d::Glb
+            {
+                let root = project_root.ok_or_else(|| {
+                    format!(
+                        "missing_project_root at entities[{}].glb: a project root is required to load `{}`.",
+                        id.0, m.glb
+                    )
+                })?;
+                let full_path = confined_join(root, &m.glb).map_err(|reason| {
+                    format!(
+                        "path_outside_project at entities[{}].glb: Project files stay inside the project: {reason}.",
+                        id.0
+                    )
+                })?;
+                let meta = fs::symlink_metadata(&full_path).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        format!(
+                            "glb_not_found at entities[{}].glb: No `.glb` file exists at `{}`.",
+                            id.0, m.glb
+                        )
+                    } else {
+                        format!("glb_unreadable at entities[{}].glb: {e}", id.0)
+                    }
+                })?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(format!(
+                        "glb_not_regular_file at entities[{}].glb: `{}` is not a regular file.",
+                        id.0, m.glb
+                    ));
+                }
+                Some(GlbStamp::from_meta(full_path, &meta))
+            } else {
+                None
+            };
+            signature.push(GameMeshOwnerSig {
+                id,
+                parent,
+                mesh,
+                stamp,
+            });
+        }
+
+        let reuse = self
+            .cached_game_batch
+            .as_ref()
+            .is_some_and(|b| b.signature == signature);
+
+        if !reuse {
+            self.cached_game_batch = None;
+            let mut batch_world = World::new();
+            let mut entity_map = BTreeMap::new();
+            for &(id, src_entity) in &records {
+                let tf = source
+                    .get::<&Transform>(src_entity)
+                    .ok()
+                    .map_or(Transform::IDENTITY, |r| *r);
+                let prev = source
+                    .get::<&engine_core::PreviousTransform>(src_entity)
+                    .ok()
+                    .map_or(engine_core::PreviousTransform(tf), |r| *r);
+                let dst = batch_world.spawn((
+                    id,
+                    engine_core::RenderOrderKey3d::root(id.0),
+                    tf,
+                    prev,
+                    engine_core::GlobalTransform::from(tf),
+                ));
+                if let Ok(vis) = source.get::<&engine_core::Visibility>(src_entity) {
+                    let _ = batch_world.insert_one(dst, *vis);
+                }
+                if let Ok(cam) = source.get::<&Camera3d>(src_entity) {
+                    let _ = batch_world.insert_one(dst, (*cam).clone());
+                }
+                if let Ok(light) = source.get::<&Light3d>(src_entity) {
+                    let _ = batch_world.insert_one(dst, *light);
+                }
+                entity_map.insert(id, dst);
+            }
+            for sig in &signature {
+                if let Some(pid) = sig.parent {
+                    let parent_dst = *entity_map.get(&pid).ok_or_else(|| {
+                        format!(
+                            "hierarchy_parent_missing at entities[{}].parent: missing parent {}",
+                            sig.id.0, pid.0
+                        )
+                    })?;
+                    let child_dst = entity_map[&sig.id];
+                    let _ = batch_world.insert_one(child_dst, engine_ecs::Parent(parent_dst));
+                }
+            }
+            engine_ecs::propagate_hierarchy_3d(
+                &mut batch_world,
+                engine_mesh::MAX_HIERARCHY_DEPTH_3D,
+            )
+            .map_err(|e| e.to_string())?;
+
+            let mut glb_bytes_by_path: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            for sig in &signature {
+                if let Some(m) = &sig.mesh
+                    && m.source == AuthoredMeshSource3d::Glb
+                    && !glb_bytes_by_path.contains_key(&m.glb)
+                {
+                    let root = project_root.expect("checked above");
+                    let bytes = read_confined_project_glb_bytes(root, &m.glb).map_err(|f| {
+                        format!(
+                            "{} at entities[{}].glb ({}): {} {}",
+                            f.code, sig.id.0, f.path, f.message, f.hint
+                        )
+                    })?;
+                    glb_bytes_by_path.insert(m.glb.clone(), bytes);
+                }
+            }
+
+            let mut requests = Vec::new();
+            for sig in &signature {
+                let Some(m) = &sig.mesh else {
+                    continue;
+                };
+                let tint = m
+                    .tint_color()
+                    .map_err(|e| format!("invalid_mesh3d at entities[{}].tint: {e}", sig.id.0))?;
+                let mesh_source = match m.source {
+                    AuthoredMeshSource3d::Box => engine_mesh::MeshSource3d::Box,
+                    AuthoredMeshSource3d::Plane => engine_mesh::MeshSource3d::Plane,
+                    AuthoredMeshSource3d::Sphere => engine_mesh::MeshSource3d::Sphere,
+                    AuthoredMeshSource3d::Glb => engine_mesh::MeshSource3d::Glb {
+                        path: m.glb.as_str(),
+                        bytes: glb_bytes_by_path[m.glb.as_str()].as_slice(),
+                    },
+                };
+                requests.push(engine_mesh::MeshRequest3d {
+                    scene_entity: sig.id.0,
+                    owner: entity_map[&sig.id],
+                    source: mesh_source,
+                    tint,
+                    cast_shadows: m.cast_shadows,
+                    receive_shadows: m.receive_shadows,
+                });
+            }
+
+            let resolved =
+                engine_mesh::resolve_meshes_3d(&mut batch_world, &mut self.assets, &requests)
+                    .map_err(|e| e.to_string())?;
+            self.cached_game_batch = Some(CachedGameBatch3d {
+                signature,
+                world: batch_world,
+                entities: entity_map,
+                _resolved: resolved,
+            });
+        } else if let Some(batch) = self.cached_game_batch.as_mut() {
+            for &(id, src_entity) in &records {
+                let dst = batch.entities[&id];
+                let tf = source
+                    .get::<&Transform>(src_entity)
+                    .ok()
+                    .map_or(Transform::IDENTITY, |r| *r);
+                let prev = source
+                    .get::<&engine_core::PreviousTransform>(src_entity)
+                    .ok()
+                    .map_or(engine_core::PreviousTransform(tf), |r| *r);
+                if let Ok(mut dst_tf) = batch.world.get::<&mut Transform>(dst) {
+                    *dst_tf = tf;
+                }
+                if let Ok(mut dst_prev) =
+                    batch.world.get::<&mut engine_core::PreviousTransform>(dst)
+                {
+                    *dst_prev = prev;
+                }
+                match source.get::<&engine_core::Visibility>(src_entity) {
+                    Ok(vis) => {
+                        let _ = batch.world.insert_one(dst, *vis);
+                    }
+                    Err(_) => {
+                        let _ = batch.world.remove_one::<engine_core::Visibility>(dst);
+                    }
+                }
+                match source.get::<&Camera3d>(src_entity) {
+                    Ok(cam) => {
+                        let _ = batch.world.insert_one(dst, (*cam).clone());
+                    }
+                    Err(_) => {
+                        let _ = batch.world.remove_one::<Camera3d>(dst);
+                    }
+                }
+                match source.get::<&Light3d>(src_entity) {
+                    Ok(light) => {
+                        let _ = batch.world.insert_one(dst, *light);
+                    }
+                    Err(_) => {
+                        let _ = batch.world.remove_one::<Light3d>(dst);
+                    }
+                }
+            }
+            engine_ecs::propagate_hierarchy_3d(
+                &mut batch.world,
+                engine_mesh::MAX_HIERARCHY_DEPTH_3D,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn render_game_world_into_target(
+        &mut self,
+        project_root: Option<&Path>,
+        source: &World,
+        external: &ExternalTarget,
+        focus_entity: Option<SceneEntityId>,
+        surface_label: &'static str,
+    ) -> Result<Renderer3dRuntimeStatus, String> {
+        self.begin_frame();
+        self.sync_game_batch(project_root, source)?;
+        let batch = self
+            .cached_game_batch
+            .as_ref()
+            .expect("sync_game_batch populates cached_game_batch");
+
+        let active_cam = engine_scene::select_active_camera_3d(&batch.world).ok_or_else(|| {
+            "no_active_camera: 3D game rendering requires at least one active, visible engine.camera3d entity.".to_owned()
+        })?;
+        let (win_id, win_cam, win_tf) =
+            (active_cam.id, active_cam.camera, active_cam.world_transform);
+
+        let clear = match win_cam.sky_mode {
+            SkyMode3d::SolidColor(c) => c,
+            SkyMode3d::Transparent => Color::TRANSPARENT,
+            SkyMode3d::ProceduralAtmosphere => Color::BLACK,
+        };
+        let vp = viewport_config_for_target(external.size, clear);
+        self.sim_resources.insert(vp);
+
+        let authored_res = engine_scene::authored_3d_render_resources(&win_cam);
+        engine_render::mesh3d::apply_authored_render_resources_3d(
+            &mut self.sim_resources,
+            &authored_res,
+        );
+        if let Some(vp_mut) = self.sim_resources.get_mut::<ViewportConfig>() {
+            vp_mut.clear_color = clear;
+        }
+        let _ = self
+            .sim_resources
+            .remove::<engine_render::mesh3d::Camera3dOverride>();
+        if let Some(target_id) = focus_entity
+            && target_id != win_id
+        {
+            let target_dst = *batch.entities.get(&target_id).ok_or_else(|| {
+                format!(
+                    "unknown_entity: entity {} is not in the 3D world",
+                    target_id.0
+                )
+            })?;
+            let target_pos = batch
+                .world
+                .get::<&engine_core::GlobalTransform>(target_dst)
+                .map_or(Vec3::ZERO, |g| g.0.w_axis.truncate());
+            let delta = target_pos - win_tf.position;
+            if delta.is_finite() && delta.length_squared() > 1e-6 {
+                let up = if delta.normalize().dot(Vec3::Y).abs() > 0.999 {
+                    Vec3::Z
+                } else {
+                    Vec3::Y
+                };
+                let back = (-delta).normalize();
+                let right = up.cross(back).normalize();
+                let true_up = back.cross(right);
+                let look_rot =
+                    glam::Quat::from_mat3(&glam::Mat3::from_cols(right, true_up, back)).normalize();
+                let look_tf = Transform {
+                    position: win_tf.position,
+                    rotation: look_rot,
+                    scale: Vec3::ONE,
+                };
+                self.sim_resources
+                    .insert(engine_render::mesh3d::Camera3dOverride {
+                        camera: win_cam.clone(),
+                        transform: look_tf,
+                    });
+            }
+        }
+
+        let frame_stats = {
+            let guard = LentAssetServerGuard::lend(&mut self.assets, &mut self.sim_resources);
+            extract_look(&batch.world, guard.sim_resources, &mut self.render_world);
+            extract_lighting(&batch.world, guard.sim_resources, &mut self.render_world);
+            extract_sprites(&batch.world, guard.sim_resources, &mut self.render_world);
+            extract_view_zoom(&batch.world, guard.sim_resources, &mut self.render_world);
+            extract_mesh3d(&batch.world, guard.sim_resources, &mut self.render_world);
+            self.renderer
+                .render_to_external(&self.render_world, guard.sim_resources, external)
+        };
+
+        let _ = self
+            .sim_resources
+            .remove::<engine_core::RenderOrderContract3d>();
+        let _ = self
+            .sim_resources
+            .remove::<engine_render::mesh3d::Camera3dOverride>();
+
+        let mesh_stats = self.renderer.mesh3d_stats();
+        if let Some(err) = frame_stats.native_target_error {
+            return Err(format!("{}: {}", err.code, err));
+        }
+        if let Some(err) = mesh_stats.input_error {
+            return Err(format!("{}: {}", err.code, err));
+        }
+        if let Some(err) = mesh_stats.limit_error {
+            return Err(format!("mesh3d_limit_exceeded: {err}"));
+        }
+        if mesh_stats.render_order_rejected > 0 || !frame_stats.rendered || !mesh_stats.active {
+            return Err(
+                "render_3d_failed: 3D game frame did not produce an active rendered pass.".into(),
+            );
+        }
+
+        let msaa4 = self.renderer.msaa4_support();
+        let (is_native, scale_f32, requested_msaa) = match win_cam.resolution {
+            RenderResolution3d::PixelArtSceneTarget => (false, 1.0, 1),
+            RenderResolution3d::Native {
+                scale_factor,
+                msaa_samples,
+            } => (true, scale_factor, msaa_samples),
+        };
+        let fog_density = if mesh_stats.active_fog_density.is_finite() {
+            mesh_stats.active_fog_density
+        } else {
+            0.0
+        };
+        Ok(Renderer3dRuntimeStatus {
+            active: frame_stats.rendered,
+            surface: Some(surface_label),
+            backend: Some(self.backend_name),
+            output_size_px: [external.size.x, external.size.y],
+            logical_size_px: [frame_stats.logical_size.x, frame_stats.logical_size.y],
+            native_size_px: [mesh_stats.native_size.x, mesh_stats.native_size.y],
+            native_resampled: mesh_stats.native_resampled,
+            requested_scale: if is_native { scale_f32 } else { 1.0 },
+            requested_msaa_samples: if is_native { requested_msaa } else { 1 },
+            effective_msaa_samples: mesh_stats.msaa_samples,
+            msaa4_color_resolve: msaa4.color_resolve,
+            msaa4_depth: msaa4.depth,
+            msaa_fallback: mesh_stats.msaa_fallback,
+            native_target_error: None,
+            max_texture_dimension_2d: self.max_texture_dimension_2d,
+            drawn_submeshes: mesh_stats.drawn_submeshes,
+            culled_submeshes: mesh_stats.culled_submeshes,
+            draw_calls: frame_stats.draw_calls.saturating_add(mesh_stats.draw_calls),
+            shadow_passes: mesh_stats.shadow_passes,
+            shadow_atlas_bytes: mesh_stats.shadow_atlas_bytes,
+            sky_drawn: mesh_stats.sky_drawn,
+            active_fog_density: fog_density,
+            bloom_active: false,
+            bloom_levels: 0,
+            grade_active: false,
+            vignette_active: false,
+        })
+    }
+
     fn render_into_target(
         &mut self,
         inputs: &PreviewSceneInputs3d<'_>,
@@ -851,6 +1401,12 @@ impl PreviewRenderer3d {
         surface_label: &'static str,
     ) -> Renderer3dRuntimeStatus {
         self.begin_frame();
+        let _ = self
+            .sim_resources
+            .remove::<engine_core::RenderOrderContract3d>();
+        let _ = self
+            .sim_resources
+            .remove::<engine_render::mesh3d::Camera3dOverride>();
         let settings = inputs.settings;
         let clear = Color::from_rgba8(
             inputs.clear_rgba8[0],
@@ -1546,12 +2102,12 @@ impl PreviewRenderer3d {
     }
 }
 
-/// Validates and inspects a confined project-relative `.glb` path before a `glb` 3D capture,
-/// returning the exact [`GlbInspectFailure`] codes used by `glb_inspect` and Studio's Inspector.
-pub fn validate_project_glb_for_capture(
+/// Reads confined, regular-file `.glb` bytes up to [`MAX_GLB_FILE_BYTES`] without following
+/// symlinks or allowing identity swaps, returning [`GlbInspectFailure`] on any violation.
+pub fn read_confined_project_glb_bytes(
     project_root: &Path,
     rel_path: &str,
-) -> Result<GlbInspectionReport, GlbInspectFailure> {
+) -> Result<Vec<u8>, GlbInspectFailure> {
     let full_path = confined_join(project_root, rel_path).map_err(|reason| GlbInspectFailure {
         code: "path_outside_project",
         message: format!("Project files stay inside the project: {reason}.").into_boxed_str(),
@@ -1679,6 +2235,107 @@ pub fn validate_project_glb_for_capture(
         got: actual_len.to_string().into_boxed_str(),
         hint: "Wait for external writes to finish or shrink the `.glb` below 160 MiB.",
     })?;
+    Ok(bytes)
+}
+
+/// Validates an instantiated 3D [`World`] for 3D Play or `debug_session` startup without requiring
+/// a GPU device: requires an active visible [`Camera3d`], reads and validates every referenced
+/// `.glb` source against `project_root` via [`engine_mesh::validate_meshes_3d`], and returns the
+/// `path -> sha256` map for [`engine_scene::scene_content_identity_3d`].
+pub fn preflight_game_world_3d(
+    project_root: Option<&Path>,
+    world: &World,
+) -> Result<BTreeMap<String, String>, engine_scene::SceneSdkError> {
+    use engine_scene::SceneSdkError;
+
+    if engine_scene::select_active_camera_3d(world).is_none() {
+        return Err(SceneSdkError::ValidationFailed {
+            component: "engine.camera3d".into(),
+            field: "active".into(),
+            reason: "no_active_camera_3d: 3D Play requires at least one active, visible engine.camera3d entity.".into(),
+        });
+    }
+
+    let mut mesh_rows = Vec::new();
+    for (entity, id, mesh) in world
+        .query::<(engine_core::Entity, &SceneEntityId, &AuthoredMesh3d)>()
+        .iter()
+    {
+        mesh_rows.push((*id, entity, mesh.clone()));
+    }
+    mesh_rows.sort_unstable_by_key(|(id, _, _)| *id);
+
+    let mut glb_bytes_by_path: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut glb_sha256_by_path: BTreeMap<String, String> = BTreeMap::new();
+
+    for (id, _, mesh) in &mesh_rows {
+        if mesh.source == AuthoredMeshSource3d::Glb && !glb_bytes_by_path.contains_key(&mesh.glb) {
+            let root = project_root.ok_or_else(|| SceneSdkError::ValidationFailed {
+                component: "engine.mesh3d".into(),
+                field: format!("entities[{}].glb", id.0),
+                reason: format!(
+                    "missing_project_root: a project root is required to load `{}`.",
+                    mesh.glb
+                ),
+            })?;
+            let bytes = read_confined_project_glb_bytes(root, &mesh.glb).map_err(|f| {
+                SceneSdkError::ValidationFailed {
+                    component: "engine.mesh3d".into(),
+                    field: format!("entities[{}].glb", id.0),
+                    reason: format!("{}: {} {}", f.code, f.message, f.hint),
+                }
+            })?;
+            glb_sha256_by_path.insert(mesh.glb.clone(), sha256_hex(&bytes));
+            glb_bytes_by_path.insert(mesh.glb.clone(), bytes);
+        }
+    }
+
+    let mut requests = Vec::with_capacity(mesh_rows.len());
+    for (id, entity, mesh) in &mesh_rows {
+        let tint = mesh
+            .tint_color()
+            .map_err(|e| SceneSdkError::ValidationFailed {
+                component: "engine.mesh3d".into(),
+                field: format!("entities[{}].tint", id.0),
+                reason: e.to_string(),
+            })?;
+        let source = match mesh.source {
+            AuthoredMeshSource3d::Box => engine_mesh::MeshSource3d::Box,
+            AuthoredMeshSource3d::Plane => engine_mesh::MeshSource3d::Plane,
+            AuthoredMeshSource3d::Sphere => engine_mesh::MeshSource3d::Sphere,
+            AuthoredMeshSource3d::Glb => engine_mesh::MeshSource3d::Glb {
+                path: mesh.glb.as_str(),
+                bytes: glb_bytes_by_path[mesh.glb.as_str()].as_slice(),
+            },
+        };
+        requests.push(engine_mesh::MeshRequest3d {
+            scene_entity: id.0,
+            owner: *entity,
+            source,
+            tint,
+            cast_shadows: mesh.cast_shadows,
+            receive_shadows: mesh.receive_shadows,
+        });
+    }
+
+    engine_mesh::validate_meshes_3d(world, &requests).map_err(|e| {
+        SceneSdkError::ValidationFailed {
+            component: "engine.mesh3d".into(),
+            field: format!("entities[{}].glb", e.key.scene_entity),
+            reason: format!("{}: {}", e.code, e),
+        }
+    })?;
+
+    Ok(glb_sha256_by_path)
+}
+
+/// Validates and inspects a confined project-relative `.glb` path before a `glb` 3D capture,
+/// returning the exact [`GlbInspectFailure`] codes used by `glb_inspect` and Studio's Inspector.
+pub fn validate_project_glb_for_capture(
+    project_root: &Path,
+    rel_path: &str,
+) -> Result<GlbInspectionReport, GlbInspectFailure> {
+    let bytes = read_confined_project_glb_bytes(project_root, rel_path)?;
     let (_, report) = inspect_authored_glb_with_document(&bytes)?;
     Ok(report)
 }
@@ -1854,8 +2511,8 @@ fn whole_px(edge: f64) -> u32 {
 /// the `target` texture is stretched over it. The texture has whole pixels, so its own ratio is
 /// slightly off, and `drawn_h`, the height drawn into it, can differ from its own. The longer
 /// side has the exact scale. The shorter one is then off by less than one pixel, of the panel or of
-/// the texture, whichever is larger. The pixel-art route can also shift the whole picture by half a
-/// texture pixel, as its origin is whole.
+/// the texture, whichever is larger. Either drawing route can also shift the whole picture by half a
+/// texture pixel when the drawn aperture is smaller than the texture, as its origin is whole.
 fn fitted_fov_y(fov_y_rad: f64, aspect: f64, target: UVec2, drawn_h: u32) -> f64 {
     let (w, h) = (f64::from(target.x), f64::from(target.y));
     let aspect = if aspect.is_finite() && aspect > 0.0 {

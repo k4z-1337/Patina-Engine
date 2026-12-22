@@ -609,9 +609,13 @@ fn a_3d_scene_reports_a_missing_model_and_no_2d_problem() {
             .collect::<Vec<_>>(),
         missing
     );
-    // A build without the 3D components calls them unregistered, and has nothing else to say.
+    // A build without the 3D components calls them unregistered; a build with 3D components
+    // reports only the 3D camera/light readiness findings (and never a 2D problem).
     assert!(
-        others.iter().all(|p| p.message.contains("engine.mesh3d")),
+        others.iter().all(|p| {
+            p.message.contains("engine.mesh3d")
+                || matches!(p.code, Some("no_active_camera" | "no_active_light"))
+        }),
         "{others:?}"
     );
 }

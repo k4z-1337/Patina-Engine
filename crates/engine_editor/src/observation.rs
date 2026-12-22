@@ -54,6 +54,7 @@ pub(crate) fn live(
 /// for a named checkpoint. Neither the GPU nor frame timing feeds Play.
 pub struct HeadlessCapture {
     renderer: WgpuViewportRenderer,
+    renderer_3d: Option<crate::renderer3d_gpu::StudioRenderer3d>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     gpu: HostGpu,
@@ -80,8 +81,23 @@ impl HeadlessCapture {
                 adapter: info.name,
             };
             let renderer = WgpuViewportRenderer::new(&device, &queue, &StudioAtlasData::build());
+            let renderer_3d =
+                engine_mcp::renderer3d::open_offscreen_gpu()
+                    .ok()
+                    .map(|(inst, ad, dev, q)| {
+                        crate::renderer3d_gpu::StudioRenderer3d::new(
+                            inst,
+                            ad,
+                            dev,
+                            q,
+                            None,
+                            GAME_FRAME_SIZE[0],
+                            GAME_FRAME_SIZE[1],
+                        )
+                    });
             Ok(Self {
                 renderer,
+                renderer_3d,
                 device,
                 queue,
                 gpu,
@@ -107,8 +123,12 @@ impl HeadlessCapture {
             state_digest,
         };
         guard(|| {
+            let renderer = &mut self.renderer;
+            let renderer_3d = &mut self.renderer_3d;
+            let device = &self.device;
+            let queue = &self.queue;
             self.strip.push(studio, Some(point), &mut |s| {
-                read_game_frame(s, &mut self.renderer, &self.device, &self.queue)
+                read_game_frame(s, renderer, renderer_3d.as_mut(), device, queue)
             })
         })
     }

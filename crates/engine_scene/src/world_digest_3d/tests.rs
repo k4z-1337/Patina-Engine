@@ -314,11 +314,13 @@ fn collect_digest_entities_and_content_identity_ignore_derived_glb_children_and_
         },
     );
 
-    let mut world = engine_core::World::new();
-    doc.instantiate(&mut world, &reg, &prefabs).unwrap();
+    let mut prep_a = crate::prepare_play_scene_3d_with(&doc, &reg, &prefabs, |_, _| {
+        unreachable!("camera-only map reads no .glb")
+    })
+    .unwrap();
+    let world = prep_a.preview.world_mut();
     let clock = SceneClock::from_completed_ticks(0);
-    let assets = BTreeMap::new();
-    let id_a = scene_content_identity_3d(&doc, &prefabs, &assets).unwrap();
+    let id_a = prep_a.content_identity;
     let hex_a = world_digest_3d_hex(id_a, &clock, &world).unwrap();
     assert_eq!(hex_a.len(), 64);
 
@@ -330,13 +332,43 @@ fn collect_digest_entities_and_content_identity_ignore_derived_glb_children_and_
     ));
     assert_eq!(world_digest_3d_hex(id_a, &clock, &world).unwrap(), hex_a);
 
-    // Changing static Camera3d settings changes scene_content_identity_3d and thus world_digest_3d_hex:
+    // Untransformed bound entity gets pose tag 0 and never collides with an entity at origin:
+    let mut world_no_tf = engine_core::World::new();
+    let e_no_tf = crate::spawn::spawn_marked(&mut world_no_tf, crate::document::Space::ThreeD);
+    world_no_tf
+        .insert(
+            e_no_tf,
+            (SceneEntityId(9), engine_core::RenderOrderKey3d::root(9)),
+        )
+        .unwrap();
+    let mut world_origin = engine_core::World::new();
+    let e_origin = crate::spawn::spawn_marked(&mut world_origin, crate::document::Space::ThreeD);
+    world_origin
+        .insert(
+            e_origin,
+            (
+                SceneEntityId(9),
+                engine_core::RenderOrderKey3d::root(9),
+                Transform::IDENTITY,
+            ),
+        )
+        .unwrap();
+    assert_ne!(
+        world_digest_3d_hex(id_a, &clock, &world_no_tf).unwrap(),
+        world_digest_3d_hex(id_a, &clock, &world_origin).unwrap()
+    );
+
+    // Changing static Camera3d settings changes prepare_play_scene_3d content_identity:
     doc.entities
         .get_mut(&SceneEntityId(1))
         .unwrap()
         .components
         .insert("engine.camera3d".into(), json!({ "order": 2 }));
-    let id_b = scene_content_identity_3d(&doc, &prefabs, &assets).unwrap();
+    let id_b = crate::prepare_play_scene_3d_with(&doc, &reg, &prefabs, |_, _| {
+        unreachable!("camera-only map reads no .glb")
+    })
+    .unwrap()
+    .content_identity;
     assert_ne!(id_a, id_b);
     assert_ne!(world_digest_3d_hex(id_b, &clock, &world).unwrap(), hex_a);
 }

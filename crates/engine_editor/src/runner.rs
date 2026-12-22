@@ -1139,22 +1139,23 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                         );
                     }
                     if let Some(gf_path) = self.options.screenshot_game_frame_path.as_deref() {
-                        let gf_tex = gpu.viewport_renderer.render_game_frame_to_texture(
-                            &gpu.device,
-                            &gpu.queue,
+                        let write_res = read_game_frame(
                             &self.studio,
-                            640,
-                            360,
-                        );
-                        if let Err(err) = save_wgpu_texture_png(
+                            &mut gpu.viewport_renderer,
+                            Some(&mut gpu.studio_renderer_3d),
                             &gpu.device,
                             &gpu.queue,
-                            &gf_tex,
-                            640,
-                            360,
-                            wgpu::TextureFormat::Rgba8Unorm,
-                            gf_path,
-                        ) {
+                        )
+                        .and_then(|img| {
+                            let png = img.encode_png()?;
+                            if let Some(parent) = gf_path.parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                            }
+                            std::fs::write(gf_path, png).map_err(|e| e.to_string())
+                        });
+                        if let Err(err) = write_res {
                             self.exit_error =
                                 Some(format!("Game-frame screenshot capture failed: {err}"));
                             event_loop.exit();
@@ -1841,13 +1842,13 @@ impl StudioState {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Option<engine_mcp::embed::PumpReport> {
-        self.pump_with_capture(Some(&mut |studio| {
-            read_game_frame(studio, renderer, device, queue)
-        }))
+        let mut adapter =
+            |studio: &StudioState| read_game_frame(studio, renderer, None, device, queue);
+        self.pump_with_host(Some(&mut adapter))
     }
 
     /// [`Self::pump_shared_session`] with both Studio's 2D `WgpuViewportRenderer` (`game_frame`)
-    /// and embedded M7 `StudioRenderer3d` (`viewport {"capture_3d": ...}`).
+    /// and embedded M7 `StudioRenderer3d` (`game_frame` 3D + `viewport {"capture_3d": ...}`).
     pub fn pump_shared_session_with_renderers(
         &mut self,
         renderer: &mut WgpuViewportRenderer,
@@ -1856,13 +1857,66 @@ impl StudioState {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Option<engine_mcp::embed::PumpReport> {
-        let mut frame_2d = |studio: &StudioState| read_game_frame(studio, renderer, device, queue);
-        let mut frame_3d = |studio: &StudioState,
-                            is_active_tab: bool,
-                            call: engine_mcp::embed::Capture3dCall<'_>| {
-            capture_studio_3d_for_mcp(studio, renderer_3d, is_active_tab, active_glb_target, call)
+        struct StudioGpuRenderHost<'a> {
+            renderer: &'a mut WgpuViewportRenderer,
+            renderer_3d: &'a mut crate::renderer3d_gpu::StudioRenderer3d,
+            active_glb_target: Option<(&'a str, crate::CameraRig3d)>,
+            device: &'a wgpu::Device,
+            queue: &'a wgpu::Queue,
+        }
+
+        impl crate::live_session::SharedRenderHost for StudioGpuRenderHost<'_> {
+            fn render_game_frame(
+                &mut self,
+                studio: &StudioState,
+            ) -> Result<engine_debug::RgbaImage, String> {
+                read_game_frame(
+                    studio,
+                    self.renderer,
+                    Some(self.renderer_3d),
+                    self.device,
+                    self.queue,
+                )
+            }
+
+            fn supports_3d_game_frame(&self) -> bool {
+                true
+            }
+
+            fn supports_capture_3d(&self) -> bool {
+                true
+            }
+
+            fn render_capture_3d(
+                &mut self,
+                studio: &StudioState,
+                is_active_tab: bool,
+                call: engine_mcp::embed::Capture3dCall<'_>,
+            ) -> Result<
+                (
+                    engine_mcp::renderer3d::Capture3dRaw,
+                    engine_scene::viewport::Camera3dState,
+                ),
+                serde_json::Value,
+            > {
+                capture_studio_3d_for_mcp(
+                    studio,
+                    self.renderer_3d,
+                    is_active_tab,
+                    self.active_glb_target,
+                    call,
+                )
+            }
+        }
+
+        let mut host = StudioGpuRenderHost {
+            renderer,
+            renderer_3d,
+            active_glb_target,
+            device,
+            queue,
         };
-        self.pump_with_captures(Some(&mut frame_2d), Some(&mut frame_3d))
+        self.pump_with_host(Some(&mut host))
     }
 }
 
@@ -2032,6 +2086,7 @@ fn capture_studio_3d_for_mcp(
 pub(crate) fn read_game_frame(
     studio: &StudioState,
     renderer: &mut WgpuViewportRenderer,
+    renderer_3d: Option<&mut crate::renderer3d_gpu::StudioRenderer3d>,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
 ) -> Result<engine_debug::RgbaImage, String> {
@@ -2041,6 +2096,10 @@ pub(crate) fn read_game_frame(
         return Err(format!(
             "Game frame {width}x{height} exceeds the GPU's {limit}px limit."
         ));
+    }
+    if studio.doc.space().map_err(|e| e.to_string())? == engine_scene::document::Space::ThreeD {
+        let r3d = renderer_3d.ok_or_else(|| "3D game frame renderer is not attached".to_owned())?;
+        return r3d.capture_game_frame_3d(studio, width, height);
     }
     let texture = renderer.render_game_frame_to_texture(device, queue, studio, width, height);
     let pixels = read_wgpu_rgba(device, queue, &texture, width, height, texture.format())?;
@@ -2057,7 +2116,7 @@ fn finish_comment_capture(
     if !ui.comments.capture_requested() {
         return;
     }
-    let result = read_game_frame(studio, renderer, device, queue).and_then(|frame| {
+    let result = read_game_frame(studio, renderer, None, device, queue).and_then(|frame| {
         ui.comments
             .save(studio, &frame)
             .map(|_| ())
@@ -2387,8 +2446,13 @@ fn run_headless_patina_studio(
         }
         let ppp = full_output.pixels_per_point.max(0.5);
         let paint_jobs = egui_ctx.tessellate(full_output.shapes, ppp);
+        let show_scene = paint_jobs.iter().any(|job| {
+            matches!(&job.primitive, egui::epaint::Primitive::Mesh(m) if m.texture_id == vp_tex_id)
+        });
         let [vp_w, vp_h] = ui_state.viewport_pixel_size;
-        viewport_target.ensure_size(&device, &mut egui_renderer, vp_w, vp_h);
+        if show_scene {
+            viewport_target.ensure_size(&device, &mut egui_renderer, vp_w, vp_h);
+        }
         let _ = sync_studio_renderer_3d_for_paint_jobs(
             &mut studio,
             &ui_state,
@@ -2402,14 +2466,16 @@ fn run_headless_patina_studio(
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("patina_studio_headless_frame_encoder"),
         });
-        viewport_renderer.render(
-            &device,
-            &queue,
-            &mut encoder,
-            &viewport_target,
-            &studio,
-            ui_state.hovered_world_pos,
-        );
+        if show_scene {
+            viewport_renderer.render(
+                &device,
+                &queue,
+                &mut encoder,
+                &viewport_target,
+                &studio,
+                ui_state.hovered_world_pos,
+            );
+        }
 
         let screen_desc = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [width, height],
@@ -2501,17 +2567,20 @@ fn run_headless_patina_studio(
         if frame_idx == capture_frame
             && let Some(gf_path) = options.screenshot_game_frame_path.as_deref()
         {
-            let gf_tex =
-                viewport_renderer.render_game_frame_to_texture(&device, &queue, &studio, 640, 360);
-            save_wgpu_texture_png(
+            let img = read_game_frame(
+                &studio,
+                &mut viewport_renderer,
+                Some(&mut studio_renderer_3d),
                 &device,
                 &queue,
-                &gf_tex,
-                640,
-                360,
-                wgpu::TextureFormat::Rgba8Unorm,
-                gf_path,
             )?;
+            let png = img.encode_png()?;
+            if let Some(parent) = gf_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(gf_path, png).map_err(|e| e.to_string())?;
             log::info!(
                 "Saved headless Patina Studio 640x360 game-frame PNG to {}",
                 gf_path.display()

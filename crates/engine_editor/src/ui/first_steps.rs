@@ -18,7 +18,7 @@ const CARD_HEIGHT: f32 = 7. * ROW + 70.;
 pub(crate) const CHIP_WIDTH: f32 = 62.;
 const WIDTH: f32 = 292.;
 /// Shown under the steps while a 3D map is open.
-const NEEDS_2D: &str = "Painting and Play need a 2D map.";
+const NEEDS_2D: &str = "Painting needs a 2D map.";
 
 fn set_open(s: &mut StudioState, open: bool) {
     s.set_workspace(StudioPatch {

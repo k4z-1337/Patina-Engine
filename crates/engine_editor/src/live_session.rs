@@ -40,18 +40,49 @@ const PUMP_BUDGET: Duration = Duration::from_millis(4);
 const PUMP_MAX: u32 = 32;
 
 /// Borrowed for one pump only. Ordinary requests never render or allocate a frame.
-type FrameRenderer<'a> = dyn FnMut(&StudioState) -> Result<engine_debug::RgbaImage, String> + 'a;
-type Frame3dRenderer<'a> = dyn FnMut(
-        &StudioState,
-        bool,
-        engine_mcp::embed::Capture3dCall<'_>,
+pub(crate) trait SharedRenderHost {
+    fn render_game_frame(
+        &mut self,
+        studio: &StudioState,
+    ) -> Result<engine_debug::RgbaImage, String>;
+
+    fn supports_3d_game_frame(&self) -> bool {
+        false
+    }
+
+    fn supports_capture_3d(&self) -> bool {
+        false
+    }
+
+    fn render_capture_3d(
+        &mut self,
+        _studio: &StudioState,
+        _is_active_tab: bool,
+        _call: engine_mcp::embed::Capture3dCall<'_>,
     ) -> Result<
         (
             engine_mcp::renderer3d::Capture3dRaw,
             engine_scene::viewport::Camera3dState,
         ),
         Value,
-    > + 'a;
+    > {
+        Err(engine_mcp::embed::capture_3d_unavailable(
+            "no renderer in this pump",
+        ))
+    }
+}
+
+impl<F> SharedRenderHost for F
+where
+    F: FnMut(&StudioState) -> Result<engine_debug::RgbaImage, String>,
+{
+    fn render_game_frame(
+        &mut self,
+        studio: &StudioState,
+    ) -> Result<engine_debug::RgbaImage, String> {
+        self(studio)
+    }
+}
 
 /// The session Studio hosts while it shares.
 pub(crate) struct Sharing {
@@ -342,8 +373,7 @@ impl StudioState {
                 studio: self,
                 origin: sharing.origin,
                 activity,
-                render: None,
-                render_3d: None,
+                host: None,
             },
             path,
             expected_revision,
@@ -517,7 +547,7 @@ impl StudioState {
     /// stops and the banner says why. `None` when Studio does not share.
     /// Hosts with a GPU use [`Self::pump_shared_session_with_renderer`] for game frame reads.
     pub fn pump_shared_session(&mut self) -> Option<PumpReport> {
-        self.pump_with_capture(None)
+        self.pump_with_host(None)
     }
 
     /// [`Self::pump_shared_session`] for a host that draws the 640 × 360 game frame itself (an
@@ -528,20 +558,13 @@ impl StudioState {
         &mut self,
         render: &mut dyn FnMut(&StudioState) -> Result<engine_debug::RgbaImage, String>,
     ) -> Option<PumpReport> {
-        self.pump_with_capture(Some(render))
+        let mut adapter = |s: &StudioState| render(s);
+        self.pump_with_host(Some(&mut adapter))
     }
 
-    pub(crate) fn pump_with_capture(
+    pub(crate) fn pump_with_host(
         &mut self,
-        render: Option<&mut FrameRenderer<'_>>,
-    ) -> Option<PumpReport> {
-        self.pump_with_captures(render, None)
-    }
-
-    pub(crate) fn pump_with_captures<'gpu>(
-        &mut self,
-        render: Option<&mut FrameRenderer<'gpu>>,
-        render_3d: Option<&mut Frame3dRenderer<'gpu>>,
+        host: Option<&mut dyn SharedRenderHost>,
     ) -> Option<PumpReport> {
         // A map reloaded at the same path must not be lent as the one agents were editing.
         self.end_sharing_if_map_gone();
@@ -564,8 +587,7 @@ impl StudioState {
                 studio: self,
                 origin,
                 activity,
-                render,
-                render_3d,
+                host,
             },
             PUMP_BUDGET,
             PUMP_MAX,
@@ -916,12 +938,11 @@ fn lease_message(error: &Value) -> String {
 
 /// Studio, lent for one pump: the shared map wherever Studio holds it (found by its history's
 /// origin, which a rename does not change), and Studio's project for an agent's file action.
-struct SharedMap<'a, 'gpu> {
+struct SharedMap<'a, 'h> {
     activity: engine_mcp::embed::HostActivity,
     studio: &'a mut StudioState,
     origin: u64,
-    render: Option<&'a mut FrameRenderer<'gpu>>,
-    render_3d: Option<&'a mut Frame3dRenderer<'gpu>>,
+    host: Option<&'a mut (dyn SharedRenderHost + 'h)>,
 }
 
 impl LentFiles for SharedMap<'_, '_> {
@@ -1150,9 +1171,8 @@ impl LentFiles for SharedMap<'_, '_> {
 
     fn step_play(&mut self, call: engine_mcp::embed::LivePlayStep<'_>) -> Result<Value, Value> {
         if self.studio.undo.origin() != self.origin {
-            return Err(self.studio.no_parked_game(self.origin, "play").map_or_else(
-                || engine_mcp::embed::studio_play_step_unavailable("shared map is parked"),
-                |refused| refused.wire(),
+            return Err(engine_mcp::embed::studio_play_step_unavailable(
+                "shared map is parked",
             ));
         }
         self.studio.step_live_play(call)
@@ -1169,27 +1189,30 @@ impl LentFiles for SharedMap<'_, '_> {
         Value,
     > {
         use engine_mcp::embed::capture_3d_unavailable;
-        let render_3d = self
-            .render_3d
+        let host = self
+            .host
             .as_mut()
+            .filter(|h| h.supports_capture_3d())
             .ok_or_else(|| capture_3d_unavailable("no renderer in this pump"))?;
         let studio = &mut *self.studio;
-        let capture = |s: &StudioState, is_active_tab: bool, f: &mut Frame3dRenderer<'_>| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(s, is_active_tab, call)))
-                .unwrap_or_else(|_| {
-                    Err(json!({
-                        "code": "capture_3d_failed",
-                        "path": "capture_3d",
-                        "mutated": false,
-                        "message": "Studio's 3D renderer stopped during capture.",
-                        "expected": "a valid 3D screenshot from Studio's renderer",
-                        "got": "renderer panic during capture_3d",
-                        "hint": "Check Studio's GPU and scene assets, then retry viewport capture_3d."
-                    }))
-                })
+        let capture = |s: &StudioState, is_active_tab: bool, h: &mut dyn SharedRenderHost| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                h.render_capture_3d(s, is_active_tab, call)
+            }))
+            .unwrap_or_else(|_| {
+                Err(json!({
+                    "code": "capture_3d_failed",
+                    "path": "capture_3d",
+                    "mutated": false,
+                    "message": "Studio's 3D renderer stopped during capture.",
+                    "expected": "a valid 3D screenshot from Studio's renderer",
+                    "got": "renderer panic during capture_3d",
+                    "hint": "Check Studio's GPU and scene assets, then retry viewport capture_3d."
+                }))
+            })
         };
         if studio.undo.origin() == self.origin {
-            return capture(studio, true, &mut **render_3d);
+            return capture(studio, true, &mut **host);
         }
 
         // Borrow the parked shared map tab synchronously inside `catch_unwind`, restoring the
@@ -1207,7 +1230,7 @@ impl LentFiles for SharedMap<'_, '_> {
         let playing = studio.pie.take();
         let stamp = studio.stamp_corner;
         tab.swap_with_active(studio);
-        let outcome = capture(studio, false, &mut **render_3d);
+        let outcome = capture(studio, false, &mut **host);
         tab.swap_with_active(studio);
         studio.stamp_corner = stamp;
         studio.pie = playing;
@@ -1234,13 +1257,19 @@ impl Lender for SharedMap<'_, '_> {
         request: engine_mcp::embed::GameFrameRequest,
     ) -> Result<engine_mcp::embed::GameFrame, Value> {
         use engine_mcp::embed::game_frame_unavailable;
-        let render = self
-            .render
+        let host = self
+            .host
             .as_mut()
             .ok_or_else(|| game_frame_unavailable("no renderer in this pump"))?;
+        let supports_3d = host.supports_3d_game_frame();
         let mut capture = |s: &StudioState| {
-            engine_mcp::embed::require_2d(&s.doc)?;
-            crate::observation::live(s, request, &mut **render)
+            if engine_scene::viewport::gizmo3d::document_space(&s.doc)
+                == engine_scene::document::Space::ThreeD
+                && !supports_3d
+            {
+                return Err(game_frame_unavailable("no 3D renderer in this pump"));
+            }
+            crate::observation::live(s, request, &mut |st| host.render_game_frame(st))
         };
         let studio = &mut *self.studio;
         if studio.undo.origin() == self.origin {
@@ -1280,7 +1309,7 @@ impl Lender for SharedMap<'_, '_> {
         let studio = &mut *self.studio;
         // Play runs on the active tab: a parked shared map is never swapped in for a pin.
         if studio.undo.origin() != self.origin {
-            return Err(studio.no_parked_game(self.origin, "source").map_or_else(
+            return Err(studio.no_parked_pin(self.origin, "source").map_or_else(
                 || studio_play_unavailable("shared map is parked"),
                 |refused| refused.wire(),
             ));
@@ -1296,15 +1325,15 @@ impl Lender for SharedMap<'_, '_> {
         // The person's selection, note draft, category, drawer, focus and pause stay theirs.
         let plan = studio.plan_live_pin(&request).map_err(|e| e.wire())?;
         // Checked before a dry run answers, so a plan is approved only where it can be written.
-        let render = self
-            .render
+        let host = self
+            .host
             .as_mut()
             .ok_or_else(|| game_frame_unavailable("no renderer in this pump"))?;
         if call.dry_run {
             return Ok(plan.wire(None, studio.pins_revision(), call.actor));
         }
         // The frame the person's Save captures: the paused game, as the renderer draws it.
-        let frame = crate::observation::still(studio, &mut **render)?;
+        let frame = crate::observation::still(studio, &mut |st| host.render_game_frame(st))?;
         // Never the person's system clipboard.
         let clipboard = engine_debug::MemoryClipboard::new();
         let receipt = studio
@@ -1424,8 +1453,7 @@ fn game_frame_failure_returns_the_parked_tab_and_keeps_the_current_play_session(
         studio: &mut studio,
         origin,
         activity: Default::default(),
-        render: Some(&mut fail_capture),
-        render_3d: None,
+        host: Some(&mut fail_capture),
     };
     let error = lender.game_frame().unwrap_err();
     assert_eq!(error["code"], "game_frame_failed");
@@ -1437,21 +1465,20 @@ fn game_frame_failure_returns_the_parked_tab_and_keeps_the_current_play_session(
 }
 
 #[test]
-fn a_3d_map_has_no_game_frame() {
+fn a_3d_map_game_frame_requires_a_3d_capable_host() {
     let mut studio = StudioState::new_with_sample();
-    studio.doc = engine_scene::SceneDocument::new_3d("Yard");
+    studio.doc = engine_scene::starter::maps::blank_3d("Yard", &studio.registry).unwrap();
     let origin = studio.undo.origin();
-    let mut never = |_: &StudioState| panic!("nothing is drawn");
+    let mut never_2d_only = |_: &StudioState| panic!("2D closure cannot draw a 3D game frame");
     let error = SharedMap {
         studio: &mut studio,
         origin,
         activity: Default::default(),
-        render: Some(&mut never),
-        render_3d: None,
+        host: Some(&mut never_2d_only),
     }
     .game_frame()
     .unwrap_err();
-    assert_eq!(error["code"], "scene_space_unsupported", "{error}");
+    assert_eq!(error["code"], "game_frame_unavailable", "{error}");
 }
 
 #[cfg(test)]

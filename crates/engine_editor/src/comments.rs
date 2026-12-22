@@ -264,81 +264,95 @@ impl StudioComments {
                 let done = studio.redo_pin_change(STUDIO_ACTOR).map(|_| ());
                 self.finish(studio, done);
             }
-            if let Some(pie) = &studio.pie
-                && let Some(recorder) = &pie.recorder
-            {
-                ui.label(format!("Tick {} · 20 Hz", pie.world_tick));
-                // As agents read it in display.studio.play.recording.
-                if let Some(e) = studio.replay_unavailable(recorder) {
-                    ui.label(e);
+            if let Some(pie) = &studio.pie {
+                if pie.map.space == engine_scene::document::Space::ThreeD {
+                    ui.label(format!(
+                        "Tick {} · {} Hz",
+                        pie.world_tick,
+                        engine_scene::SCENE_HZ_3D
+                    ));
+                } else if let Some(recorder) = &pie.recorder {
+                    ui.label(format!("Tick {} · 20 Hz", pie.world_tick));
+                    // As agents read it in display.studio.play.recording.
+                    if let Some(e) = studio.replay_unavailable(recorder) {
+                        ui.label(e);
+                    }
                 }
             }
         });
         self.draw_verify(ui);
         if studio.comment_paused() {
-            let selected = studio
-                .selected_entity
-                .map_or("Preview player".into(), |id| {
-                    format!("Scene object #{}", id.0)
+            if let Err(refused) = studio.check_pin_space("source") {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled(false, egui::Button::new("Save comment"))
+                        .on_disabled_hover_text(refused.banner());
+                    ui.label(refused.banner());
                 });
-            ui.horizontal_wrapped(|ui| {
-                egui::ComboBox::from_label("Pin target")
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        let mut selection = studio.selected_entity;
-                        ui.selectable_value(&mut selection, None, "Preview player");
-                        for id in studio.doc.entities.keys() {
-                            ui.selectable_value(
-                                &mut selection,
-                                Some(*id),
-                                format!(
-                                    "#{} {}",
-                                    id.0,
-                                    studio.doc.entities[id]
-                                        .prefab
-                                        .as_deref()
-                                        .unwrap_or("Scene object")
-                                ),
-                            );
-                        }
-                        if selection != studio.selected_entity {
-                            studio.select_entity(selection, false);
-                        }
+            } else {
+                let selected = studio
+                    .selected_entity
+                    .map_or("Preview player".into(), |id| {
+                        format!("Scene object #{}", id.0)
                     });
-                egui::ComboBox::from_label("Category")
-                    .selected_text(self.category.label())
-                    .show_ui(ui, |ui| {
-                        for c in PinCategory::ALL {
-                            ui.selectable_value(&mut self.category, c, c.label());
-                        }
-                    });
-                if ui.button("Frame target").clicked()
-                    && let Ok(xy) = Self::point(studio)
-                {
-                    studio.focus_camera(xy);
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.note)
-                        .hint_text("Comment")
-                        .desired_rows(1)
-                        .desired_width(410.),
-                );
-                // The same check the pin runs, without a file or a render.
-                let plan = studio.plan_live_pin(&self.pin_request(studio));
-                if ui
-                    .add_enabled(plan.is_ok(), egui::Button::new("Save comment"))
-                    .clicked()
-                {
-                    self.request = true;
-                }
-                if let Err(e) = plan
-                    && !self.note.trim().is_empty()
-                {
-                    ui.label(e.banner());
-                }
-            });
+                ui.horizontal_wrapped(|ui| {
+                    egui::ComboBox::from_label("Pin target")
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            let mut selection = studio.selected_entity;
+                            ui.selectable_value(&mut selection, None, "Preview player");
+                            for id in studio.doc.entities.keys() {
+                                ui.selectable_value(
+                                    &mut selection,
+                                    Some(*id),
+                                    format!(
+                                        "#{} {}",
+                                        id.0,
+                                        studio.doc.entities[id]
+                                            .prefab
+                                            .as_deref()
+                                            .unwrap_or("Scene object")
+                                    ),
+                                );
+                            }
+                            if selection != studio.selected_entity {
+                                studio.select_entity(selection, false);
+                            }
+                        });
+                    egui::ComboBox::from_label("Category")
+                        .selected_text(self.category.label())
+                        .show_ui(ui, |ui| {
+                            for c in PinCategory::ALL {
+                                ui.selectable_value(&mut self.category, c, c.label());
+                            }
+                        });
+                    if ui.button("Frame target").clicked()
+                        && let Ok(xy) = Self::point(studio)
+                    {
+                        studio.focus_camera(xy);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.note)
+                            .hint_text("Comment")
+                            .desired_rows(1)
+                            .desired_width(410.),
+                    );
+                    // The same check the pin runs, without a file or a render.
+                    let plan = studio.plan_live_pin(&self.pin_request(studio));
+                    if ui
+                        .add_enabled(plan.is_ok(), egui::Button::new("Save comment"))
+                        .clicked()
+                    {
+                        self.request = true;
+                    }
+                    if let Err(e) = plan
+                        && !self.note.trim().is_empty()
+                    {
+                        ui.label(e.banner());
+                    }
+                });
+            }
         }
         let mut pending_edit: Option<(String, String, PinCategory)> = None;
         let mut cancel_edit = false;

@@ -177,6 +177,11 @@ pub(super) fn snapshot(
     at: Option<Checkpoint<'_>>,
     index: u32,
 ) -> Result<Value, Value> {
+    if engine_scene::viewport::gizmo3d::document_space(&studio.doc)
+        == engine_scene::document::Space::ThreeD
+    {
+        return snapshot_3d(studio, request, at, index);
+    }
     let play = studio.pie.as_ref();
     let tick = play.map(|p| p.world_tick);
     let (name, step, digest) = if let Some(point) = &at {
@@ -267,6 +272,212 @@ pub(super) fn snapshot(
         "player":player,"entities":entities,"omitted_entities":omitted.to_string(),
         "errors":errors,"omitted_errors":omitted_errors.to_string(),
         "error_history":error_history(studio)?
+    }))
+}
+
+fn snapshot_3d(
+    studio: &StudioState,
+    request: GameFrameRequest,
+    at: Option<Checkpoint<'_>>,
+    index: u32,
+) -> Result<Value, Value> {
+    use engine_mesh::{Camera3d, Projection3d, RenderResolution3d, SkyMode3d};
+
+    let play = studio.pie.as_ref();
+    let tick = play.map(|p| p.world_tick);
+    let (name, step, digest) = if let Some(point) = &at {
+        if Some(point.tick) != tick {
+            return Err(json!({
+                "code":"game_frame_tick_mismatch","path":"capture.tick","mutated":false,
+                "message":"The checkpoint and the running world disagree.",
+                "expected":point.tick.to_string(),"got":tick.map(|t|t.to_string()),
+                "hint":"Run the journey again and sample the running world after its step."
+            }));
+        }
+        (
+            point.name,
+            Some(point.step),
+            Some(point.state_digest.to_owned()),
+        )
+    } else if play.is_some() {
+        let digest = studio.play_state_digest_3d().map_err(failed)?;
+        ("live", tick, Some(digest))
+    } else {
+        ("edit", None, None)
+    };
+
+    let mut scratch_world;
+    let world = if let Some(pie) = play {
+        pie.session.world()
+    } else {
+        scratch_world = engine_core::World::new();
+        studio
+            .doc
+            .instantiate(&mut scratch_world, &studio.registry, &studio.prefabs)
+            .map_err(failed)?;
+        &scratch_world
+    };
+
+    let active_cam = engine_scene::select_active_camera_3d(world).ok_or_else(|| {
+        failed("no_active_camera: 3D game frame requires at least one active, visible engine.camera3d entity.")
+    })?;
+    let (cam_id, cam, cam_tf) = (active_cam.id, active_cam.camera, active_cam.world_transform);
+    if !cam_tf.position.is_finite() || !cam_tf.rotation.is_finite() {
+        return Err(failed("non-finite 3D game camera"));
+    }
+
+    let [crop_x, crop_y, w, h] = request.crop;
+    let left = index
+        .checked_mul(w)
+        .ok_or_else(|| failed("strip offset overflow"))?;
+    let aspect = f64::from(GAME_FRAME_SIZE[0]) / f64::from(GAME_FRAME_SIZE[1]);
+    #[allow(clippy::cast_possible_truncation)]
+    let vp = cam.projection_matrix(aspect as f32) * Camera3d::view_matrix(&cam_tf);
+
+    let mut by_id = std::collections::BTreeMap::new();
+    for (entity, id) in world
+        .query::<(engine_core::Entity, &SceneEntityId)>()
+        .iter()
+    {
+        by_id.insert(*id, entity);
+    }
+
+    let sample_actor = |id: SceneEntityId| -> Result<Value, Value> {
+        let entity = *by_id
+            .get(&id)
+            .ok_or_else(|| subject_unavailable(Some(id)))?;
+        let tf = world
+            .get::<&Transform>(entity)
+            .map_err(|_| subject_unavailable(Some(id)))?;
+        let pos = world
+            .get::<&engine_core::GlobalTransform>(entity)
+            .map_or(tf.position, |g| g.0.w_axis.truncate());
+        if !pos.is_finite() || !tf.rotation.is_finite() || !tf.scale.is_finite() {
+            return Err(subject_unavailable(Some(id)));
+        }
+        let vis = world
+            .get::<&engine_core::Visibility>(entity)
+            .is_ok_and(|v| v.visible)
+            || world.get::<&engine_core::Visibility>(entity).is_err();
+        let inh = world
+            .get::<&engine_core::InheritedVisibility>(entity)
+            .map_or(true, |v| v.0);
+        let enabled = vis && inh;
+
+        let clip = vp * glam::Vec4::new(pos.x, pos.y, pos.z, 1.0);
+        let (frame_px, image_px, anchor_in_crop) = if clip.w.is_finite() && clip.w > 1e-6 {
+            let ndc = clip.truncate() / clip.w;
+            let full = Vec2::new(
+                (ndc.x * 0.5 + 0.5) * (GAME_FRAME_SIZE[0] as f32),
+                (0.5 - ndc.y * 0.5) * (GAME_FRAME_SIZE[1] as f32),
+            );
+            let local = full - UVec2::new(crop_x, crop_y).as_vec2();
+            let pixel = local + UVec2::new(left, 0).as_vec2();
+            let in_depth = (0.0..=1.0).contains(&ndc.z);
+            let in_crop = in_depth
+                && local.cmpge(Vec2::ZERO).all()
+                && local.cmplt(UVec2::new(w, h).as_vec2()).all();
+            if full.is_finite() && pixel.is_finite() {
+                (json!(full.to_array()), json!(pixel.to_array()), in_crop)
+            } else {
+                (Value::Null, Value::Null, false)
+            }
+        } else {
+            (Value::Null, Value::Null, false)
+        };
+        Ok(json!({
+            "id": id.0.to_string(),
+            "position_m": pos.to_array(),
+            "rotation_xyzw": tf.rotation.to_array(),
+            "scale": tf.scale.to_array(),
+            "frame_px": frame_px,
+            "image_px": image_px,
+            "anchor_in_crop": anchor_in_crop,
+            "enabled": enabled,
+        }))
+    };
+
+    let entities = if let Some(id) = request.entity {
+        let id = SceneEntityId(id);
+        if !studio.doc.entities.contains_key(&id) {
+            return Err(subject_unavailable(Some(id)));
+        }
+        vec![sample_actor(id)?]
+    } else {
+        let mut entries = Vec::new();
+        for &id in studio.doc.entities.keys() {
+            if entries.len() == MAX_ENTITIES {
+                break;
+            }
+            if let Ok(actor) = sample_actor(id) {
+                entries.push(actor);
+            }
+        }
+        entries
+    };
+
+    let omitted = u64::try_from(studio.doc.entities.len() - entities.len()).map_err(failed)?;
+    let (errors, omitted_errors) = errors(studio)?;
+    let revision = play
+        .filter(|_| at.is_none())
+        .map(|p| p.play_revision.to_string());
+
+    let (proj_name, fov_y, vert_size, near, far) = match cam.projection {
+        Projection3d::Perspective {
+            fov_y_radians,
+            near,
+            far,
+        } => ("perspective", Some(fov_y_radians), None, near, far),
+        Projection3d::Orthographic {
+            vertical_size,
+            near,
+            far,
+        } => ("orthographic", None, Some(vertical_size), near, far),
+    };
+    let sky_name = match cam.sky_mode {
+        SkyMode3d::ProceduralAtmosphere => "procedural",
+        SkyMode3d::SolidColor(_) => "solid",
+        SkyMode3d::Transparent => "transparent",
+    };
+    let res_name = match cam.resolution {
+        RenderResolution3d::PixelArtSceneTarget => "pixel_art",
+        RenderResolution3d::Native { .. } => "native",
+    };
+
+    Ok(json!({
+        "mode": if play.is_some() { "play" } else { "edit" },
+        "scene": studio.project_relative(&studio.scene_path),
+        "play_revision": revision,
+        "checkpoint": name,
+        "step": step.map(|v| v.to_string()),
+        "tick": tick.map(|v| v.to_string()),
+        "script_tick": Value::Null,
+        "seed": play.map(|_| "0"),
+        "fixed_hz": engine_scene::SCENE_HZ_3D,
+        "state_digest": digest,
+        "camera": {
+            "space": "3d",
+            "entity": cam_id.0.to_string(),
+            "position_m": cam_tf.position.to_array(),
+            "rotation_xyzw": cam_tf.rotation.to_array(),
+            "projection": proj_name,
+            "fov_y_radians": fov_y,
+            "vertical_size": vert_size,
+            "near": near,
+            "far": far,
+            "exposure": cam.exposure,
+            "sky_mode": sky_name,
+            "resolution": res_name,
+            "size": GAME_FRAME_SIZE,
+        },
+        "crop": request.crop,
+        "rect": [left, 0, w, h],
+        "player": Value::Null,
+        "entities": entities,
+        "omitted_entities": omitted.to_string(),
+        "errors": errors,
+        "omitted_errors": omitted_errors.to_string(),
+        "error_history": error_history(studio)?,
     }))
 }
 

@@ -760,6 +760,12 @@ impl SceneDocument {
         world: &World,
         to_ecs: impl Fn(SceneEntityId) -> Option<engine_core::Entity>,
     ) -> Option<PlayActor> {
+        if !self
+            .space()
+            .is_ok_and(|s| s == crate::document::Space::TwoD)
+        {
+            return None;
+        }
         if let Some(actor) = self.find_world_actor(world, &to_ecs, false, |e, w| {
             w.get::<&crate::starter::PlayerSpawn>(e).is_ok()
         }) {
@@ -810,6 +816,12 @@ impl SceneDocument {
         world: &World,
         to_ecs: impl Fn(SceneEntityId) -> Option<engine_core::Entity>,
     ) -> Option<PlayActor> {
+        if !self
+            .space()
+            .is_ok_and(|s| s == crate::document::Space::TwoD)
+        {
+            return None;
+        }
         #[cfg(feature = "dynamic-physics")]
         if let Some(actor) = self.find_world_actor(world, &to_ecs, true, |e, w| {
             w.get::<&engine_physics_rapier2d::RigidBody2d>(e)

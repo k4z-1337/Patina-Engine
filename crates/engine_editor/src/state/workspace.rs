@@ -205,15 +205,6 @@ impl StudioState {
         dry_run: bool,
     ) -> Result<(), ViewError> {
         if playing {
-            if let Some(refused) = self.no_game() {
-                return Err(ViewError {
-                    code: refused.code,
-                    path: "ops[0].controls.playing",
-                    expected: "a 2D map".into(),
-                    got: "a 3D map".into(),
-                    hint: refused.hint,
-                });
-            }
             let result = if dry_run {
                 self.preview_start_play()
             } else {

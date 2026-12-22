@@ -447,22 +447,15 @@ pub(super) fn strip(
                     } else {
                         (Glyph::Play, "Play", "Play scene (F5)")
                     };
-                    let refused = (!playing).then(|| s.no_game_reason()).flatten();
-                    let play = ui.add_enabled_ui(refused.is_none(), |ui| {
-                        button(
-                            ui,
-                            theme,
-                            glyph,
-                            if condensed { "" } else { label },
-                            help,
-                            playing,
-                        )
-                    });
-                    if play
-                        .inner
-                        .on_disabled_hover_text(refused.unwrap_or_default())
-                        .clicked()
-                    {
+                    let play = button(
+                        ui,
+                        theme,
+                        glyph,
+                        if condensed { "" } else { label },
+                        help,
+                        playing,
+                    );
+                    if play.clicked() {
                         if playing {
                             s.execute_command_action(CommandAction::TogglePlayStop);
                         } else {

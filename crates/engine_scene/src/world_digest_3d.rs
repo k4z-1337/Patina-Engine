@@ -26,6 +26,11 @@ const RECORD_BYTES: u64 = 8 + 1 + 1 + 1;
 /// A parent ID names another eligible entity. Only a root has no parent.
 #[derive(Debug, Clone, Copy)]
 pub enum DigestEntity3d {
+    /// Bound 3D scene entity without an `engine.transform` component (pose tag `0`).
+    Untransformed {
+        id: Option<SceneEntityId>,
+        parent: Option<SceneEntityId>,
+    },
     Simulation {
         id: Option<SceneEntityId>,
         parent: Option<SceneEntityId>,
@@ -207,6 +212,10 @@ fn write_record(row: &Row<'_>, out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(&parent.0.to_le_bytes());
     }
     match row.entity {
+        DigestEntity3d::Untransformed { .. } => {
+            out.push(0);
+            out.push(0);
+        }
         DigestEntity3d::Simulation { local, motion, .. } => {
             out.push(1);
             floats(
@@ -302,6 +311,7 @@ pub fn world_bytes_3d(
     };
     for e in entities {
         let (parent, body) = match e {
+            DigestEntity3d::Untransformed { parent, .. } => (parent, 0),
             DigestEntity3d::Simulation { parent, motion, .. } => {
                 (parent, 40 + 28 * u64::from(motion.is_some()))
             }
@@ -313,7 +323,8 @@ pub fn world_bytes_3d(
     let mut rows = reserved(layout.count)?;
     for entity in entities {
         let (id, parent) = match entity {
-            DigestEntity3d::Simulation { id, parent, .. }
+            DigestEntity3d::Untransformed { id, parent }
+            | DigestEntity3d::Simulation { id, parent, .. }
             | DigestEntity3d::Overlay { id, parent, .. } => (*id, *parent),
             DigestEntity3d::VisualOnly => continue,
         };
@@ -353,25 +364,10 @@ pub fn world_digest_3d(
     world_bytes_3d(content, clock, entities).map(|bytes| sha256_bytes(&bytes))
 }
 
-/// Canonical 32-byte play content identity for a 3D [`crate::SceneDocument`], its
-/// [`crate::PrefabRegistry`], and any verified project-relative `.glb` asset SHA-256 digests.
-pub fn scene_content_identity_3d(
-    doc: &crate::SceneDocument,
-    prefabs: &crate::PrefabRegistry,
-    assets: &std::collections::BTreeMap<String, String>,
-) -> std::result::Result<[u8; 32], String> {
-    let fingerprint =
-        crate::document::fingerprint_content(doc, prefabs).map_err(|e| e.to_string())?;
-    let scene_sha256 =
-        engine_core::digest::canonical_digest(fingerprint).map_err(|e| e.to_string())?;
-    let content_hex =
-        engine_core::digest::play_identity(&scene_sha256, assets).map_err(|e| e.to_string())?;
-    engine_core::digest::identity_bytes(&content_hex).map_err(|e| e.to_string())
-}
-
 /// Project all entities in a 3D [`engine_core::World`] into [`DigestEntity3d`] records,
 /// classifying derived GLB child nodes (`gltf_node.is_some()` with no `SceneEntityId`) as
-/// [`DigestEntity3d::VisualOnly`].
+/// [`DigestEntity3d::VisualOnly`] and bound entities without [`Transform`] as
+/// [`DigestEntity3d::Untransformed`].
 pub fn collect_digest_entities_3d(world: &engine_core::World) -> Result<Vec<DigestEntity3d>> {
     let mut out = Vec::new();
     for entity in world.query::<engine_core::Entity>().iter() {
@@ -411,12 +407,35 @@ pub fn collect_digest_entities_3d(world: &engine_core::World) -> Result<Vec<Dige
             } else {
                 None
             };
-            out.push(DigestEntity3d::Simulation {
-                id: scene_id,
-                parent,
-                local: tf.unwrap_or(Transform::IDENTITY),
-                motion,
-            });
+            match (tf, motion) {
+                (Some(local), motion) => {
+                    out.push(DigestEntity3d::Simulation {
+                        id: scene_id,
+                        parent,
+                        local,
+                        motion,
+                    });
+                }
+                (None, None) => {
+                    out.push(DigestEntity3d::Untransformed {
+                        id: scene_id,
+                        parent,
+                    });
+                }
+                (None, Some(_)) => {
+                    return Err(WorldDigestError3d {
+                        code: "missing_transform",
+                        path: match scene_id {
+                            Some(id) => format!("entities[{}].transform", id.0),
+                            None => "entities.transform".to_owned(),
+                        },
+                        index: None,
+                        expected: "an engine.transform component alongside engine.linear_motion3d",
+                        got: "missing engine.transform".to_owned(),
+                        hint: "Attach engine.transform to every entity with engine.linear_motion3d.",
+                    });
+                }
+            }
         }
     }
     Ok(out)

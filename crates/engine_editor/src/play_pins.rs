@@ -306,6 +306,12 @@ impl StudioState {
         let Some(pie) = self.pie.as_ref() else {
             return;
         };
+        if pie.map.space == engine_scene::document::Space::ThreeD {
+            if !self.comment_paused() && dt.is_finite() {
+                self.step_play_3d_dt(dt);
+            }
+            return;
+        }
         if pie.recorder.is_none() {
             let Some(recorder) = self.start_recorder() else {
                 return;
@@ -478,9 +484,6 @@ impl StudioState {
         call: engine_mcp::embed::LivePlayStep<'_>,
     ) -> Result<Value, Value> {
         let Some(pie) = self.pie.as_ref() else {
-            if let Some(refused) = self.no_game() {
-                return Err(no_play_in_3d(&refused, "play").wire());
-            }
             return Err(PinError::new(
                 "studio_not_playing",
                 "play",
@@ -543,31 +546,60 @@ impl StudioState {
         let clean_axis = |v: f32| if v == 0.0 { 0.0 } else { v };
         let movement_arr = [clean_axis(call.movement[0]), clean_axis(call.movement[1])];
         let movement = Vec2::from_array(movement_arr);
+        let is_3d = pie.map.space == engine_scene::document::Space::ThreeD;
+        if is_3d {
+            if movement != Vec2::ZERO {
+                return Err(PinError::new(
+                    "space_unsupported",
+                    "play.movement",
+                    "2D player movement is not supported during 3D Play.",
+                    "[0.0, 0.0] on a 3D map",
+                    format!("[{}, {}]", movement_arr[0], movement_arr[1]),
+                    "Omit movement or pass [0, 0] to step deterministic 60 Hz 3D ticks.",
+                )
+                .wire());
+            }
+            if call.interact {
+                return Err(PinError::new(
+                    "space_unsupported",
+                    "play.interact",
+                    "2D player interaction is not supported during 3D Play.",
+                    "false on a 3D map",
+                    "true",
+                    "Omit interact or pass false to step deterministic 60 Hz 3D ticks.",
+                )
+                .wire());
+            }
+        }
 
         let sample_state_digest = |studio: &Self| -> Result<Option<String>, Value> {
-            if studio.pie.is_none() {
+            let Some(p) = studio.pie.as_ref() else {
                 return Ok(None);
-            }
-            studio
-                .canonical_state()
-                .and_then(engine_core::digest::canonical_digest)
-                .map(Some)
-                .map_err(|why| {
-                    PinError::new(
-                        "play_state_unavailable",
-                        "play",
-                        "Could not compute Play state digest.",
-                        "canonical Play state",
-                        why,
-                        "Inspect active Play entities and transforms.",
-                    )
-                    .wire()
-                })
+            };
+            let res = if p.map.space == engine_scene::document::Space::ThreeD {
+                studio.play_state_digest_3d()
+            } else {
+                studio
+                    .canonical_state()
+                    .and_then(engine_core::digest::canonical_digest)
+            };
+            res.map(Some).map_err(|why| {
+                PinError::new(
+                    "play_state_unavailable",
+                    "play",
+                    "Could not compute Play state digest.",
+                    "canonical Play state",
+                    why,
+                    "Inspect active Play entities and transforms.",
+                )
+                .wire()
+            })
         };
         let sample_player_xy = |studio: &Self| -> Value {
             studio
                 .pie
                 .as_ref()
+                .filter(|p| p.map.space == engine_scene::document::Space::TwoD)
                 .and_then(|p| p.session.world().get::<&Transform>(p.player_entity).ok())
                 .map_or(Value::Null, |t| json!(t.position.truncate().to_array()))
         };
@@ -577,8 +609,14 @@ impl StudioState {
             let player_xy = sample_player_xy(self);
             let pie = self.pie.as_ref().expect("checked above");
             let active = interaction_wire(pie.active_interaction.as_ref());
-            let script_tick = pie.script_tick.saturating_sub(1).to_string();
-            let recording = if pie.recorder.is_some() {
+            let script_tick = if is_3d {
+                Value::Null
+            } else {
+                json!(pie.script_tick.saturating_sub(1).to_string())
+            };
+            let recording = if is_3d {
+                Value::Null
+            } else if pie.recorder.is_some() {
                 let mut rec = self.play_recording_wire();
                 rec["tick"] = json!(planned_tick_after.to_string());
                 rec
@@ -612,6 +650,70 @@ impl StudioState {
                 "player_xy": player_xy,
                 "state_digest": state_digest,
                 "recording": recording,
+            }));
+        }
+
+        if is_3d {
+            let mut ticks_advanced = 0_u32;
+            if let Some(pie) = self.pie.as_mut() {
+                for _ in 0..call.ticks {
+                    if pie.session.cancel_token.is_cancelled() {
+                        break;
+                    }
+                    engine_scene::step_scene_3d(
+                        &mut pie.session.app.world,
+                        &mut pie.session.app.resources,
+                        &mut pie.clock_3d,
+                    )
+                    .map_err(|err| {
+                        PinError::new(
+                            "play_step_failed",
+                            "play",
+                            "3D Play step failed validation.",
+                            "valid 3D transforms and linear motion",
+                            err.to_string(),
+                            "Inspect active 3D entity transforms and linear_motion3d bounds.",
+                        )
+                        .wire()
+                    })?;
+                    pie.world_tick = pie.clock_3d.completed_ticks();
+                    ticks_advanced = ticks_advanced.saturating_add(1);
+                }
+                if ticks_advanced > 0 {
+                    engine_scene::freeze_scene_3d(&mut pie.session.app.world);
+                }
+            }
+            let state_digest = sample_state_digest(self)?;
+            let playing = self
+                .pie
+                .as_ref()
+                .is_some_and(|p| !p.session.cancel_token.is_cancelled());
+            let tick_after = self
+                .pie
+                .as_ref()
+                .map_or(tick_before.saturating_add(u64::from(ticks_advanced)), |p| {
+                    p.world_tick
+                });
+            return Ok(json!({
+                "mutated": true,
+                "dry_run": false,
+                "tier": "execute",
+                "actor": call.actor,
+                "playing": playing,
+                "comment_paused": self.comment_paused(),
+                "tick_before": tick_before.to_string(),
+                "tick_after": tick_after.to_string(),
+                "script_tick": Value::Null,
+                "ticks_requested": call.ticks,
+                "ticks_advanced": ticks_advanced,
+                "movement": [0.0, 0.0],
+                "interact": false,
+                "interacted": Value::Null,
+                "dialogue": Value::Null,
+                "active_interaction": Value::Null,
+                "player_xy": Value::Null,
+                "state_digest": state_digest,
+                "recording": Value::Null,
             }));
         }
 
@@ -719,6 +821,7 @@ impl StudioState {
 
     /// The world point a pin on `target` marks: an object's feet, as the game draws them.
     pub(crate) fn live_pin_point(&self, target: PinTarget) -> Result<Vec2, PinError> {
+        self.check_pin_space("source")?;
         let pie = self.pie.as_ref().ok_or_else(|| self.not_playing())?;
         let e = match target {
             PinTarget::Entity(id) => *pie.session.map.scene_to_ecs.get(&id).ok_or_else(|| {
@@ -770,6 +873,7 @@ impl StudioState {
     /// Check a pin of the paused Play moment and work out everything it records but the frame.
     /// Reads only: no file, render or clipboard.
     pub(crate) fn plan_live_pin(&self, req: &LivePinRequest) -> Result<LivePinPlan, PinError> {
+        self.check_pin_space("source")?;
         let pie = self.pie.as_ref().ok_or_else(|| self.not_playing())?;
         if !self.comment_paused() {
             return Err(PinError::new(
@@ -911,6 +1015,7 @@ impl StudioState {
         clipboard: &dyn ClipboardProvider,
         actor: &str,
     ) -> Result<LivePinReceipt, PinError> {
+        self.check_pin_space("source")?;
         let [width, height] = engine_mcp::embed::GAME_FRAME_SIZE;
         if (frame.width, frame.height) != (width, height) {
             return Err(PinError::new(
@@ -998,12 +1103,12 @@ fn moved_outside_recorder(from: u64, to: u64) -> String {
     )
 }
 
-/// A 3D map has no Play to start, so the refusal says that and not to press F5.
-fn no_play_in_3d(refused: &engine_scene::document::SpaceRefusal, path: &'static str) -> PinError {
+/// A 3D map does not support v1 2D debug pins yet (`S4`).
+fn no_pin_in_3d(refused: &engine_scene::document::SpaceRefusal, path: &'static str) -> PinError {
     PinError::new(
         refused.code,
         path,
-        "A 3D map cannot be played yet.",
+        "3D debug pins are not supported yet.",
         "a 2D map",
         "a 3D map",
         refused.hint,
@@ -1011,20 +1116,26 @@ fn no_play_in_3d(refused: &engine_scene::document::SpaceRefusal, path: &'static 
 }
 
 impl StudioState {
-    fn not_playing(&self) -> PinError {
-        self.no_game()
-            .map_or_else(not_playing, |refused| no_play_in_3d(&refused, "source"))
+    pub(crate) fn check_pin_space(&self, path: &'static str) -> Result<(), PinError> {
+        match self.no_game() {
+            Some(refused) => Err(no_pin_in_3d(&refused, path)),
+            None => Ok(()),
+        }
     }
 
-    /// Why the map of `origin`, parked behind another tab, cannot be played there either: it is
-    /// 3D, so making it the active tab would not help.
-    pub(crate) fn no_parked_game(&self, origin: u64, path: &'static str) -> Option<PinError> {
+    fn not_playing(&self) -> PinError {
+        self.no_game()
+            .map_or_else(not_playing, |refused| no_pin_in_3d(&refused, "source"))
+    }
+
+    /// Why the map of `origin`, parked behind another tab, cannot save a live pin there: it is 3D.
+    pub(crate) fn no_parked_pin(&self, origin: u64, path: &'static str) -> Option<PinError> {
         let tab = self
             .parked_maps
             .values()
             .find(|tab| tab.undo.origin() == origin)?;
         match tab.doc.require_2d() {
-            Err(engine_scene::SceneSdkError::Space(refused)) => Some(no_play_in_3d(&refused, path)),
+            Err(engine_scene::SceneSdkError::Space(refused)) => Some(no_pin_in_3d(&refused, path)),
             _ => None,
         }
     }

@@ -120,28 +120,31 @@ fn issue(
     })
 }
 
-fn source_error(key: RenderOrderKey3d, error: GltfError) -> Box<MeshResolveError3d> {
-    let mut result = if let Some(d) = error.authored_refusal() {
-        issue(
-            key,
-            d.code,
-            &format!("glb#{}", d.path),
-            d.expected,
-            &d.got,
-            d.hint,
-        )
+fn inspect_failure_error(
+    key: RenderOrderKey3d,
+    failure: crate::gltf_loader::GlbInspectFailure,
+    gltf: Option<GltfError>,
+) -> Box<MeshResolveError3d> {
+    let field = if failure.path.is_empty() || &*failure.path == "file" {
+        "glb".to_owned()
     } else {
-        issue(
-            key,
-            "gltf_invalid",
-            "glb",
-            "a self-contained static triangle GLB",
-            error.to_string(),
-            "Fix the source file and export it again with embedded PNGs.",
-        )
+        format!("glb#{}", failure.path)
     };
-    result.gltf = Some(error);
+    let mut result = issue(
+        key,
+        failure.code,
+        &field,
+        failure.expected.into_string(),
+        failure.got.into_string(),
+        failure.hint,
+    );
+    result.gltf = gltf;
     result
+}
+
+fn source_error(key: RenderOrderKey3d, error: GltfError) -> Box<MeshResolveError3d> {
+    let failure = crate::gltf_loader::GlbInspectFailure::from_gltf_error(&error);
+    inspect_failure_error(key, failure, Some(error))
 }
 
 fn not_resident(key: RenderOrderKey3d, missing: &'static str) -> Box<MeshResolveError3d> {
@@ -533,6 +536,18 @@ impl Batch<'_> {
             MeshSource3d::Plane => Geometry::Primitive(plane(Vec2::ONE)),
             MeshSource3d::Sphere => Geometry::Primitive(uv_sphere(0.5, 32, 16)),
             MeshSource3d::Glb { bytes, .. } => {
+                let raw_len = u64::try_from(bytes.len()).map_err(|_| {
+                    issue(
+                        key,
+                        "glb_file_too_large",
+                        "glb",
+                        format!("at most {} bytes", crate::gltf_loader::MAX_GLB_FILE_BYTES),
+                        "overflow",
+                        "Split or decimate the asset below the 160 MiB single-.glb ceiling.",
+                    )
+                })?;
+                crate::gltf_loader::check_glb_file_bytes(raw_len)
+                    .map_err(|e| source_error(key, e))?;
                 charge(
                     &mut self.result.totals.source_bytes,
                     bytes.len(),
@@ -541,6 +556,8 @@ impl Batch<'_> {
                     "source bytes",
                 )?;
                 let glb = decode_authored_glb(bytes).map_err(|e| source_error(key, e))?;
+                crate::gltf_loader::summarize_authored_glb(&glb, raw_len, String::new())
+                    .map_err(|f| inspect_failure_error(key, f, None))?;
                 self.result
                     .totals
                     .decoded

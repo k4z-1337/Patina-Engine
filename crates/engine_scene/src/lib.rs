@@ -50,6 +50,8 @@ pub mod net;
 pub mod particles;
 #[cfg(feature = "save")]
 pub mod persistence;
+#[cfg(feature = "mesh3d")]
+pub mod play3d;
 pub mod preview;
 #[cfg(not(target_family = "wasm"))]
 pub mod project;
@@ -96,12 +98,20 @@ pub use clock3d::{
     freeze_scene_3d, step_scene_3d,
 };
 #[cfg(feature = "mesh3d")]
-pub use render3d::{authored_3d_render_resources, editor_camera_3d};
+pub use play3d::{
+    NO_ACTIVE_CAMERA_3D, NO_ACTIVE_LIGHT_3D, Play3dInitError, Play3dRefusal, Play3dWarning,
+    ResolvedPlayScene3d, camera_and_light_problems_3d, check_cameras_and_lights_3d,
+    prepare_play_scene_3d, prepare_play_scene_3d_with, read_confined_project_glb_bytes_3d,
+};
+#[cfg(feature = "mesh3d")]
+pub use render3d::{
+    ActiveCamera3d, authored_3d_render_resources, editor_camera_3d, has_active_light_3d,
+    select_active_camera_3d,
+};
 #[cfg(feature = "mesh3d")]
 pub use world_digest_3d::{
     DigestEntity3d, MAX_WORLD_DIGEST_BYTES, WORLD_DIGEST_3D, WorldDigestError3d,
-    collect_digest_entities_3d, scene_content_identity_3d, world_bytes_3d, world_digest_3d,
-    world_digest_3d_hex,
+    collect_digest_entities_3d, world_bytes_3d, world_digest_3d, world_digest_3d_hex,
 };
 
 pub use commands::{

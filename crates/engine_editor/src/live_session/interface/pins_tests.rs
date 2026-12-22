@@ -57,11 +57,11 @@ fn pins(
             "shared session stopped answering"
         );
         let report = match renders {
-            Some(count) => studio.pump_with_capture(Some(&mut |_: &StudioState| {
+            Some(count) => studio.pump_with_host(Some(&mut |_: &StudioState| {
                 count.set(count.get() + 1);
                 Ok(RgbaImage::solid(640, 360, [30, 80, 50, 255]))
             })),
-            None => studio.pump_with_capture(None),
+            None => studio.pump_with_host(None),
         };
         assert!(!report.unwrap().closed);
         thread::sleep(Duration::from_millis(1));
@@ -962,11 +962,14 @@ fn a_shared_3d_map_refuses_what_needs_a_2d_one() {
         let view = agent.read(studio);
         let start = json!({"op":"viewport.studio","controls":{"playing":true}});
         let play = |dry_run: bool| super::request(&view, start.clone(), dry_run);
-        for args in [play(true), play(false), json!({"play":{"ticks":1}})] {
+        // `Sky` is an empty 3D map with no `engine.camera3d`: both dry-run and commit refuse
+        // with `studio_play_failed`, while `play.ticks` when stopped refuses with `studio_not_playing`.
+        for args in [play(true), play(false)] {
             let error = agent.viewport(studio, args, false);
-            assert_eq!(error["code"], "scene_space_unsupported", "{error}");
-            assert_eq!(error["hint"], hint, "{error}");
+            assert_eq!(error["code"], "studio_play_failed", "{error}");
         }
+        let error = agent.viewport(studio, json!({"play":{"ticks":1}}), false);
+        assert_eq!(error["code"], "studio_not_playing", "{error}");
         // As a standalone session refuses it, whether or not the point could be a 2D one.
         let flat = engine_mcp::embed::require_2d(&map).unwrap_err();
         assert_eq!(flat["path"], "/properties/space", "{flat}");
@@ -1046,13 +1049,14 @@ fn a_shared_3d_map_refuses_what_needs_a_2d_one() {
             assert_eq!(error["code"], "space_unsupported", "{error}");
             assert_eq!(error["path"], "ops[0].projection", "{error}");
         }
-        // Nor is it told to wait for a Play it can never have.
+        // Parked 3D tab refuses `play` as parked (`studio_play_unavailable`), while `debug_pins`
+        // `create` (`source: "studio_play"`) stays refused with `scene_space_unsupported`.
         for dry_run in [true, false] {
             let step = json!({"play":{"ticks":1,"dry_run":dry_run}});
             let error = agent.viewport(studio, step, false);
-            assert_eq!(error["code"], "scene_space_unsupported", "{error}");
+            assert_eq!(error["code"], "studio_play_unavailable", "{error}");
             assert_eq!(error["path"], "play", "{error}");
-            assert_eq!(error["hint"], hint, "{error}");
+            assert_eq!(error["got"], "shared map is parked", "{error}");
             let args = json!({"op":"create","source":"studio_play","note":"x","dry_run":dry_run});
             let (error, failed) = pins(&mut agent, studio, args, None);
             assert!(failed, "{error}");
