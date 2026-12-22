@@ -861,8 +861,10 @@ impl SceneDocument {
                 Space::ThreeD => {
                     space::refuse_tile_layers(self)?;
                     for (&scene_id, rec) in &self.entities {
-                        let resolved =
-                            rec.resolve_components_in(Space::ThreeD, registry, prefabs)?;
+                        let named = |error| crate::Play3dRefusal::loading(scene_id, error);
+                        let resolved = rec
+                            .resolve_components_in(Space::ThreeD, registry, prefabs)
+                            .map_err(named)?;
                         let ecs_entity = crate::spawn::spawn_marked(world, Space::ThreeD);
                         let _ = world.insert(
                             ecs_entity,
@@ -871,13 +873,19 @@ impl SceneDocument {
                         scene_to_ecs.insert(scene_id, ecs_entity);
                         ecs_to_scene.insert(ecs_entity, scene_id);
                         for (comp_id, comp_json) in &resolved {
-                            let desc = registry
-                                .get(comp_id)
-                                .ok_or_else(|| SceneSdkError::UnknownComponent(comp_id.clone()))?;
-                            desc.attach(world, ecs_entity, comp_json)?;
+                            let desc = registry.get(comp_id).ok_or_else(|| {
+                                named(SceneSdkError::UnknownComponent(comp_id.clone()))
+                            })?;
+                            desc.attach(world, ecs_entity, comp_json).map_err(named)?;
+                        }
+                        if resolved.contains_key(crate::clock3d::MOTION)
+                            && !resolved.contains_key("engine.transform")
+                        {
+                            return Err(crate::Play3dRefusal::missing_transform(scene_id));
                         }
                         if let Some(motion) =
-                            crate::clock3d::authored_motion_3d(scene_id, &resolved)?
+                            crate::clock3d::authored_motion_3d(scene_id, &resolved)
+                                .map_err(named)?
                         {
                             let _ = world.insert_one(ecs_entity, motion);
                         }

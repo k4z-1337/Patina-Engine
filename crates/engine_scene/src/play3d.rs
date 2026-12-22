@@ -40,6 +40,7 @@ use crate::clock3d::{
 use crate::document::Space;
 use crate::preview::{PreviewSession, ProblemFinding, ProblemSeverity, ValidationProblem};
 use crate::project_path::{portable_asset_path, validate_rel};
+use crate::registry::{FieldDetail, FieldKind, FieldRefusal};
 use crate::render3d::{has_active_light_3d, select_active_camera_3d};
 use crate::{ComponentRegistry, PrefabRegistry, SceneDocument, SceneEntityId, SceneSdkError};
 
@@ -124,6 +125,89 @@ impl Play3dRefusal {
             message: message.into(),
             hint,
         })
+    }
+
+    /// `error`, met while loading entity `id`, as a refusal that names it. A refusal that is
+    /// already whole, such as a prefab of the other space, is kept.
+    pub(crate) fn loading(id: SceneEntityId, error: SceneSdkError) -> SceneSdkError {
+        let message = error.to_string();
+        let (code, place, expected, got, hint) = match error {
+            SceneSdkError::FieldInvalid(refused) => {
+                // A motion's own checks already say whose they are.
+                let own = format!("entities[{}].", id.0);
+                let field = refused.field.strip_prefix(&own).unwrap_or(&refused.field);
+                let axis = refused.index.map(|k| format!("[{k}]")).unwrap_or_default();
+                (
+                    "scene_field_invalid",
+                    format!("/components/{}/{field}{axis}", refused.component),
+                    accepted(&refused),
+                    refused.got.to_string(),
+                    refused.detail.hint(),
+                )
+            }
+            // The mesh component refuses a path outside the project itself.
+            SceneSdkError::ValidationFailed {
+                component,
+                field,
+                reason,
+            } if component == "engine.mesh3d" && field == "glb" => (
+                "path_outside_project",
+                "/components/engine.mesh3d/glb".to_owned(),
+                "a confined project-relative .glb file path".to_owned(),
+                reason,
+                "Use a relative path inside the project folder (for example, `models/prop.glb`) with `/` separators and no `..` segments.",
+            ),
+            SceneSdkError::ValidationFailed {
+                component,
+                field,
+                reason,
+            } => (
+                "scene_component_invalid",
+                format!("/components/{component}/{field}"),
+                "a component a 3D map can start with".to_owned(),
+                reason,
+                "Correct the component, then start again.",
+            ),
+            SceneSdkError::UnknownComponent(component) => (
+                "unknown_component",
+                format!("/components/{component}"),
+                "a registered component".to_owned(),
+                component,
+                "Remove the component, or open the map where it is registered.",
+            ),
+            SceneSdkError::UnknownPrefab(prefab) => (
+                "unknown_prefab",
+                "/prefab".to_owned(),
+                "a prefab of this project".to_owned(),
+                prefab,
+                "Restore the prefab file, or place another prefab.",
+            ),
+            other => return other,
+        };
+        SceneSdkError::Play3d(Box::new(Self {
+            code,
+            path: format!("scene/entities/{}{place}", id.0),
+            entity: Some(id),
+            asset: None,
+            expected,
+            got,
+            message,
+            hint,
+        }))
+    }
+
+    /// A motion on entity `id`, which stands nowhere.
+    pub(crate) fn missing_transform(id: SceneEntityId) -> SceneSdkError {
+        SceneSdkError::Play3d(Box::new(Self {
+            code: "missing_transform",
+            path: format!("scene/entities/{}/components/engine.transform", id.0),
+            entity: Some(id),
+            asset: None,
+            expected: "engine.transform on an entity with engine.linear_motion3d".to_owned(),
+            got: "none".to_owned(),
+            message: "This entity has a motion but no place to start from.".to_owned(),
+            hint: "Add engine.transform to the entity, or remove engine.linear_motion3d.",
+        }))
     }
 
     /// The content rules' refusal, naming the first entity that draws the file it is about.
@@ -284,7 +368,7 @@ impl ResolvedPlayScene3d {
             models: self.models,
             warnings: self.warnings,
             clock: SceneClock::default(),
-            pacer: ScenePacer3d::default(),
+            pacer: ScenePacer3d::mid_tick(),
         };
         (self.preview, run)
     }
@@ -383,7 +467,7 @@ impl Play3dRun {
             models: Arc::clone(&self.models),
             warnings: self.warnings.clone(),
             clock: SceneClock::default(),
-            pacer: ScenePacer3d::default(),
+            pacer: ScenePacer3d::mid_tick(),
         };
         Ok((preview, run))
     }
@@ -751,8 +835,48 @@ pub fn prepare_play_scene_3d(
     })
 }
 
+/// What the field `refused` is about takes, in words.
+fn accepted(refused: &FieldRefusal) -> String {
+    match &refused.detail {
+        FieldDetail::OutOfRange { min, max } => match (min, max) {
+            (Some(min), Some(max)) => format!("a number from {min} to {max}"),
+            (Some(min), None) => format!("a number of at least {min}"),
+            (None, Some(max)) => format!("a number of at most {max}"),
+            (None, None) => "a number".to_owned(),
+        },
+        detail => format!("a value without the fault {}", detail.code()),
+    }
+}
+
+const fn holds_decimals(kind: FieldKind) -> bool {
+    matches!(
+        kind,
+        FieldKind::Float { .. }
+            | FieldKind::Vec2
+            | FieldKind::BoundedVec2 { .. }
+            | FieldKind::Vec3 { .. }
+            | FieldKind::Quat
+            | FieldKind::UnitVec3
+            | FieldKind::Color
+    )
+}
+
+/// `1` and `1.0` are one number to the game, so they are written alike.
+fn write_as_decimals(value: &mut Value) {
+    match value {
+        Value::Number(number) => {
+            if let Some(decimal) = number.as_f64().and_then(serde_json::Number::from_f64) {
+                *number = decimal;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(write_as_decimals),
+        _ => {}
+    }
+}
+
 /// `doc` as the game reads it: prefabs merged into their entities, every field a component has
-/// written out, and nothing only the editor keeps. An instance of a prefab and the same object
+/// written out, a decimal field's number as a decimal however it was typed, and nothing only the
+/// editor keeps, such as the next free ID. An instance of a prefab and the same object
 /// made by hand are one scene, and a prefab the map does not use is no part of it.
 ///
 /// # Errors
@@ -772,16 +896,27 @@ pub fn resolve_scene_3d(
     crate::document::space::refuse_tile_layers(doc)?;
     let mut resolved = doc.clone();
     resolved.extra.clear();
+    let last = resolved.entities.keys().next_back();
+    resolved.next_entity_id = last.map_or(1, |id| id.0.saturating_add(1));
     for layer in &mut resolved.tile_layers {
         layer.extra.clear();
         layer.tileset_rel_path = None;
     }
-    for record in resolved.entities.values_mut() {
-        let mut components = record.resolve_components_in(Space::ThreeD, registry, prefabs)?;
+    for (&entity, record) in &mut resolved.entities {
+        let mut components = record
+            .resolve_components_in(Space::ThreeD, registry, prefabs)
+            .map_err(|error| Play3dRefusal::loading(entity, error))?;
         for (id, value) in &mut components {
             if let Some(desc) = registry.get(id) {
                 let mut whole = desc.default_for(Space::ThreeD);
                 crate::document::merge_json_objects(&mut whole, value);
+                for spec in desc.fields_in(Space::ThreeD) {
+                    if holds_decimals(spec.kind)
+                        && let Some(stored) = whole.get_mut(spec.name)
+                    {
+                        write_as_decimals(stored);
+                    }
+                }
                 *value = whole;
             }
         }

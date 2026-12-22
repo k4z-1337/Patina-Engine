@@ -473,6 +473,15 @@ pub struct PaceReport3d {
 }
 
 impl ScenePacer3d {
+    /// A pacer half a tick in, as a game starts. Frames that come once a tick then vary by a
+    /// little on either side without one showing no tick and the next showing two.
+    #[must_use]
+    pub const fn mid_tick() -> Self {
+        Self {
+            pending: UNITS_PER_TICK / 2,
+        }
+    }
+
     /// Apply one measured frame delta. Pass false during pause or loading.
     pub fn present(
         &mut self,

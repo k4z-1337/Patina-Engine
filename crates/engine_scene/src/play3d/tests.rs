@@ -128,11 +128,11 @@ fn the_yard_has_one_identity_and_one_digest_a_tick() {
     let ready = prepare(&yard()).unwrap();
     assert_eq!(
         ready.receipt.scene_sha256(),
-        "891f5f4f0fb4f9d6e9effacd25e47c8424b4a299b8676e052bf8f2372c94d351"
+        "a38668fea6c0561ecc31f8eff48abaa5902d069a097e54256f8ea9a6bcc56bf9"
     );
     assert_eq!(
         ready.receipt.content_sha256(),
-        "f653ff4ad29ac499d4687f5e9908e54fc44af89c7367ebf68edd4d32fe50764e"
+        "ef3e660bb8b3236f2c198c540b9b97ddd84b8f6204c4ef4bc1d70ea9d2390d80"
     );
     let (mut preview, mut run) = ready.into_run();
     let mut digests = vec![run.digest(&preview).unwrap()];
@@ -145,10 +145,10 @@ fn the_yard_has_one_identity_and_one_digest_a_tick() {
     assert_eq!(
         digests,
         [
-            "92ce38f641fb8aba2a6ff0b7b82a35a4649fa507b5e6656403cc0b3924d163e5",
-            "029fa1bb6e82d45686985079bf006452e0c0814170a9be6b030df82d3642298b",
-            "a5e334af19d5cf12e4a482fe7229b0c0f56eb37d65eb5b733e5df57666cc4792",
-            "a59a5491bf870073d472bd8eb735979edfb5f4aee783ef6a04fe1ce901551404"
+            "154928d16dc6675a3dd136712e5d913beb5a8ce392d5c4e34eee23ac6d1e003c",
+            "f46e64c38f058b3a7fdb42dfbee968ee91a5d689f8989dea1e9f77e0fe5d4c18",
+            "adb03e3830bbc8c31e2e9e323c156e66a407cd0fbeca2b10e47c6f408b17d819",
+            "d298ab199766ff4c0c8496040c6f5dbd2e4946b077c9cbbf878de9793f14d92e"
         ]
     );
 }
@@ -209,10 +209,102 @@ fn only_what_the_game_uses_is_in_its_identity() {
     let other = prepare(&kept).unwrap();
     assert!(!other.models.contains_key("models/replaced.glb"));
 
+    // An object placed and taken away again leaves only the next free ID.
+    let mut undone = yard.clone();
+    undone.next_entity_id += 7;
+    same(&undone, &prefabs);
+
+    // A whole number typed for a decimal field is the same number.
+    let mut whole = yard.clone();
+    for (id, component, value) in [
+        (2, "engine.transform", json!({"xy":[2.5,4],"z":2})),
+        (3, MOTION, json!({"delta_m":[6,0,0],"duration_ticks":60})),
+        (3, "engine.transform", json!({"xy":[0,0.5],"scale_z":1})),
+    ] {
+        let record = whole.entities.get_mut(&SceneEntityId(id)).unwrap();
+        record.components.insert(component.into(), value);
+    }
+    same(&whole, &prefabs);
+
     let bytes =
         prepare_play_scene_3d_with(&yard, &registry(), &prefabs, |_, _| Ok(glb(2.))).unwrap();
     assert_eq!(bytes.payload_bytes, ready.payload_bytes);
     assert_ne!(bytes.content_identity, ready.content_identity);
+}
+
+/// A component the map cannot start with is refused by a code, naming its entity and field.
+#[test]
+fn a_broken_component_names_its_entity() {
+    let with = |component: &str, value: Option<Value>| {
+        let mut doc = yard();
+        let components = &mut doc.entities.get_mut(&MOVER).unwrap().components;
+        match value {
+            Some(value) => components.insert(component.into(), value),
+            None => components.remove(component),
+        };
+        refusal(&doc)
+    };
+    let at = |place: &str| format!("scene/entities/{}/components/{place}", MOVER.0);
+    let far = json!({"delta_m":[9999.0,0.0,0.0],"duration_ticks":60});
+    let from = json!({"xy":[5.0,0.5],"z":0.0});
+    for (refused, code, path, expected) in [
+        (
+            with("engine.transform", None),
+            "missing_transform",
+            at("engine.transform"),
+            "engine.transform on an entity with engine.linear_motion3d",
+        ),
+        (
+            with(
+                "engine.transform",
+                Some(json!({"xy":[0.0,0.5],"z":99999.0})),
+            ),
+            "scene_field_invalid",
+            at("engine.transform/z"),
+            "a number from -10000 to 10000",
+        ),
+        (
+            with("engine.nothing", Some(json!({}))),
+            "unknown_component",
+            at("engine.nothing"),
+            "a registered component",
+        ),
+    ] {
+        assert_eq!(
+            (refused.code, refused.path.as_str(), refused.entity),
+            (code, path.as_str(), Some(MOVER))
+        );
+        assert_eq!(refused.expected, expected);
+        assert!(!refused.got.is_empty() && !refused.hint.is_empty());
+    }
+    let mut doc = yard();
+    let mover = doc.entities.get_mut(&MOVER).unwrap();
+    mover.components.insert(MOTION.into(), far);
+    mover.components.insert("engine.transform".into(), from);
+    let refused = refusal(&doc);
+    assert_eq!(refused.code, "scene_field_invalid");
+    assert_eq!(refused.path, at("engine.linear_motion3d/endpoint_m[0]"));
+    let mover = doc.entities.get_mut(&MOVER).unwrap();
+    mover.prefab = Some("gone".into());
+    let refused = refusal(&doc);
+    assert_eq!(
+        (refused.code, refused.entity, refused.got.as_str()),
+        ("unknown_prefab", Some(MOVER), "gone")
+    );
+}
+
+/// Frames that come once a tick, each a little early or late, show one tick each.
+#[test]
+fn uneven_frames_each_show_one_tick() {
+    let (mut preview, mut run) = prepare(&yard()).unwrap().into_run();
+    for frame in 0..60_u64 {
+        let took = 16_666_667 + [0, 300_000, 0, 0][usize::try_from(frame % 4).unwrap()]
+            - [0, 0, 300_000, 0][usize::try_from(frame % 4).unwrap()];
+        let report = run
+            .present(&mut preview, std::time::Duration::from_nanos(took))
+            .unwrap();
+        assert_eq!(report.steps, 1, "frame {frame}");
+    }
 }
 
 /// Every way to reach a tick reaches the same one, and going back reads nothing again.
@@ -421,13 +513,6 @@ fn a_map_play_cannot_start_is_refused_by_name() {
                 let wire = refused.wire();
                 assert_eq!(wire["mutated"], false);
                 assert_eq!(wire["entity"], id.0.to_string());
-            }
-            // The component refuses a path outside the project itself.
-            SceneSdkError::ValidationFailed { component, .. } => {
-                assert_eq!(
-                    (component.as_str(), code),
-                    ("engine.mesh3d", "path_outside_project")
-                );
             }
             other => panic!("{other:?}"),
         }

@@ -427,11 +427,16 @@ impl Session3d {
         }
         let aim = a.entity.as_deref().map(|id| {
             let id = SceneEntityId(decimal(id, "entity")?);
-            if self.preview.map.scene_to_ecs.contains_key(&id) {
-                Ok(id)
-            } else {
-                Err(unknown_entity("entity", id))
+            let Some(&entity) = self.preview.map.scene_to_ecs.get(&id) else {
+                return Err(unknown_entity("entity", id));
+            };
+            if self.preview.world().get::<&Transform>(entity).is_err() {
+                let hint = "Use an entity whose position inspect gives, or omit entity.";
+                let got = format!("entity {}, which stands nowhere", id.0);
+                let expected = "an entity with engine.transform";
+                return Err(invalid("entity", expected, got, hint));
             }
+            Ok(id)
         });
         let aim = aim.transpose()?;
         let scene = GameScene3d {

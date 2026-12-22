@@ -829,7 +829,7 @@ fn prepare<'a>(world: &World, requests: &[MeshRequest3d<'a>]) -> Result3d<Batch<
             .and_modify(|binding| *binding = None)
             .or_insert((*key == RenderOrderKey3d::root(key.scene_entity)).then_some(e));
     }
-    let mut cache = BTreeMap::new();
+    let mut cache: BTreeMap<SourceId<'_>, (usize, Option<&[u8]>)> = BTreeMap::new();
     let mut previous = None;
     for request in requests {
         let key = RenderOrderKey3d::root(request.scene_entity);
@@ -893,7 +893,9 @@ fn prepare<'a>(world: &World, requests: &[MeshRequest3d<'a>]) -> Result3d<Batch<
             MeshSource3d::Glb { path, bytes } => (SourceId::Glb(path), Some(bytes)),
         };
         let source = if let Some(&(slot, previous_bytes)) = cache.get(&id) {
-            if previous_bytes != bytes {
+            // One file drawn many times is one slice, so its bytes need no comparing.
+            let one_slice = |(before, now): (&[u8], &[u8])| std::ptr::eq(before, now);
+            if !previous_bytes.zip(bytes).is_some_and(one_slice) && previous_bytes != bytes {
                 return Err(issue(
                     key,
                     "mesh3d_source_changed",

@@ -205,6 +205,10 @@ fn a_3d_session_refuses_2d_input_before_it_steps() {
     run(&mut c, json!({"op":"scrub","tick":1}));
     let before = run(&mut c, json!({"op":"inspect"}));
     let until = |condition: Value| json!({"op":"step_until","condition":condition});
+    let info = c.call("session_info", json!({}), true);
+    let calls = info["unavailable"]["calls"].as_array().unwrap();
+    let mut named = calls.iter().filter_map(Value::as_str);
+    let listed = named.find(|s| s.starts_with("debug_session ")).unwrap();
     for (args, code, path) in [
         (
             json!({"op":"step","movement":[1.0,0.0]}),
@@ -235,6 +239,12 @@ fn a_3d_session_refuses_2d_input_before_it_steps() {
         (
             json!({"op":"capture","entity":"99"}),
             "unknown_entity",
+            "entity",
+        ),
+        // This one stands nowhere, so there is nothing to turn to.
+        (
+            json!({"op":"capture","entity":"10"}),
+            "invalid_arguments",
             "entity",
         ),
         (
@@ -278,6 +288,10 @@ fn a_3d_session_refuses_2d_input_before_it_steps() {
             "ticks",
         ),
     ] {
+        if code == "space_unsupported" {
+            let word = path.strip_prefix("condition.").unwrap_or(path);
+            assert!(listed.contains(word), "{path} is not in {listed}");
+        }
         refused(&mut c, args, code, path);
     }
     assert_eq!(run(&mut c, json!({"op":"inspect"})), before);
@@ -368,6 +382,31 @@ fn a_3d_session_starts_what_play_starts() {
     let found = c.call("scene_validate", json!({}), true);
     assert!(found.to_string().contains("no_active_camera"), "{found}");
     assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 0);
+}
+
+/// A component that cannot start is refused by its own code, entity and field.
+#[test]
+fn a_3d_start_names_the_broken_component() {
+    let data = tempfile::tempdir().unwrap();
+    for (place, code, field) in [
+        (None, "missing_transform", ""),
+        (
+            Some(json!({"xy":[0.0, 0.5],"z":99999.0})),
+            "scene_field_invalid",
+            "/z",
+        ),
+    ] {
+        let mut doc = yard();
+        let components = &mut doc.entities.get_mut(&SceneEntityId(3)).unwrap().components;
+        components.remove(PLACE);
+        components.extend(place.map(|value| (PLACE.to_owned(), value)));
+        let dir = project(&doc);
+        let mut c = debugger(dir.path(), data.path(), &[]);
+        let path = format!("scene/entities/3/components/{PLACE}{field}");
+        let error = refused(&mut c, json!({"op":"start"}), code, &path);
+        assert_eq!(error["entity"], "3", "{error}");
+        assert_eq!(error["mutated"], false, "{error}");
+    }
 }
 
 /// A session keeps the map and the models it started with, whatever happens to them after.

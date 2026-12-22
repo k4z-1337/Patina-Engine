@@ -1436,7 +1436,7 @@ impl Session {
     }
 
     /// What cannot be done with the open map because it is 3D: the tools, and the reason Studio's
-    /// Play and Export give. Null for a 2D map.
+    /// Export gives. Null for a 2D map.
     fn unavailable(&self) -> Value {
         self.doc.require_2d().err().map_or(Value::Null, |error| {
             let mut out = scene_error(error);

@@ -463,9 +463,8 @@ impl SceneDocument {
         Ok(space)
     }
 
-    /// Refuses a 3D scene with `scene_space_unsupported`. Every host that edits, plays or
-    /// exports a scene resolves it as 2D until the 3D components exist, so each asks this
-    /// first rather than reading 3D data as 2D.
+    /// Refuses a 3D scene with `scene_space_unsupported`. What only knows 2D scenes, such as
+    /// export, tiles and replay pins, asks this first rather than reading 3D data as 2D.
     ///
     /// # Errors
     /// For a 3D scene, or as [`Self::space`].

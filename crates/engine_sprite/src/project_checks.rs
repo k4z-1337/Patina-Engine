@@ -356,8 +356,8 @@ pub fn scene_problems<'a>(
 ) -> Vec<ValidationProblem> {
     let mut problems = validate_scene(doc, registry, prefabs, validators);
     // The rest judges what only a 2D scene has (tiles, sprites, scripts, 2D physics), and what
-    // export makes of it. A 3D scene is neither played nor exported yet: that is no fault of the
-    // scene, so it is not reported as one.
+    // export makes of it. A 3D scene is not exported yet: that is no fault of the scene, so it
+    // is not reported as one.
     if doc.space().is_ok_and(|space| space == Space::ThreeD) {
         if let Some(root) = place.root.filter(|r| r.exists()) {
             model_problems(root, doc, registry, prefabs, &mut problems);
