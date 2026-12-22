@@ -77,7 +77,7 @@ pub struct StudioUiInteraction {
     brand: Option<Result<egui::TextureHandle, ()>>,
     /// Active stroke/drag group ID while primary mouse button is held in Viewport or Inspector sliders.
     pub active_pointer_group: Option<u64>,
-    /// The Inspector text field being typed in, and its gesture: one while it keeps focus, so
+    /// The Inspector text or number field being typed in, and its gesture: one while it keeps focus, so
     /// its keystrokes are one entry, checked against others' changes from the first on.
     pub focus_group: Option<(Id, u64)>,
     /// Last tile painted during the current brush/eraser drag to avoid redundant commands per frame.
@@ -2938,6 +2938,17 @@ impl StudioUiInteraction {
             }
         }
     }
+
+    /// The gesture of changing a number: the drag under way, or else typing into the focused box.
+    fn number_group(&mut self, ui: &Ui, alloc: &mut dyn FnMut() -> u64) -> u64 {
+        match (self.active_pointer_group, ui.memory(|m| m.focused())) {
+            (Some(drag), _) => drag,
+            (None, Some(field)) if !ui.input(|i| i.pointer.any_down()) => {
+                self.typing_group(field, alloc)
+            }
+            _ => *self.active_pointer_group.insert(alloc()),
+        }
+    }
 }
 
 /// The note beside a creation-only field or component's label, in place of Reset, Unset or
@@ -3339,11 +3350,7 @@ pub(crate) fn render_field_widget(
                 resp.clone().on_hover_text(field.tooltip);
             }
             if resp.changed() && (v - orig).abs() > 1e-6 {
-                let grp = Some(
-                    *ui_state
-                        .active_pointer_group
-                        .get_or_insert_with(alloc_group),
-                );
+                let grp = Some(ui_state.number_group(ui, alloc_group));
                 return Some((json!(v), grp));
             }
         }
@@ -3356,11 +3363,7 @@ pub(crate) fn render_field_widget(
                 ui.add(egui::DragValue::new(&mut v))
             };
             if resp.changed() && v != orig {
-                let grp = Some(
-                    *ui_state
-                        .active_pointer_group
-                        .get_or_insert_with(alloc_group),
-                );
+                let grp = Some(ui_state.number_group(ui, alloc_group));
                 return Some((json!(v), grp));
             }
         }
@@ -3389,22 +3392,14 @@ pub(crate) fn render_field_widget(
                 changed = rx.changed() || ry.changed();
             });
             if changed && ((x - ox).abs() > 1e-6 || (y - oy).abs() > 1e-6) {
-                let grp = Some(
-                    *ui_state
-                        .active_pointer_group
-                        .get_or_insert_with(alloc_group),
-                );
+                let grp = Some(ui_state.number_group(ui, alloc_group));
                 return Some((json!([x, y]), grp));
             }
         }
         FieldKind::Quat => {
             let key = ("rotation_draft", entity_id.0, comp_id, field.name);
             if let Some(q) = rotation_fields(ui, key, field, current_val) {
-                let grp = Some(
-                    *ui_state
-                        .active_pointer_group
-                        .get_or_insert_with(alloc_group),
-                );
+                let grp = Some(ui_state.number_group(ui, alloc_group));
                 return Some((json!(q), grp));
             }
         }
@@ -3426,11 +3421,7 @@ pub(crate) fn render_field_widget(
         FieldKind::UnitVec3 => {
             let key = ("direction_start", entity_id.0, comp_id, field.name);
             if let Some(v) = direction_fields(ui, key, field, current_val) {
-                let grp = Some(
-                    *ui_state
-                        .active_pointer_group
-                        .get_or_insert_with(alloc_group),
-                );
+                let grp = Some(ui_state.number_group(ui, alloc_group));
                 return Some((json!(v), grp));
             }
         }
@@ -3452,11 +3443,7 @@ pub(crate) fn render_field_widget(
                 }
             });
             if changed && v.iter().zip(&orig).any(|(a, b)| (a - b).abs() > 1e-6) {
-                let grp = Some(
-                    *ui_state
-                        .active_pointer_group
-                        .get_or_insert_with(alloc_group),
-                );
+                let grp = Some(ui_state.number_group(ui, alloc_group));
                 return Some((json!(v), grp));
             }
         }
@@ -3478,11 +3465,7 @@ pub(crate) fn render_field_widget(
                 changed = rx.changed() || ry.changed();
             });
             if changed && (x != ox || y != oy) {
-                let grp = Some(
-                    *ui_state
-                        .active_pointer_group
-                        .get_or_insert_with(alloc_group),
-                );
+                let grp = Some(ui_state.number_group(ui, alloc_group));
                 return Some((json!([x, y]), grp));
             }
         }
@@ -3504,11 +3487,7 @@ pub(crate) fn render_field_widget(
             ];
             let orig = rgba;
             if ui.color_edit_button_rgba_unmultiplied(&mut rgba).changed() && rgba != orig {
-                let grp = Some(
-                    *ui_state
-                        .active_pointer_group
-                        .get_or_insert_with(alloc_group),
-                );
+                let grp = Some(ui_state.number_group(ui, alloc_group));
                 return Some((json!([rgba[0], rgba[1], rgba[2], rgba[3]]), grp));
             }
         }
