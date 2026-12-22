@@ -116,6 +116,14 @@ impl Session {
             .map(|m| m.relative.to_string_lossy().replace('\\', "/"))
     }
 
+    /// The retained map, when one of its entities is made from prefab `id`.
+    pub(super) fn retained_prefab_user(&self, id: &str) -> Option<String> {
+        self.retained
+            .as_ref()
+            .filter(|m| engine_scene::file_ops::prefabs::uses_prefab(&m.doc, id))
+            .and_then(|_| self.retained_path())
+    }
+
     pub(crate) fn check_retained_upgrade(&self) -> Result<(), Value> {
         if let Some(path) = self.retained_path() {
             return Err(retained_busy(&path));

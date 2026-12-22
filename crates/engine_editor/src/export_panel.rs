@@ -168,6 +168,7 @@ impl Panel {
                 "Choose a project directory in Studio.",
             )
         })?;
+        engine_sprite::project::export::check_space(&studio.doc)?;
         // Validate the retained documents before selecting a player or
         // snapshotting any of them. Keep this pin through the worker's
         // last operation, even if the window closes or Studio opens a new map.
@@ -1241,5 +1242,26 @@ mod tests {
             }
             println!("{target:?} Meadowbrook {digest} ({} files)", files.len());
         }
+    }
+
+    /// Neither a check nor an export of a 3D map looks for a player: with none installed the
+    /// reason is still that the map is 3D.
+    #[test]
+    fn a_3d_map_is_refused_before_a_player_is_looked_for() {
+        let project = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.files.project_root = Some(project.path().to_owned());
+        studio.doc = engine_scene::starter::maps::blank_3d("Yard", &studio.registry).unwrap();
+        let mut panel = Panel::default();
+        let target = ExportTarget::Web;
+        panel.start_check_with(&studio, target, || unreachable!());
+        let checked = panel.plan.clone().unwrap().unwrap_err();
+        let exported = panel
+            .start_export_with(&studio, target, || unreachable!())
+            .unwrap_err();
+        assert_eq!(checked, exported);
+        assert_eq!(checked.code, "scene_space_unsupported");
+        assert!(!panel.busy());
+        assert_eq!(std::fs::read_dir(project.path()).unwrap().count(), 0);
     }
 }

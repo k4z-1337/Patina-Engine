@@ -1,5 +1,6 @@
 //! Translate a reflected map source to one undoable Files operation.
 use super::{MapCreation, ProjectFileHost, Value, failure, file_ops, json, refusal};
+use engine_scene::document::Space;
 use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument, SceneSdkError, starter};
 
 pub(super) fn create(
@@ -11,9 +12,33 @@ pub(super) fn create(
     let (label, target, doc) = match command {
         MapCreation::NewScene {
             new_name,
+            space: Space::ThreeD,
             tile_size,
         } => {
-            if !(MapCreation::MIN_TILE..=MapCreation::MAX_TILE).contains(tile_size) {
+            if let Some(tile_size) = tile_size {
+                let mut out = failure(
+                    "invalid_arguments",
+                    "A 3D map has no tile grid.",
+                    "tile_size",
+                    "Leave tile_size out, or create a 2D map.",
+                );
+                out["expected"] = json!("no tile_size with space 3d");
+                out["actual"] = json!(tile_size);
+                return Err(out);
+            }
+            let target = starter::maps::new_scene_target(new_name);
+            let (registry, _) = defaults();
+            let doc =
+                starter::maps::blank_3d(new_name, &registry).map_err(|e| refusal(&e, &target))?;
+            ("New Scene", target, doc)
+        }
+        MapCreation::NewScene {
+            new_name,
+            space: Space::TwoD,
+            tile_size,
+        } => {
+            let tile_size = tile_size.unwrap_or(MapCreation::DEFAULT_TILE);
+            if !(MapCreation::MIN_TILE..=MapCreation::MAX_TILE).contains(&tile_size) {
                 let mut out = failure(
                     "invalid_arguments",
                     "Tile size outside Studio's range.",
@@ -28,7 +53,7 @@ pub(super) fn create(
             (
                 "New Scene",
                 starter::maps::new_scene_target(new_name),
-                starter::maps::blank(new_name, *tile_size, &registry, &prefabs),
+                starter::maps::blank(new_name, tile_size, &registry, &prefabs),
             )
         }
         MapCreation::Sample { template } => {

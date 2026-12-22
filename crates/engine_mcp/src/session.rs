@@ -1166,8 +1166,11 @@ impl Session {
         if !self.opened_unchanged() {
             return json!({"copy": copy, "offered": false, "reason": CHANGED_ON_DISK});
         }
-        let judged =
-            engine_scene::document::load_map_recovery(&self.opened).map_err(|err| err.to_string());
+        let judged = self
+            .doc
+            .space()
+            .and_then(|space| engine_scene::document::load_map_recovery(&self.opened, space))
+            .map_err(|err| err.to_string());
         match judged {
             Ok(None) => Value::Null,
             Ok(Some(_)) => json!({"copy": copy, "offered": true}),
@@ -1621,6 +1624,8 @@ impl Session {
             if let Some(reason) = target.unavailable_reason() {
                 return Err(json!(ExportIssue::unsupported_target(reason)));
             }
+            // Before a player is looked for, so both refuse a 3D map with or without one.
+            engine_sprite::project::export::check_space(&self.doc).map_err(|issue| json!(issue))?;
             if dry_run {
                 let player = engine_sprite::project::export::template_for_scene(
                     target,
@@ -2540,7 +2545,10 @@ impl Session {
         if !self.opened_unchanged() {
             return Err(refused(CHANGED_ON_DISK.to_owned()));
         }
-        let (recovered, sha256) = engine_scene::document::recover_map_with_digest(&self.opened)
+        let (recovered, sha256) = self
+            .doc
+            .space()
+            .and_then(|space| engine_scene::document::recover_map_with_digest(&self.opened, space))
             .map_err(|e| match &e {
                 SceneSdkError::Space(space) => {
                     let mut v = space_refused(space);

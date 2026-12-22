@@ -200,6 +200,13 @@ pub enum PendingFileDialog {
         /// Where it goes.
         place: BehaviorPlace,
     },
+    /// Name a new prefab, and choose the space of the maps it is for.
+    NewPrefab {
+        /// The name as typed.
+        name: String,
+        /// Chosen here for good: a prefab never changes space.
+        space: crate::document::Space,
+    },
     /// Confirm moving `rel_path` to recoverable project Trash (showing dependent entities).
     ConfirmTrash {
         /// Canonical project-relative path.

@@ -9444,7 +9444,7 @@ pub(crate) mod place_browser_tests {
         let mut panel = Window::files();
         panel.frame(&mut studio, Vec::new());
 
-        panel.click(&mut studio, "Create a behavior or library");
+        panel.click(&mut studio, "Create a behavior, library or prefab");
         panel.click(&mut studio, "New library…");
         // The card asks for the library's name, then its first behavior's; the behavior's box
         // has the focus.
@@ -9537,7 +9537,7 @@ pub(crate) mod place_browser_tests {
         assert_eq!(studio.scripts.active_script.as_deref(), Some(copy));
 
         // A name typed with Enter in one frame is the name used.
-        panel.click(&mut studio, "Create a behavior or library");
+        panel.click(&mut studio, "Create a behavior, library or prefab");
         panel.click(&mut studio, "New behavior…");
         panel.frame(
             &mut studio,
@@ -9565,6 +9565,71 @@ pub(crate) mod place_browser_tests {
             assert!(!studio.files.entries.contains_key(path), "{path}");
         }
         assert!(studio.files.libraries().is_empty());
+    }
+
+    /// Files' **+ New** makes a prefab by name, opens it, and offers it for placing at once.
+    /// Undo File Action takes it back, but not while the map uses it.
+    #[test]
+    fn a_new_prefab_is_named_made_opened_and_undone_by_hand() {
+        let project = meadowbrook();
+        let root = project.path();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(root).unwrap();
+        let mut panel = Window::files();
+        panel.frame(&mut studio, Vec::new());
+        panel.click(&mut studio, "Create a behavior, library or prefab");
+        panel.click(&mut studio, "New prefab…");
+        panel.type_text(&mut studio, "Old Lamp");
+        panel.wait(&mut studio, 1);
+        let says = |panel: &Window, words: &str| {
+            assert!(
+                panel.nodes.iter().any(|n| n.1.as_deref() == Some(words)),
+                "{words}: {:?}",
+                panel.nodes
+            );
+        };
+        says(&panel, "This cannot be changed later.");
+        says(&panel, "Creates prefabs/old_lamp.prefab.json");
+        panel.click(&mut studio, "Create");
+        let lamp = "prefabs/old_lamp.prefab.json";
+        assert!(studio.files.pending_file_dialog.is_none());
+        assert!(root.join(lamp).exists(), "{:?}", studio.last_error_banner);
+        assert!(studio.prefab_drafts.contains(lamp));
+        assert_eq!(
+            studio.files.open_tabs[studio.files.active_tab].canonical_path(),
+            lamp
+        );
+
+        // The same name again is refused, and the card stays open to change it.
+        panel.click(&mut studio, "Create a behavior, library or prefab");
+        panel.click(&mut studio, "New prefab…");
+        panel.type_text(&mut studio, "old lamp");
+        panel.wait(&mut studio, 1);
+        panel.click(&mut studio, "Create");
+        assert!(studio.files.pending_file_dialog.is_some());
+        assert!(studio.last_error_banner.as_deref().unwrap().contains(lamp));
+        panel.click(&mut studio, "Cancel");
+        assert!(studio.files.pending_file_dialog.is_none());
+
+        studio
+            .place_prefab_at("old_lamp", glam::Vec2::new(32.0, 32.0))
+            .unwrap();
+        assert!(studio.undo_file_operation().is_err());
+        assert!(root.join(lamp).exists());
+        // Undo works on the document in front, so go back to the map's tab first.
+        let map = studio
+            .files
+            .open_tabs
+            .iter()
+            .position(|tab| tab.canonical_path() == MAIN_MAP)
+            .unwrap();
+        studio.activate_open_tab(map);
+        assert!(studio.undo().unwrap().is_some());
+        studio.undo_file_operation().unwrap();
+        assert!(!root.join(lamp).exists());
+        assert!(!studio.files.entries.contains_key(lamp));
+        assert!(!studio.prefab_drafts.contains(lamp));
+        assert!(studio.prefabs.get("old_lamp").is_none());
     }
 
     #[test]

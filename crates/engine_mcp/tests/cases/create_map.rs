@@ -585,6 +585,14 @@ fn catalog_and_docs_explain_the_commands_and_only_matching_fields_are_accepted()
         json!({"op":"new_scene","new_name":"Tiny","tile_size":15}),
         json!({"op":"new_scene","new_name":"Big","tile_size":257}),
         json!({"op":"new_scene","new_name":"Elsewhere","path":MAIN}),
+        json!({"op":"new_scene","new_name":"Yard","space":"3d","tile_size":32}),
+        json!({"op":"new_scene","new_name":"Yard","space":"4d"}),
+        json!({"op":"create","path":"lamp","space":"2d"}),
+        json!({"op":"create","path":"lamp.prefab.json","template":"talking_character"}),
+        json!({"op":"create","path":"scenes/lamp.prefab.json"}),
+        json!({"op":"create","path":"prefabs/.prefab.json"}),
+        json!({"op":"create","path":"prefabs/50%.prefab.json"}),
+        json!({"op":"trash","path":BLANK,"space":"2d"}),
         json!({"op":"sample","template":"unknown"}),
         json!({"op":"sample","template":{"practice_trial":null}}),
         json!({"op":"sample","template":"practice_trial","level":"First"}),
@@ -678,4 +686,162 @@ fn undo_only_removes_the_companion_folder_when_created_and_still_empty() {
         assert_eq!(folder.exists(), already_exists);
         assert!(root.join("saved/guide.pscript").is_file());
     }
+}
+
+/// A new prefab is a file, a file-list entry and something maps can place at once. Its undo
+/// takes all three away, and is refused, previewed or not, while it would lose anything.
+#[test]
+fn a_new_prefab_is_placed_at_once_and_undone_only_while_nothing_would_be_lost() {
+    const LAMP: &str = "prefabs/old_lamp.prefab.json";
+    let dir = project();
+    let root = dir.path();
+    let mut c = meadowbrook::open(root, true);
+    let before = tree(root);
+    let listing = files(&mut c);
+    let op = json!({"op":"create","path":"old_lamp.prefab.json"});
+    let spawn = |c: &mut Client, ok: bool| {
+        let revision = c.call("history_list", json!({}), true)["revision"].clone();
+        c.call(
+            "transaction_apply",
+            json!({"expected_revision":revision,"label":"Place a lamp","dry_run":false,"edits":[
+                {"op":"entity.spawn","prefab":"old_lamp","position":[1.0,2.0]}]}),
+            ok,
+        )
+    };
+    let made = edit(&mut c, op.clone(), true, true);
+    assert_eq!(made["path"], LAMP);
+    assert_eq!(made["prefab_id"], "old_lamp");
+    assert_eq!(made["space"], "2d");
+    assert_eq!(tree(root), before);
+    assert_eq!(files(&mut c), listing);
+    spawn(&mut c, false);
+
+    assert_eq!(edit(&mut c, op.clone(), false, true)["path"], LAMP);
+    let text = fs::read_to_string(root.join(LAMP)).unwrap();
+    let prefab = engine_scene::PrefabDocument::from_json(&text).unwrap();
+    assert_eq!(prefab.display_name, "Old lamp");
+    // Studio's + New writes the very same file.
+    let by_hand = project();
+    let mut studio = StudioState::new_with_sample();
+    studio.open_project_directory(by_hand.path()).unwrap();
+    let path = studio.new_prefab_path(" Old LAMP ").unwrap();
+    studio
+        .create_project_prefab(&path, engine_scene::document::Space::TwoD)
+        .unwrap();
+    assert_eq!(fs::read_to_string(by_hand.path().join(LAMP)).unwrap(), text);
+    assert_eq!(
+        prefab.components.keys().collect::<Vec<_>>(),
+        ["engine.name", "engine.transform"]
+    );
+    let listed = files(&mut c);
+    let entry = listed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"] == LAMP)
+        .unwrap();
+    assert_eq!(entry["prefab"], "old_lamp");
+    // The path is taken, and so is the ID in any other folder.
+    assert_eq!(
+        edit(&mut c, op.clone(), true, false)["code"],
+        "scene_target_exists"
+    );
+    let again = json!({"op":"create","path":"prefabs/more/old_lamp.prefab.json"});
+    for dry in [true, false] {
+        let error = edit(&mut c, again.clone(), dry, false);
+        assert_eq!(error["code"], "prefab_id_duplicate", "{error}");
+        assert!(error["actual"].as_str().unwrap().contains(LAMP), "{error}");
+    }
+
+    let undo = |c: &mut Client, code: &str| {
+        let disk = tree(root);
+        for dry in [true, false] {
+            let error = edit(c, json!({"op":"undo"}), dry, false);
+            assert_eq!(error["code"], code, "{error}");
+            assert_eq!(error["path"], LAMP, "{error}");
+            assert_eq!(tree(root), disk);
+        }
+    };
+    // Used by the open map.
+    spawn(&mut c, true);
+    undo(&mut c, "file_in_use");
+    let revision = c.call("history_list", json!({}), true)["revision"].clone();
+    c.call("undo", json!({"expected_revision":revision}), true);
+    // Used by a saved map, and by one's recovery copy.
+    let other = "scenes/other.scene.json";
+    let mut doc = SceneDocument::from_json(&fs::read_to_string(root.join(MAIN)).unwrap()).unwrap();
+    doc.entities.values_mut().next().unwrap().prefab = Some("old_lamp".into());
+    let using = doc.to_json_pretty().unwrap();
+    drop(c);
+    fs::remove_file(root.join(LAMP)).unwrap();
+    fs::copy(root.join(MAIN), root.join(other)).unwrap();
+    let mut c = meadowbrook::open(root, true);
+    edit(&mut c, op, false, true);
+    let saved = fs::read(root.join(other)).unwrap();
+    for file in [other.to_owned(), format!("{other}.autosave.json")] {
+        fs::write(root.join(&file), &using).unwrap();
+        undo(&mut c, "file_in_use");
+        fs::write(root.join(other), &saved).unwrap();
+        if file != other {
+            fs::remove_file(root.join(&file)).unwrap();
+        }
+    }
+    // Edited in the draft, then on disk.
+    let read = c.call("prefab_read", json!({"path":LAMP}), true);
+    let edited = c.call(
+        "prefab_edit",
+        json!({"path":LAMP,"expected_revision":read["revision"],"dry_run":false,
+            "op":"category","text":"Mine"}),
+        true,
+    );
+    undo(&mut c, "file_changed");
+    c.call(
+        "prefab_edit",
+        json!({"path":LAMP,"expected_revision":edited["revision"],"dry_run":false,"op":"undo"}),
+        true,
+    );
+    fs::write(root.join(LAMP), format!("{text}\n")).unwrap();
+    undo(&mut c, "file_changed");
+    fs::write(root.join(LAMP), &text).unwrap();
+
+    let undone = edit(&mut c, json!({"op":"undo"}), true, true);
+    assert_eq!(undone["summary"], format!("Undo create `{LAMP}`"));
+    assert!(root.join(LAMP).exists());
+    edit(&mut c, json!({"op":"undo"}), false, true);
+    assert!(!root.join(LAMP).exists());
+    let revision = c.call("history_list", json!({}), true)["revision"].clone();
+    let error = c.call(
+        "transaction_apply",
+        json!({"expected_revision":revision,"label":"Place a lamp","dry_run":true,"edits":[
+            {"op":"entity.spawn","prefab":"old_lamp","position":[1.0,2.0]}]}),
+        false,
+    );
+    assert!(
+        error["message"].as_str().unwrap().contains("old_lamp"),
+        "{error}"
+    );
+}
+
+/// A script edited since it was created refuses its undo in a dry run too.
+#[test]
+fn a_dry_run_of_undoing_a_script_refuses_what_the_undo_refuses() {
+    let dir = project();
+    let root = dir.path();
+    let mut c = meadowbrook::open(root, true);
+    edit(&mut c, json!({"op":"create","path":"bell"}), false, true);
+    let bell = root.join("behaviors/bell.pscript");
+    let text = fs::read_to_string(&bell).unwrap();
+    fs::write(&bell, format!("{text}\n")).unwrap();
+    let errors = [true, false].map(|dry| edit(&mut c, json!({"op":"undo"}), dry, false));
+    assert_eq!(errors[0], errors[1]);
+    assert_eq!(errors[0]["code"], "file_operation_refused");
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("changed on disk")
+    );
+    fs::write(&bell, &text).unwrap();
+    edit(&mut c, json!({"op":"undo"}), false, true);
+    assert!(!bell.exists());
 }

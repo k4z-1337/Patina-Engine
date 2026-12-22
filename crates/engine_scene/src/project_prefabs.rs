@@ -44,6 +44,18 @@ impl PrefabRegistry {
         }
     }
 
+    /// Drops the prefab project file `path` defined, once that file's creation is undone.
+    pub fn forget_project_prefab(&mut self, path: &str) {
+        let prefabs = &mut self.prefabs;
+        self.project_sources.retain(|id, source| {
+            let keep = source != path;
+            if !keep {
+                prefabs.remove(id);
+            }
+            keep
+        });
+    }
+
     /// Load regular *.prefab.json files beneath the project's Prefabs directories.
     /// Nested paths are sorted, and when several files define one prefab ID the last of them
     /// supplies its defaults, on every scan and every host, whatever was loaded before. Each

@@ -1107,6 +1107,8 @@ impl EditorCommand for RecoverMapCommand {
         _registry: &ComponentRegistry,
         _prefabs: &PrefabRegistry,
     ) -> Result<(), SceneSdkError> {
+        // A map never changes space, whoever read the copy.
+        self.other.require_space(doc.space()?)?;
         std::mem::swap(doc, &mut self.other);
         Ok(())
     }

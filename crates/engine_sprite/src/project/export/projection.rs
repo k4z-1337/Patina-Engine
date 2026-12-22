@@ -63,6 +63,23 @@ pub(super) fn prefab_issue(
     .values("a registered prefab", prefab.unwrap_or("unresolved"))
 }
 
+/// Refuses a 3D map, which no player draws yet. Every host asks this before it looks for a
+/// player, so the reason is the same whether one is installed or not.
+///
+/// # Errors
+/// For a 3D map, or one whose space cannot be read.
+pub fn check_space(doc: &SceneDocument) -> Result<(), Box<ExportIssue>> {
+    doc.require_2d().map_err(|err| match &err {
+        SceneSdkError::Space(refused) => space_issue(refused, &format!("scene{}", refused.path)),
+        other => ExportIssue::new(
+            "scene_space_invalid",
+            "scene/properties/space",
+            other.to_string(),
+            "Use a 2D map.",
+        ),
+    })
+}
+
 /// Validate the saved game camera and reject combinations that a client cannot
 /// faithfully display. A temporary editor view never changes this decision.
 pub fn check_projection(
@@ -70,19 +87,7 @@ pub fn check_projection(
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
 ) -> Result<(), Box<ExportIssue>> {
-    if let Err(err) = doc.require_2d() {
-        return Err(match &err {
-            SceneSdkError::Space(refused) => {
-                space_issue(refused, &format!("scene{}", refused.path))
-            }
-            other => ExportIssue::new(
-                "scene_space_invalid",
-                "scene/properties/space",
-                other.to_string(),
-                "Use a 2D map.",
-            ),
-        });
-    }
+    check_space(doc)?;
     let projection = read_projection(doc)?;
     if projection == GridProjection::Orthogonal {
         return Ok(());

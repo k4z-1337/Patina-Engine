@@ -141,7 +141,7 @@ pub struct PrefabRegistry {
     pub(crate) project_root: Option<std::path::PathBuf>,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) project_sources: BTreeMap<String, String>,
-    prefabs: BTreeMap<String, PrefabDocument>,
+    pub(crate) prefabs: BTreeMap<String, PrefabDocument>,
 }
 
 impl PrefabRegistry {
@@ -1390,17 +1390,21 @@ pub fn check_map_save_size(text: &str, limit: u64) -> Result<(), SceneSdkError> 
 
 /// Map `scene`'s recovery copy as Studio recovers it: read with [`read_map_recovery`], parsed
 /// with [`SceneDocument::from_json`], then refused when its tile chunks are not
-/// [`TILE_CHUNK_SIDE`] squared ([`check_tile_chunks`]), as opening such a map is. `None` when
-/// there is none. Studio and MCP recover the copy with this, and offer it only while this
+/// [`TILE_CHUNK_SIDE`] squared ([`check_tile_chunks`]), as opening such a map is, or it is not
+/// in `space`, the open map's ([`SceneDocument::require_space`]). `None` when there is none. Studio and MCP recover the copy with this, and offer it only while this
 /// accepts it, so a copy recovery would refuse is never offered. It never writes or removes
 /// anything.
 #[cfg(not(target_family = "wasm"))]
-pub fn load_map_recovery(scene: &Path) -> Result<Option<SceneDocument>, SceneSdkError> {
+pub fn load_map_recovery(
+    scene: &Path,
+    space: Space,
+) -> Result<Option<SceneDocument>, SceneSdkError> {
     read_map_recovery(scene)
         .map_err(SceneSdkError::Io)?
         .map(|text| {
             let doc = SceneDocument::from_json(&text)?;
             check_map_opens(&doc)?;
+            doc.require_space(space)?;
             Ok(doc)
         })
         .transpose()
@@ -1419,20 +1423,33 @@ pub fn clear_map_recovery(scene: &Path) {
     }
 }
 
-/// Map `scene`'s recovery copy read back for recovering it ([`load_map_recovery`]), refused as
-/// "it no longer exists" when there is none. Studio's Recover Crash Autosave and MCP's
-/// `scene_recover` read the copy again with this when recovering, and install it as one
-/// [`crate::RecoverMapCommand`].
+/// Map `scene`'s recovery copy read back, whatever its space, refused as "it no longer exists"
+/// when there is none. A host recovers with [`recover_map_with_digest`].
 #[cfg(not(target_family = "wasm"))]
 pub fn recover_map(scene: &Path) -> Result<SceneDocument, SceneSdkError> {
-    recover_map_with_digest(scene).map(|(doc, _)| doc)
+    read_back(scene).map(|(doc, _)| doc)
 }
 
-/// Like [`recover_map`], also returning the SHA-256 hex digest of the exact recovery file bytes
+/// Map `scene`'s recovery copy read back for recovering it into a map open in `space`
+/// ([`load_map_recovery`]), refused as "it no longer exists" when there is none. Studio's Recover Crash Autosave and MCP's
+/// `scene_recover` read the copy again with this when recovering, and install it as one
+/// [`crate::RecoverMapCommand`].
+///
+/// Also returns the SHA-256 hex digest of the exact recovery file bytes
 /// read in that single bounded read (`read_map_recovery`), so a host can distinguish the copy it
 /// recovered from a newer recovery copy written later.
 #[cfg(not(target_family = "wasm"))]
-pub fn recover_map_with_digest(scene: &Path) -> Result<(SceneDocument, String), SceneSdkError> {
+pub fn recover_map_with_digest(
+    scene: &Path,
+    space: Space,
+) -> Result<(SceneDocument, String), SceneSdkError> {
+    let (doc, digest) = read_back(scene)?;
+    doc.require_space(space)?;
+    Ok((doc, digest))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn read_back(scene: &Path) -> Result<(SceneDocument, String), SceneSdkError> {
     let text = read_map_recovery(scene)
         .map_err(SceneSdkError::Io)?
         .ok_or_else(|| SceneSdkError::Io("it no longer exists".to_owned()))?;
@@ -1457,8 +1474,8 @@ pub fn map_recovery_digest(scene: &Path) -> Option<String> {
 /// Studio's File menu, status note and start screen offer the copy with this, and MCP's
 /// `session_info` reports it, so both say the same, in the same words.
 #[cfg(not(target_family = "wasm"))]
-pub fn map_recovery_offer(scene: &Path) -> Option<Result<(), SceneSdkError>> {
-    match load_map_recovery(scene) {
+pub fn map_recovery_offer(scene: &Path, space: Space) -> Option<Result<(), SceneSdkError>> {
+    match load_map_recovery(scene, space) {
         Ok(Some(_)) => Some(Ok(())),
         Ok(None) => None,
         Err(err) => Some(Err(err)),
