@@ -672,7 +672,7 @@ Antigravity's instanced debris proof is on main in `engine_gpu_3d` (`debris3d.rs
 
 ## Seams at HEAD, reviewed
 
-- **3D scene:** `engine.transform` has 3D fields (rotation and Z scale), and the camera, mesh, light and linear motion components exist. On main, after Preview 2, Studio and MCP create, open and edit 3D `.scene.json` maps with them, but nothing plays one or draws it as a game. Studio has an interactive 3D gizmo viewport (`Translate`, `Rotate`, `Scale`, `Local`/`World`, undoable 3D camera) and `.glb` Model Inspector matched over MCP by `viewport.studio`, `viewport.set_camera_3d` and `glb_inspect`. `engine_render`'s `mesh3d` feature renders meshes. Studio's 3D view uses it to preview a map, but no game drives it from a scene yet. The destruction model is dimension-agnostic and needs none of these to be tested. The 3D runtime needs all of them.
+- **3D scene:** `engine.transform` has 3D fields (rotation and Z scale), and the camera, mesh, light and linear motion components exist. On main, after Preview 2, Studio and MCP create, open and edit 3D `.scene.json` maps with them, and play one with its camera, lights, meshes and linear motions. A 3D map has no scripts or physics. Studio has an interactive 3D gizmo viewport (`Translate`, `Rotate`, `Scale`, `Local`/`World`, undoable 3D camera) and `.glb` Model Inspector matched over MCP by `viewport.studio`, `viewport.set_camera_3d` and `glb_inspect`. `engine_render`'s `mesh3d` feature renders meshes. Studio uses it to preview a map and to draw it in Play. No exported game does yet. The destruction model is dimension-agnostic and needs none of these to be tested. The 3D runtime needs all of them.
 - **Physics:** optional `engine_physics_rapier2d` (rapier2d 0.36.1, enhanced determinism, `solver` feature) is the 2D seam for 2D A. It now has convex polygon colliders, built for 2D A rubble; see [dynamics](dynamics-spike.md#convex-polygon-colliders). Optional `engine_physics_rapier3d` is the 3D boundary for loose pieces ([gates](#3d-rigid-body-gates)). Nothing in the default graph or in any engine feature enables it yet.
 - **Networking:** the dedicated server is authoritative, the lanes match the journal and chunk split above, interest filtering exists, and the QUIC, WebTransport and WebSocket transports are shared. Destruction adds events and records, not a transport.
 - **Save:** `engine_save::SaveArchive` stores game sections within `MAX_SAVE_BYTES`. The destruction save diff is one such section.
@@ -681,7 +681,7 @@ Antigravity's instanced debris proof is on main in `engine_gpu_3d` (`debris3d.rs
 
 These need to exist before any 3D destruction can be played:
 
-- 3D scenes that can be played and drawn as a game (Studio and MCP already edit them, see [above](#seams-at-head-reviewed))
+- physics in a playing 3D scene (one plays with linear motions only, see [above](#seams-at-head-reviewed)), and 3D scenes in an exported game
 - character collision in 3D
 - cooked 3D assets (convex colliders and fracture hierarchies)
 
@@ -717,7 +717,7 @@ Phase 0 claims none of these.
     - turning the push off drops waiting blasts;
     - bad and too many blasts are refused.
   - The existing tower and block pins are unchanged (the push is off unless set). Mutations fail it: dropping the impulse, never clearing a blast, and applying the impulse twice.
-- **Not yet, and the surface it will need:** 3D scenes that can be played, so a 3D `engine.destructible` can stand from a scene. Then a 3D runtime beside `Destruction2d`. Then MCP and Studio:
+- **Not yet, and the surface it will need:** a 3D `engine.destructible`, which a playing 3D scene does not stand yet. Then a 3D runtime beside `Destruction2d`. Then MCP and Studio:
   - `debug_session` `hit` taking a 3D position;
   - `inspect` counting 3D structures;
   - `capture` drawing `chunks()` through the 3D renderer.
@@ -765,5 +765,5 @@ Phase 0 claims none of these.
 
 Even counted in full on top of the 2D depot with dynamics (1,351,379 Brotli bytes), that is 1,804,874 bytes, inside the 5,000,000-byte export budget. A game already carries std and alloc, so the real addition is smaller. The script fails if the sum exceeds the budget.
 
-**MCP and Studio.** The boundary is a library seam with no editor capability yet: no host can play a 3D scene for it to drive yet (see [3D prerequisites](#3d-prerequisites-that-do-not-exist-yet)). It gets MCP and Studio exposure with the 3D destruction view that spawns into it, through the same `debug_session` and Play paths as 2D.
+**MCP and Studio.** The boundary is a library seam with no editor capability yet: a 3D scene plays without physics, so no host drives it yet (see [3D prerequisites](#3d-prerequisites-that-do-not-exist-yet)). It gets MCP and Studio exposure with the 3D destruction view that spawns into it, through the same `debug_session` and Play paths as 2D.
 

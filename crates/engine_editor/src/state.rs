@@ -300,9 +300,9 @@ use camera::MapView;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use workspace::LAYERS_PAST_CAP;
 
-/// Logged when a whole replaced map brought another layer list ([`StudioState::sync_layers`]).
 /// The notice of an Inspector edit made during Play.
 const TEMPORARY_EDIT: &str = "Play Mode (Temporary) — Inspector tweaks apply to live preview only and are discarded on Stop.";
+/// Logged when a whole replaced map brought another layer list ([`StudioState::sync_layers`]).
 const LAYERS_RESTARTED: &str =
     "Layer list changed; view history restarted, every layer shown and unlocked.";
 
