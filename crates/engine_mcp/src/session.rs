@@ -466,8 +466,8 @@ pub(crate) fn space_refused(refused: &engine_scene::document::SpaceRefusal) -> V
     error["got"] = refused.got.clone();
     error
 }
-/// The tools that read or run only what a 2D map holds: tiles, paths, 2D animation, brains, the
-/// game camera and Play. On a 3D map each is refused as Play and export are.
+/// The tools that place, read or run only what a 2D map holds: tiles, sprites, paths, 2D
+/// animation, brains, the game camera and Play. On a 3D map each is refused as Play and export are.
 const FOR_2D_MAPS: &[&str] = &[
     "ai_simulate",
     "animator_sample",
@@ -476,6 +476,9 @@ const FOR_2D_MAPS: &[&str] = &[
     "nav_path",
     "net_preset",
     "playtest_bot_run",
+    "sprite_bind",
+    "sprite_place",
+    "sprite_place_tilemap",
     "tile_get",
     "timeline_sample",
     "ui_accessibility",
@@ -1446,6 +1449,9 @@ impl Session {
             out["calls"] = json!([
                 "debug_pins op create",
                 "scene_validate routes, journey, budget",
+                "transaction_apply ops tile.paint, tile.fill, terrain.paint, sprite.place, tilemap.place, layer.tileset.set",
+                "viewport ops viewport.set_projection",
+                "viewport ops viewport.studio controls.context tiles, controls.drawer tile_palette, controls.tool brush, eraser, fill, controls.view_3d false",
                 "viewport ops viewport.studio controls.playing",
                 "viewport pick",
                 "viewport play",
@@ -1974,7 +1980,8 @@ impl Session {
                     )
                 })?;
                 let mut out = json!({"entity":a.entity,"prefab":e.prefab,"components":e.components,"revision":self.history.revision().to_string()});
-                if let Some(angles) = schema::rotations(&self.registry, &e.components) {
+                let space = self.doc.space().unwrap_or_default();
+                if let Some(angles) = schema::rotations(&self.registry, space, &e.components) {
                     out["euler_yxz_deg"] = angles;
                 }
                 Ok(out)
@@ -2459,8 +2466,11 @@ impl Session {
                         let got = error["got"].take();
                         field_invalid(&mut error, refusal, format!("edits[{i}].{field}"), got);
                         // Op-level: got is the entity ID the agent listed, so expected stays what
-                        // that entity must be, not the field's schema.
-                        error["expected"] = json!(expected);
+                        // that entity must be, not the field's schema. A delta is a value like
+                        // any other, and keeps its schema and hint.
+                        if refusal.field != "delta" {
+                            error["expected"] = json!(expected);
+                        }
                         if let Some(cause) = refusal.cause.as_deref() {
                             error["cause"] = stored_field(cause);
                         }
@@ -2468,6 +2478,9 @@ impl Session {
                 } else if let Some((field, got)) = a.edits.get(i).and_then(|e| spawn_refusal(e, &source, &args["edits"][i])) {
                     let path = format!("edits[{i}].{field}");
                     if let Some(refusal) = source.field_refusal() {
+                        // A rule between fields can refuse one the agent left out: its default,
+                        // or its prefab's value.
+                        let got = if got.is_null() { refusal.got.clone() } else { got };
                         field_invalid(&mut error, refusal, path, got);
                     } else if let Some(at) = source.field_location() {
                         error["path"] = json!(path);

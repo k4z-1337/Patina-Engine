@@ -67,6 +67,7 @@ All notable changes to the engine repository are documented in this file.
   `create` `"space":"3d"`. A new 3D map holds a camera, a light and a box.
   - Open, edit, validate, dry run, undo, save and crash recovery work as they do in 2D.
     `entity.spawn` and `entities.move` take three numbers in a 3D map.
+    `entity_get` and `prefab_read` give a 3D rotation's yaw, pitch and roll in degrees.
   - Nothing draws a 3D map as a game yet. Studio shows every object, models included, as
     a box. Play, debug sessions and export are refused with `scene_space_unsupported`,
     and Studio turns their buttons off and says why.
@@ -188,10 +189,9 @@ All notable changes to the engine repository are documented in this file.
   - Extra data that used a name now reserved for 3D (such as a `space` property) blocks
     opening with `legacy_space_conflict` and the key to rename. A JSON object with the
     same key twice is refused instead of losing one value.
-  - 3D maps and prefabs cannot be edited, played or exported yet. Studio, MCP and
-    exported games refuse them with `scene_space_unsupported` or
-    `prefab_space_unsupported` and leave the file alone. Renaming or moving a script
-    that a 3D map or prefab uses is refused too, because its reference cannot be updated.
+  - 3D maps and prefabs cannot be played or exported yet. Studio, MCP and exported
+    games refuse them with `scene_space_unsupported` or `prefab_space_unsupported` and
+    leave the file alone.
   - Replay pins recorded on a 2D map before this change still verify.
   - **Rust API compatibility.** `SceneSdkError` has a new `Space` variant, so an
     exhaustive match needs an arm for it. `SceneDocument::instantiate` refuses a 3D
@@ -338,9 +338,8 @@ All notable changes to the engine repository are documented in this file.
     Play or export calls it yet. End `ComponentDescriptor` literals with
     `..ComponentDescriptor::BASE`.
 - A component, or one of its fields, can be declared for 2D documents only or 3D
-  documents only, and a field used in both can have its own kind in 3D. No 3D map
-  or prefab can be opened yet, so what only 3D uses is refused in Studio and over
-  MCP alike.
+  documents only, and a field used in both can have its own kind in 3D. Studio and
+  MCP alike refuse one in a map or prefab of the other space.
   - Over MCP `schema_describe`, `scene_properties` and `docs_search` add `space`
     (`2d` or `3d`) to a component or field used in one space. `schema_describe`
     and `scene_properties` add `schema_3d` to a field whose 3D kind differs.

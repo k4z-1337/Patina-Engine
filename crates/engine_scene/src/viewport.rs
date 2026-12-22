@@ -57,7 +57,7 @@ use studio::{StudioControls, StudioPatch, present};
 
 use crate::{
     Change, ChangeKind, ComponentRegistry, EditorCommand, PrefabRegistry, SceneSdkError, UndoStack,
-    tier::Tier,
+    document::Space, tier::Tier,
 };
 use glam::{DQuat, DVec3, Vec2};
 use serde::{Deserialize, Serialize};
@@ -452,6 +452,46 @@ pub struct ViewRequest<'a> {
     pub expected_revision: u64,
     pub actor: &'a str,
     pub dry_run: bool,
+}
+
+/// Refuses `viewport.set_projection` on a 3D map, which has no tile grid to project: Studio and
+/// a standalone session answer with this one refusal, naming the operation at fault.
+///
+/// # Errors
+/// `space_unsupported` when `space` is 3D and `ops` sets a projection.
+pub fn check_projection_space(ops: &[ViewportOp], space: Space) -> Result<(), ViewError> {
+    // One path for each operation of a full batch: a view error's path is static.
+    const PATHS: [&str; 16] = [
+        "ops[0].projection",
+        "ops[1].projection",
+        "ops[2].projection",
+        "ops[3].projection",
+        "ops[4].projection",
+        "ops[5].projection",
+        "ops[6].projection",
+        "ops[7].projection",
+        "ops[8].projection",
+        "ops[9].projection",
+        "ops[10].projection",
+        "ops[11].projection",
+        "ops[12].projection",
+        "ops[13].projection",
+        "ops[14].projection",
+        "ops[15].projection",
+    ];
+    let set = ops
+        .iter()
+        .position(|op| matches!(op, ViewportOp::SetProjection { .. }));
+    match set {
+        Some(at) if space == Space::ThreeD => Err(ViewError {
+            code: "space_unsupported",
+            path: PATHS.get(at).copied().unwrap_or("ops"),
+            expected: "a 2D scene".into(),
+            got: "a 3D scene".into(),
+            hint: "Turn a 3D scene's view with viewport.set_camera_3d.",
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// A preview describes the proposed view at the unchanged revision.

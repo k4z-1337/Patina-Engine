@@ -632,19 +632,10 @@ impl StudioState {
                     });
                 }
             }
-            if request
-                .ops
-                .iter()
-                .any(|op| matches!(op, ViewportOp::SetProjection { .. }))
-            {
-                return Err(ViewError {
-                    code: "space_unsupported",
-                    path: "ops[0].projection",
-                    expected: "a 2D scene".into(),
-                    got: "a 3D scene".into(),
-                    hint: "Turn a 3D scene's view with viewport.set_camera_3d.",
-                });
-            }
+            engine_scene::viewport::check_projection_space(
+                request.ops,
+                engine_scene::document::Space::ThreeD,
+            )?;
             if !next.view_3d {
                 return Err(ViewError {
                     code: "space_unsupported",
@@ -1218,6 +1209,7 @@ impl StudioState {
         };
         let status = match edit {
             Some(edit) => {
+                engine_scene::viewport::check_projection_space(edit.ops, document_space(document))?;
                 let camera_ctx = Camera3dHostContext {
                     frame_target: ops_need_frame_selection(edit.ops).then(|| {
                         frame_camera_3d_target(document, &self.registry, &self.prefabs, &parked_sel)
