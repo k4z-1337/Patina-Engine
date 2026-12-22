@@ -4,6 +4,31 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- 3D maps play, in Studio and over MCP. Play shows the map through its own
+  camera, with its lights and moving objects, at 60 ticks a second:
+  - Studio's Play, MCP `viewport` play, `game_frame` and `debug_session` run
+    one game. They give the same `state_digest` at the same tick and draw the
+    same picture. Play uses unsaved edits and keeps the `.glb` files it
+    started with.
+  - A map without an active, visible camera is refused with
+    `no_active_camera`, and a model that cannot be used with its own `.glb`
+    code, the entity and the file. The answer is the same at every door. A map
+    without a light plays, with the warning `no_active_light`.
+  - `debug_session` on a 3D map runs at 60 Hz (omit `hz`). It steps, runs until
+    a tick or a field changes, scrubs, inspects in three dimensions and
+    captures a 640 × 360 GPU picture (`gpu_3d`). `hit`, `movement`, `speed`,
+    `enter_region` and `event` are refused with `space_unsupported` before a
+    tick runs. A 3D session keeps no journal and cannot be pinned.
+  - Scripts, menus, sounds, physics and a player character do not run in 3D
+    yet, and 3D maps cannot be exported yet.
+  - `viewport.studio` `playing` and `debug_session` `start` no longer refuse a
+    3D map with `scene_space_unsupported`, and `game_frame` draws one.
+  - **Rust API compatibility.** A 3D `SceneDocument` can now be instantiated
+    when `engine_scene` has its `mesh3d` feature.
+- A `debug_session` step that fails leaves the session as it was. A
+  `step_until` condition is checked before the first tick, so a wrong one no
+  longer runs any. If the replay journal cannot be written, the tick stands,
+  recording ends and the reply says so.
 - 3D renderer controls exposed in Patina Studio and over MCP on the shared
   undoable viewport command bus:
   - Studio adds the **3D Renderer** controls window (**View → 3D Renderer…**,

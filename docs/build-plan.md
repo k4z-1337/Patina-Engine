@@ -11,7 +11,7 @@ approval, physical checks and the network soak. Keep these results open
 until tested. Implement storage in the order in `docs/storage-plan.md`.
 Begin with the current formats and release fixtures, then prove migration,
 authoring, spatial storage, cooking, loading and export in sequence.
-3D map editing is on main. Playing and exporting 3D maps is next.
+Editing and playing 3D maps is on main. Exporting them is next.
 
 ## What closes the 2D gate
 
@@ -152,7 +152,7 @@ These items remain after acceptance. Take them in order when assigned.
 
 ## Conditional 3D sequence
 
-M7 and 3D map editing are on main. What remains of step 1 is playing and exporting
+M7 and editing and playing 3D maps are on main. What remains of step 1 is exporting
 a 3D map, with its image and frame-cost comparison. Reuse the 2D authoring and
 evidence loop. See [the milestone details](../TODO.md) for M8 and M9.
 

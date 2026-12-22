@@ -123,8 +123,8 @@ Art review and performance coverage are partial.
   follow-up `2f2460ea`, tool list headroom `ae004313` and Studio change
   feed `37d35b50` remain outside both main and the tag.
 
-**M7 and 3D map editing are on main.** Preview 2 includes neither. Playing and
-exporting a 3D map come next. The first proof is one scene authored through MCP,
+**M7 and editing and playing 3D maps are on main.** Preview 2 includes neither.
+Exporting a 3D map comes next. The first proof is one scene authored through MCP,
 edited in Studio and compared in Play and both exports for image quality and
 frame cost.
 See the [conditional sequence](build-plan.md#conditional-3d-sequence),

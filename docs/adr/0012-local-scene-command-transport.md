@@ -71,6 +71,10 @@ map is in a background tab it uses that map's Edit view, even while another
 map is playing. Windowed and headless Studio render the 320 × 180 view at 2×
 with nearest-neighbour scaling, as for `--screenshot-game-frame`.
 
+A 3D map is drawn at 640 × 360 through its own active camera, in Edit as Play
+would start it. If Play would refuse the map, `game_frame` refuses it with the
+same code, such as `no_active_camera`.
+
 The result's `structuredContent` and text block contain `revision` (a decimal
 string), `width` and `height` (640 × 360 before cropping), `backend` and `adapter`. The second
 content block is an `image` with `mimeType: "image/png"` and base64 `data`.
@@ -78,8 +82,9 @@ The PNG limit is 1 MiB before base64 encoding. An oversized image returns
 `game_frame_too_large`. A capture failure returns `game_frame_failed`.
 
 Standalone MCP and hosts without a renderer return `game_frame_unavailable`.
-For a CPU schematic in a standalone session, use `debug_session` with
-`op: "capture"` after starting the debugger with execute permission.
+In a standalone session, use `debug_session` with `op: "capture"` after
+starting the debugger with execute permission. It gives a CPU schematic of a
+2D map and a GPU picture of a 3D one.
 
 ### Discovery and saved playtests
 
