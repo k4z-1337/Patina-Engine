@@ -514,7 +514,8 @@ fn m7_capture_3d_validates_bounds_survives_headless_without_gpu_and_captures_png
                 !gpu_required,
                 "GPU required for standalone M7 capture_3d test: {err}"
             );
-            eprintln!("skipped: no GPU adapter ({err})");
+            eprintln!("skipped: no GPU adapter");
+            eprintln!("  offscreen GPU: {err}");
             return;
         }
     }

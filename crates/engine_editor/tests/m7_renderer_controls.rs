@@ -416,7 +416,8 @@ fn studio_embedded_m7_gpu_renderer_executes_all_controls_and_reports_runtime_sta
         Ok(t) => t,
         Err(err) => {
             assert!(!required, "GPU required for M7 Studio test: {err}");
-            eprintln!("skipped: no headless GPU adapter ({err})");
+            eprintln!("skipped: no GPU adapter");
+            eprintln!("  offscreen GPU: {err}");
             return;
         }
     };
@@ -1071,7 +1072,8 @@ fn studio_m7_gpu_projection_alignment_light_linearity_glb_eviction_and_status_li
         Ok(t) => t,
         Err(err) => {
             assert!(!required, "GPU required for M7 alignment test: {err}");
-            eprintln!("skipped: no headless GPU adapter ({err})");
+            eprintln!("skipped: no GPU adapter");
+            eprintln!("  offscreen GPU: {err}");
             return;
         }
     };
@@ -1864,7 +1866,8 @@ fn hosted_mcp_capture_3d_uses_studio_renderer_supports_parked_maps_and_refuses_n
                 !required,
                 "GPU required for hosted M7 capture_3d test: {err}"
             );
-            eprintln!("skipped: no headless GPU adapter ({err})");
+            eprintln!("skipped: no GPU adapter");
+            eprintln!("  offscreen GPU: {err}");
             return;
         }
     };
@@ -2210,7 +2213,8 @@ fn a_3d_map_is_drawn_from_its_own_objects_and_their_prefabs() {
         Ok(gpu) => gpu,
         Err(err) => {
             assert!(!required, "GPU required for the 3D map test: {err}");
-            eprintln!("skipped: no headless GPU adapter ({err})");
+            eprintln!("skipped: no GPU adapter");
+            eprintln!("  offscreen GPU: {err}");
             return;
         }
     };
