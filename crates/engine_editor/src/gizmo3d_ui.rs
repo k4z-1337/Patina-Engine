@@ -21,7 +21,7 @@ use engine_scene::viewport::geometry3d::{DisplayedView3d, EditorPose3d, PickBox3
 use engine_scene::viewport::gizmo3d::{
     GizmoAxis3d, GizmoDrag3d, GizmoHandle3d, GizmoMode3d, GizmoPlane3d, GizmoReadout3d,
     GizmoSnap3d, GizmoVisual3d, TransformTarget3d, document_space, project_gizmo3d_filtered,
-    resolve_entity_transform_3d, writable_handles_for_targets,
+    resolve_entity_transform_3d, transform_target_3d, writable_handles_for_targets,
 };
 use engine_scene::viewport::studio::GizmoSpace;
 use engine_scene::viewport::{Camera3dPatch, ViewportOp};
@@ -811,19 +811,24 @@ fn draw_scene_entities_3d(
         (3, 7),
     ];
 
+    let space = document_space(&studio.doc);
     for (&id, rec) in &studio.doc.entities {
-        let Some(t) = resolve_entity_transform_3d(
-            &studio.doc,
-            &studio.registry,
-            &studio.prefabs,
-            document_space(&studio.doc),
-            id,
-        ) else {
+        let Ok(components) = rec.resolve_components_in(space, &studio.registry, &studio.prefabs)
+        else {
+            continue;
+        };
+        let Some(t) = transform_target_3d(&components, &studio.registry, space, id) else {
             continue;
         };
         let is_primary = studio.selected_entity == Some(id);
         let is_secondary = studio.secondary_selection.contains(&id);
-        if !show_unselected_wireframe && !is_primary && !is_secondary {
+        // A camera and a light draw as the same box as anything else, so each is named, also when
+        // a prefab holds the component and when the outlines are off.
+        let marker = [CAMERA, LIGHT]
+            .iter()
+            .any(|id| components.contains_key(*id));
+        let outlined = show_unselected_wireframe || is_primary || is_secondary;
+        if !outlined && !marker {
             continue;
         }
         let rot = DQuat::from_array(t.rotation_xyzw).normalize();
@@ -844,7 +849,7 @@ fn draw_scene_entities_3d(
         };
 
         // Drop line to XZ ground plane (y = 0) so elevation is immediately legible
-        if t.position_m.y.abs() > 1e-3 {
+        if outlined && t.position_m.y.abs() > 1e-3 {
             draw_segment_3d(
                 painter,
                 displayed,
@@ -854,7 +859,7 @@ fn draw_scene_entities_3d(
             );
         }
 
-        for (a, b) in EDGES {
+        for (a, b) in EDGES.into_iter().filter(|_| outlined) {
             draw_segment_3d(
                 painter,
                 displayed,
@@ -864,7 +869,7 @@ fn draw_scene_entities_3d(
             );
         }
 
-        if let Ok(Some(center_sc)) = displayed.world_to_screen(t.position_m) {
+        if outlined && let Ok(Some(center_sc)) = displayed.world_to_screen(t.position_m) {
             painter.circle_filled(
                 to_pos2(center_sc),
                 if is_primary { 4.2 } else { 2.8 },
@@ -872,12 +877,7 @@ fn draw_scene_entities_3d(
             );
         }
 
-        // A camera and a light draw as the same box as anything else, so each is named.
-        let named = is_primary
-            || [CAMERA, LIGHT]
-                .iter()
-                .any(|id| rec.components.contains_key(*id));
-        if named {
+        if is_primary || marker {
             let top_world = t.position_m + DVec3::Y * (half_ext.y * 0.5 + 0.35);
             if let Ok(Some(top_sc)) = displayed.world_to_screen(top_world) {
                 let own_name = rec

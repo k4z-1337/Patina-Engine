@@ -516,3 +516,74 @@ fn a_3d_map_shows_no_2d_controls() {
     assert_eq!(studio.simple_tab, SimpleTab::Tiles);
     assert!(shown(&window, "Tiles") && shown(&window, "Layers"));
 }
+
+/// Every text the 3D view paints, drawn as it is when the shaded picture is behind it.
+fn painted(studio: &mut StudioState) -> Vec<String> {
+    let ctx = egui::Context::default();
+    crate::theme::install_studio_fonts(&ctx);
+    let mut state = StudioUiInteraction::new();
+    let none = egui::TextureId::default();
+    state.renderer3d_tex_id = Some(none);
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1600., 900.))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            draw_studio_ui(ui, studio, &mut state, none, none, 0.0);
+        });
+        out.textures_delta.clear();
+        texts = out
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+    }
+    texts
+}
+
+/// A light and a camera show as plain boxes, so the 3D view names them: also when a prefab holds
+/// the component, and when the outlines are off. Other objects are named only when selected.
+#[test]
+fn the_3d_view_names_lights_and_cameras() {
+    let (_project, mut studio) = yard();
+    let mut lamp = engine_scene::PrefabDocument::new_3d("lamp", "Lamp", "Props");
+    lamp.components
+        .insert("engine.light3d".into(), json!({"kind": "point"}));
+    studio.prefabs.register(lamp);
+    let lamp = studio.place_prefab_on_ground("lamp", [1.0, 0.0]).unwrap();
+    let post = studio.add_object_3d("Post", None, 0.0).unwrap();
+    studio.selected_entity = None;
+    for outlines in [true, false] {
+        let renderer = engine_scene::viewport::Renderer3dPatch {
+            wireframe_overlay: Some(outlines),
+            ..Default::default()
+        };
+        let revision = studio.view_revision();
+        studio
+            .apply_viewport(
+                &[engine_scene::viewport::ViewportOp::SetRenderer3d { renderer }],
+                revision,
+                false,
+            )
+            .unwrap();
+        let texts = painted(&mut studio);
+        let named = |name: String| texts.contains(&name);
+        assert!(
+            named(format!("lamp · #{}", lamp.0)),
+            "{outlines}: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.starts_with("Light · #"))
+                && texts.iter().any(|t| t.starts_with("Camera · #")),
+            "{outlines}: {texts:?}"
+        );
+        assert!(!named(format!("Post · #{}", post.0)), "{outlines}");
+    }
+    studio.selected_entity = Some(post);
+    assert!(painted(&mut studio).contains(&format!("Post · #{}", post.0)));
+}

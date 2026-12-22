@@ -1443,6 +1443,7 @@ fn a_3d_map_has_no_game_frame() {
         origin,
         activity: Default::default(),
         render: Some(&mut never),
+        render_3d: None,
     }
     .game_frame()
     .unwrap_err();

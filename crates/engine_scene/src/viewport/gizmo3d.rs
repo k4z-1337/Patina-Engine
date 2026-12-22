@@ -856,11 +856,23 @@ pub fn resolve_entity_transform_3d(
     space: Space,
     entity: SceneEntityId,
 ) -> Option<TransformTarget3d> {
-    let record = doc.entities.get(&entity)?;
-    let resolved = record
+    let resolved = doc
+        .entities
+        .get(&entity)?
         .resolve_components_in(space, registry, prefabs)
         .ok()?;
+    transform_target_3d(&resolved, registry, space, entity)
+}
 
+/// [`resolve_entity_transform_3d`] for a caller that already holds the entity's resolved
+/// components, such as one that draws each entity every frame.
+#[must_use]
+pub fn transform_target_3d(
+    resolved: &BTreeMap<String, Value>,
+    registry: &ComponentRegistry,
+    space: Space,
+    entity: SceneEntityId,
+) -> Option<TransformTarget3d> {
     let mut position_m = DVec3::ZERO;
     let mut rotation_xyzw = [0.0, 0.0, 0.0, 1.0];
     let mut scale = DVec3::ONE;
@@ -926,7 +938,7 @@ pub fn resolve_entity_transform_3d(
 
     // 2. Scan registered components in deterministic `BTreeMap` ID order for `Vec3`/`Quat` fields
     // (covering 3D transform components and game-registered `FieldKind::Quat` / `FieldKind::Vec3`).
-    for (comp_id, comp_val) in &resolved {
+    for (comp_id, comp_val) in resolved {
         let Some(desc) = registry.get(comp_id) else {
             continue;
         };

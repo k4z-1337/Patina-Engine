@@ -2073,3 +2073,170 @@ fn hosted_mcp_capture_3d_uses_studio_renderer_supports_parked_maps_and_refuses_n
 
     reader.close(&mut studio);
 }
+
+/// A 3D map's picture holds what the author placed, a prefab's own model and light included, and
+/// nothing the preview adds for 2D maps. Each check compares two pictures that must be the same.
+#[test]
+fn a_3d_map_is_drawn_from_its_own_objects_and_their_prefabs() {
+    use engine_mcp::renderer3d::{PreviewRenderer3d, PreviewSceneInputs3d, PreviewTarget3d};
+    use engine_scene::{
+        ComponentRegistry, EntityRecord, PrefabRegistry, SceneDocument, SceneEntityId,
+        document::PrefabDocument, viewport::Camera3dState,
+    };
+    use std::collections::BTreeMap;
+
+    let _gpu_lock = hold_headless_gpu();
+    let expected_backend = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
+    let required = expected_backend.is_some()
+        || std::env::var("ENGINE_GPU_TESTS").is_ok_and(|v| v == "1" || v == "true");
+    let mut gpu = match PreviewRenderer3d::open_offscreen(480, 270) {
+        Ok(gpu) => gpu,
+        Err(err) => {
+            assert!(!required, "GPU required for the 3D map test: {err}");
+            eprintln!("skipped: no headless GPU adapter ({err})");
+            return;
+        }
+    };
+    if let Some(backend) = expected_backend {
+        assert_eq!(gpu.backend_name(), backend);
+    }
+
+    let registry = ComponentRegistry::with_engine_defaults();
+    let look = Renderer3dState {
+        resolution: Renderer3dResolution::Native,
+        sky_dome: false,
+        height_fog: false,
+        ..Renderer3dState::default()
+    };
+    let camera = |focus_m: [f64; 3], distance_m: f64| Camera3dState {
+        focus_m,
+        yaw_rad: 0.0,
+        pitch_rad: -0.3,
+        distance_m,
+    };
+    let near = camera([0.0, 0.5, 0.0], 3.0);
+    let selected: std::cell::Cell<&[SceneEntityId]> = std::cell::Cell::new(&[]);
+    let mut draw = |doc: &SceneDocument,
+                    prefabs: &PrefabRegistry,
+                    settings: &Renderer3dState,
+                    camera: Camera3dState| {
+        let project = tempfile::tempdir().unwrap();
+        gpu.render_to_display_target(
+            &PreviewSceneInputs3d {
+                project_root: project.path(),
+                settings,
+                lens: camera.into(),
+                clear_rgba8: [20, 24, 28, 255],
+                target: PreviewTarget3d::ViewportStage {
+                    doc,
+                    registry: &registry,
+                    prefabs,
+                    selected: selected.get(),
+                },
+            },
+            [480, 270],
+        );
+        gpu.readback_rgba8().unwrap()
+    };
+    // The largest difference of any channel. The backends may round differently by one or two.
+    let apart = |a: &[u8], b: &[u8]| {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+    };
+    let map = |prefab: Option<&str>, components: Value| {
+        let components: BTreeMap<String, Value> = serde_json::from_value(components).unwrap();
+        let mut doc = SceneDocument::new_3d("Yard");
+        let id = SceneEntityId(7);
+        let prefab = prefab.map(str::to_owned);
+        doc.entities.insert(
+            id,
+            EntityRecord {
+                id,
+                prefab,
+                components,
+                extra: BTreeMap::new(),
+            },
+        );
+        doc
+    };
+
+    // 1. A prefab's model and light are drawn as if the map stored them itself.
+    let at = json!({"xy": [0.0, 0.6], "z": 0.0});
+    let ball = json!({"source": "sphere", "tint": [1.0, 0.3, 0.2, 1.0]});
+    let blue = json!({"source": "sphere", "tint": [0.2, 0.3, 1.0, 1.0]});
+    let glow = json!({"kind": "point", "radius_m": 6.0, "intensity": 2.0});
+    let mut lamp = PrefabDocument::new_3d("lamp", "Lamp", "Props");
+    lamp.components.insert("engine.mesh3d".into(), ball.clone());
+    lamp.components
+        .insert("engine.light3d".into(), glow.clone());
+    let mut prefabs = PrefabRegistry::new();
+    prefabs.register(lamp);
+    let none = PrefabRegistry::new();
+    let stored = |mesh: &Value| {
+        let parts = json!({"engine.transform": at, "engine.mesh3d": mesh, "engine.light3d": glow});
+        map(None, parts)
+    };
+    let own = draw(&stored(&ball), &none, &look, near);
+    let empty = draw(
+        &map(None, json!({"engine.transform": at})),
+        &none,
+        &look,
+        near,
+    );
+    assert!(apart(&own, &empty) > 40, "the ball and a marker box differ");
+    let placed = map(Some("lamp"), json!({"engine.transform": at}));
+    assert!(apart(&draw(&placed, &prefabs, &look, near), &own) <= 2);
+    // Neither the object's number nor its selection colours it: the author's tint does.
+    let mut other = placed.clone();
+    let mut entity = other.entities.remove(&SceneEntityId(7)).unwrap();
+    entity.id = SceneEntityId(8);
+    other.entities.insert(entity.id, entity);
+    assert!(apart(&draw(&other, &prefabs, &look, near), &own) <= 2);
+    selected.set(&[SceneEntityId(8)]);
+    assert!(apart(&draw(&other, &prefabs, &look, near), &own) <= 2);
+    selected.set(&[]);
+    // One changed field keeps the rest of the prefab's model.
+    let tinted = json!({"engine.transform": at, "engine.mesh3d": {"tint": blue["tint"]}});
+    let tinted = draw(&map(Some("lamp"), tinted), &prefabs, &look, near);
+    assert!(apart(&tinted, &draw(&stored(&blue), &none, &look, near)) <= 2);
+    assert!(apart(&tinted, &own) > 40, "the tint shows");
+
+    // 2. In a new map, the box that marks the light does not shade the starting box.
+    let start = engine_scene::starter::maps::blank_3d("Yard", &registry).unwrap();
+    let mut moved = start.clone();
+    let light = moved
+        .entities
+        .values_mut()
+        .find(|e| e.components.contains_key("engine.light3d"))
+        .unwrap();
+    light.components.insert(
+        "engine.transform".into(),
+        json!({"xy": [60.0, 60.0], "z": 60.0}),
+    );
+    let lit = draw(&start, &none, &look, near);
+    assert!(apart(&lit, &draw(&moved, &none, &look, near)) <= 2);
+    let flat = Renderer3dState {
+        shadows: false,
+        ..look
+    };
+    assert!(
+        apart(&lit, &draw(&start, &none, &flat, near)) > 10,
+        "the starting box still casts a shadow"
+    );
+
+    // 3. No light, ball or cube is added. The ground looks the same wherever the view stands.
+    let dark = Renderer3dState {
+        local_lights: false,
+        ..look
+    };
+    assert!(apart(&lit, &draw(&start, &none, &dark, near)) <= 2);
+    let bare = SceneDocument::new_3d("Bare");
+    // Straight enough down that only the ground is in view, not its edge.
+    let down = |focus_m| Camera3dState {
+        pitch_rad: -1.2,
+        ..camera(focus_m, 3.0)
+    };
+    let here = draw(&bare, &none, &look, down([0.0, 0.0, 0.0]));
+    let there = draw(&bare, &none, &look, down([4.0, 0.0, 3.0]));
+    assert!(apart(&here, &there) <= 2, "nothing stands at the origin");
+}

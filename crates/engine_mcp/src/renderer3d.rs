@@ -56,14 +56,16 @@ use engine_render::{
     extract_view_zoom, grade_lut_from_fn, meadow_day_rgb, read_texture_rgba8,
 };
 use engine_scene::project_path::confined_join;
-use engine_scene::viewport::gizmo3d::{document_space, resolve_entity_transform_3d};
+use engine_scene::viewport::gizmo3d::{document_space, transform_target_3d};
 use engine_scene::viewport::{
     CAMERA_3D_DEFAULT_FOV_Y_RAD, CAMERA_3D_FOCUS_LIMIT_M, CAMERA_3D_MAX_DISTANCE_M,
     CAMERA_3D_MIN_DISTANCE_M, CAMERA_3D_PITCH_LIMIT_RAD, Camera3dFrameTarget, Camera3dPatch,
     Camera3dState, Renderer3dQuality, Renderer3dResolution, Renderer3dRuntimeStatus,
     Renderer3dShading, Renderer3dState, Renderer3dTonemap,
 };
-use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument, SceneEntityId};
+use engine_scene::{
+    ComponentRegistry, PrefabRegistry, SceneDocument, SceneEntityId, document::Space,
+};
 use glam::{DVec3, Quat, UVec2, Vec2, Vec3};
 
 /// Pixel-art base grid (`320×180`), expanded proportionally via `ScalingMode::Expand` so non-16:9
@@ -1200,24 +1202,35 @@ impl PreviewRenderer3d {
             ground,
         ));
 
+        // A 3D map shows its own objects and lights. The beacon, the reference cube and the fill
+        // light below are for 2D maps, which hold nothing 3D to look at.
+        let authored_3d = space == Space::ThreeD;
+
         // Subtle HDR emissive calibration beacon near the origin so M7 bloom has an explicit
         // >1.0 HDR highlight even on matte scenes.
-        let beacon_mat = self.cached_material([245, 210, 145, 255], 20, 35, shading_override, true);
-        world.spawn((
-            Transform {
-                position: Vec3::new(0.0, 0.14, 0.0),
-                rotation: Quat::IDENTITY,
-                scale: Vec3::splat(0.28),
-            },
-            Mesh3d::single(self.sphere_mesh.clone(), beacon_mat),
-        ));
+        if !authored_3d {
+            let beacon_mat =
+                self.cached_material([245, 210, 145, 255], 20, 35, shading_override, true);
+            world.spawn((
+                Transform {
+                    position: Vec3::new(0.0, 0.14, 0.0),
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::splat(0.28),
+                },
+                Mesh3d::single(self.sphere_mesh.clone(), beacon_mat),
+            ));
+        }
 
         let mut saw_dir_light = false;
-        let mut saw_local_light = false;
+        let mut saw_local_light = authored_3d;
         let ppm = PixelsPerMeter::DEFAULT;
 
         for (&id, rec) in &doc.entities {
-            let Some(t) = resolve_entity_transform_3d(doc, registry, prefabs, space, id) else {
+            // What the entity's prefab holds counts too: a placed entity stores only its changes.
+            let Ok(components) = rec.resolve_components_in(space, registry, prefabs) else {
+                continue;
+            };
+            let Some(t) = transform_target_3d(&components, registry, space, id) else {
                 continue;
             };
             // Centered directly on `t.position_m` in both 2D and 3D documents so shaded proxy boxes
@@ -1246,7 +1259,7 @@ impl PreviewRenderer3d {
             );
 
             // Spawn authored `engine.light3d` if present on this entity.
-            if let Some(raw_light) = rec.components.get(engine_scene::scene3d::LIGHT)
+            if let Some(raw_light) = components.get(engine_scene::scene3d::LIGHT)
                 && let Ok(authored) = serde_json::from_value::<AuthoredLight3d>(raw_light.clone())
                 && let Ok(light3d) = Light3d::from_authored(authored)
             {
@@ -1314,7 +1327,7 @@ impl PreviewRenderer3d {
                 entity_palette_rgba8(id.0)
             };
 
-            if let Some(raw_mesh) = rec.components.get(engine_scene::scene3d::MESH)
+            if let Some(raw_mesh) = components.get(engine_scene::scene3d::MESH)
                 && let Ok(authored_mesh) =
                     serde_json::from_value::<AuthoredMesh3d>(raw_mesh.clone())
                 && authored_mesh.validate().is_ok()
@@ -1360,8 +1373,9 @@ impl PreviewRenderer3d {
                             AuthoredMeshSource3d::Plane => self.plane_mesh.clone(),
                             AuthoredMeshSource3d::Sphere => self.sphere_mesh.clone(),
                         };
-                        let mat_h =
-                            self.cached_material(default_rgba8, 12, 52, shading_override, false);
+                        // Only the tint is authored, so in a 3D map nothing else colours the shape.
+                        let base = if authored_3d { [255; 4] } else { default_rgba8 };
+                        let mat_h = self.cached_material(base, 12, 52, shading_override, false);
                         let mut m = Mesh3d::single(mesh_h, mat_h);
                         m.tint = tint;
                         m.cast_shadows = authored_mesh.cast_shadows;
@@ -1380,19 +1394,24 @@ impl PreviewRenderer3d {
             }
 
             let mat_h = self.cached_material(default_rgba8, 15, 48, shading_override, false);
+            let mut marker = Mesh3d::single(self.box_mesh.clone(), mat_h);
+            // In a 3D map this box only marks a light, a camera or an empty object, so it must not
+            // shade the real ones: a light's own marker stands in its light.
+            marker.cast_shadows = !authored_3d;
+            marker.receive_shadows = !authored_3d;
             world.spawn((
                 Transform {
                     position: pos,
                     rotation: rot,
                     scale: proxy_scale,
                 },
-                Mesh3d::single(self.box_mesh.clone(), mat_h),
+                marker,
             ));
         }
 
         // If the scene has zero entities at all, spawn one centered 1 m reference cube so
         // creators adjusting M7 renderer controls on an empty canvas still see live shading/shadows.
-        if doc.entities.is_empty() {
+        if doc.entities.is_empty() && !authored_3d {
             let mat_h = self.cached_material([186, 152, 112, 255], 18, 42, shading_override, false);
             world.spawn((
                 Transform::from_xyz(0.0, 0.5, 0.0),
