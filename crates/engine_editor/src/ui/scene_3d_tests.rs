@@ -328,6 +328,13 @@ fn a_3d_map_plays_while_export_and_painting_stay_2d_only() {
     studio.execute_command_action(CommandAction::TogglePlayStop);
     assert!(studio.pie.is_some());
     assert_eq!(studio.last_error_banner, None);
+    window.wait(&mut studio, 3);
+    // Nobody walks in a 3D game yet, so its keys are not offered.
+    assert!(shown(&window, "Esc to stop"));
+    assert!(!shown(
+        &window,
+        "WASD to walk    E to interact    Esc to stop"
+    ));
     studio.execute_command_action(CommandAction::TogglePlayStop);
     assert!(studio.pie.is_none());
     assert!(

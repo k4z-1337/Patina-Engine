@@ -402,11 +402,12 @@ pub(super) fn strip(
                     ui.add_space(6.);
                     ui.label(semibold("Playing", 14.).color(p.accent_text));
                     if !narrow {
-                        ui.label(
-                            RichText::new("WASD to walk    E to interact    Esc to stop")
-                                .size(13.)
-                                .color(p.text_secondary),
-                        );
+                        let keys = if s.playing_3d() {
+                            "Esc to stop"
+                        } else {
+                            "WASD to walk    E to interact    Esc to stop"
+                        };
+                        ui.label(RichText::new(keys).size(13.).color(p.text_secondary));
                     }
                 }
 
