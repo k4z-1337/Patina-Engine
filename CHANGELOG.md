@@ -12,7 +12,8 @@ All notable changes to the engine repository are documented in this file.
     started with.
   - A map without an active, visible camera is refused with
     `no_active_camera`, and a model that cannot be used with its own `.glb`
-    code, the entity and the file. The answer is the same at every door. A map
+    code, the entity and the file. A component that cannot start is named by its
+    entity and field. The answer is the same at every door. A map
     without a light plays, with the warning `no_active_light`.
   - `debug_session` on a 3D map runs at 60 Hz (omit `hz`). It steps, runs until
     a tick or a field changes, scrubs, inspects in three dimensions and
@@ -25,7 +26,9 @@ All notable changes to the engine repository are documented in this file.
     3D map with `scene_space_unsupported`, and `game_frame` draws one.
   - **Rust API compatibility.** A 3D `SceneDocument` can now be instantiated
     when `engine_scene` has its `mesh3d` feature.
-- A `debug_session` step that fails leaves the session as it was. A
+- A `debug_session` step that fails leaves the session as it was. If the ticks
+  before it cannot be run again, the error says so, and the session steps no
+  further until you scrub or start a new one. A
   `step_until` condition is checked before the first tick, so a wrong one no
   longer runs any. If the replay journal cannot be written, the tick stands,
   recording ends and the reply says so.
@@ -97,11 +100,10 @@ All notable changes to the engine repository are documented in this file.
   - Open, edit, validate, dry run, undo, save and crash recovery work as they do in 2D.
     `entity.spawn` and `entities.move` take three numbers in a 3D map.
     `entity_get` and `prefab_read` give a 3D rotation's yaw, pitch and roll in degrees.
-  - Nothing plays a 3D map yet. Studio's 3D view previews its boxes, planes, spheres,
-    `.glb` models and lights, prefabs included. Other objects show as boxes, and so does
-    a model whose file is missing or cannot be read. Play, debug sessions and export are
-    refused with `scene_space_unsupported` (`debug_session` gives it in `detail.code`),
-    and Studio turns their buttons off and says why.
+  - Studio's 3D view previews its boxes, planes, spheres, `.glb` models and lights,
+    prefabs included. Other objects show as boxes, and so does a model whose file is
+    missing or cannot be read. Export is refused with `scene_space_unsupported`, and
+    Studio turns its button off and says why.
   - On a 3D map Studio leaves out tiles, layers, the projection choice and the 2D
     overlays. Its zoom buttons move the 3D camera and show the distance in metres.
     Over MCP `viewport` refuses the same controls with `space_unsupported`.
@@ -220,9 +222,9 @@ All notable changes to the engine repository are documented in this file.
   - Extra data that used a name now reserved for 3D (such as a `space` property) blocks
     opening with `legacy_space_conflict` and the key to rename. A JSON object with the
     same key twice is refused instead of losing one value.
-  - 3D maps and prefabs cannot be played or exported yet. Play, debug sessions, export
-    and exported games refuse them with `scene_space_unsupported` or
-    `prefab_space_unsupported` and leave the file alone.
+  - 3D maps and prefabs cannot be exported yet. Export and exported games refuse them
+    with `scene_space_unsupported` or `prefab_space_unsupported` and leave the file
+    alone.
   - Replay pins recorded on a 2D map before this change still verify.
   - **Rust API compatibility.** `SceneSdkError` has a new `Space` variant, so an
     exhaustive match needs an arm for it. `SceneDocument::instantiate` refuses a 3D

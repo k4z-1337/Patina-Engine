@@ -404,9 +404,9 @@ impl IsolatedSim {
         PlayerSpawn::default().move_speed * ts
     }
 
-    /// Runs one tick. One that fails leaves [`Self::tick`] as it was, though the world may have
-    /// begun to change: [`ActiveDebugSession::step_one`] then builds it again.
-    fn apply_step(&mut self, input: &DebugStepInput) -> Result<(), String> {
+    /// Runs one tick. One that fails leaves [`Self::tick`] as it was. If it had begun to change
+    /// the world, [`ActiveDebugSession::step_one`] builds that again.
+    fn apply_step(&mut self, input: &DebugStepInput) -> Result<(), StepFailure> {
         let tick = self
             .tick
             .checked_add(1)
@@ -414,7 +414,9 @@ impl IsolatedSim {
         let dt = 1.0f32 / self.hz as f32;
         let movement = Vec2::from_array(input.movement);
         if !movement.is_finite() || !input.speed.is_finite() || input.speed < 0.0 {
-            return Err("movement and speed must be finite non-negative numbers".into());
+            return Err("movement and speed must be finite non-negative numbers"
+                .to_owned()
+                .into());
         }
         let movement = self
             .doc
@@ -440,7 +442,7 @@ impl IsolatedSim {
                     hit.position,
                     0,
                 )
-                .map_err(|i| format!("{}: {} ({})", i.code, i.got, i.hint))?;
+                .map_err(|i| StepFailure::halfway(format!("{}: {} ({})", i.code, i.got, i.hint)))?;
             for event in events {
                 self.push_destruction_event(tick, &event);
             }
@@ -459,7 +461,7 @@ impl IsolatedSim {
                 .world()
                 .get::<&Transform>(ecs_entity)
                 .map(|t| t.xy())
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| StepFailure::after_hit(input, e.to_string()))?;
             let collider = self
                 .preview
                 .world()
@@ -475,7 +477,10 @@ impl IsolatedSim {
                 local_box.min().as_vec2() + pos,
                 local_box.max().as_vec2() + pos,
             )
-            .ok_or_else(|| "entity collider is outside simulation coordinate range".to_owned())?;
+            .ok_or_else(|| {
+                let why = "entity collider is outside simulation coordinate range";
+                StepFailure::after_hit(input, why.to_owned())
+            })?;
             step_physics2d(&mut self.preview.app.world, &mut self.preview.app.resources);
             let moved = self
                 .preview
@@ -664,7 +669,7 @@ impl ReplayGame for IsolatedSim {
     fn step(&mut self, _tick: u64, input: &Value, _intents: &[Value]) -> Result<(), String> {
         let parsed: DebugStepInput =
             serde_json::from_value(input.clone()).map_err(|e| e.to_string())?;
-        self.apply_step(&parsed)
+        self.apply_step(&parsed).map_err(|failure| failure.why)
     }
 
     fn canonical_state(&self) -> Result<Value, String> {
@@ -1041,13 +1046,57 @@ pub struct DebuggerState {
     active_3d: Option<Session3d>,
 }
 
+/// The event a session adds when its journal ends early.
+const JOURNAL_STOPPED: &str = "journal_stopped";
+
+/// Whether `event` is what a wait for `want`, or for any event, waits for. That the journal
+/// ended is not something the game did, so only a wait that names it ends there.
+fn awaited(event: &Value, want: Option<&str>) -> bool {
+    let kind = event["kind"].as_str();
+    want.map_or(kind != Some(JOURNAL_STOPPED), |want| kind == Some(want))
+}
+
+/// Why a tick failed, and whether it had begun to change the world.
+#[derive(Debug)]
+struct StepFailure {
+    why: String,
+    halfway: bool,
+}
+
+impl StepFailure {
+    fn halfway(why: String) -> Self {
+        Self { why, halfway: true }
+    }
+
+    /// A failure met once the hit of `input`, if it has one, has struck.
+    fn after_hit(input: &DebugStepInput, why: String) -> Self {
+        Self {
+            why,
+            halfway: input.hit.is_some(),
+        }
+    }
+}
+
+impl From<String> for StepFailure {
+    fn from(why: String) -> Self {
+        Self {
+            why,
+            halfway: false,
+        }
+    }
+}
+
 struct ActiveDebugSession {
     session_id: String,
     session_dir: PathBuf,
     sim: IsolatedSim,
     frozen: bool,
     recorded: Vec<RecordedStep>,
-    writer: Option<JournalWriter<File>>,
+    /// The journal, or why it ended.
+    writer: Result<JournalWriter<File>, String>,
+    /// Why the world is not at [`IsolatedSim::tick`]: a tick failed halfway and the ones before
+    /// it could not be run again. No step runs until a scrub succeeds.
+    stranded: Option<String>,
 }
 
 fn now() -> std::time::Duration {
@@ -1099,11 +1148,15 @@ impl ActiveDebugSession {
             sim,
             frozen,
             recorded: Vec::new(),
-            writer: Some(writer),
+            writer: Ok(writer),
+            stranded: None,
         })
     }
 
     fn step_one(&mut self, input: DebugStepInput) -> Result<String, String> {
+        if let Some(why) = &self.stranded {
+            return Err(why.clone());
+        }
         let current_len = usize::try_from(self.sim.tick).unwrap_or(self.recorded.len());
         if current_len >= MAX_RECORDED_TICKS {
             return Err(format!(
@@ -1113,30 +1166,19 @@ impl ActiveDebugSession {
         let stepped = self
             .sim
             .apply_step(&input)
-            .and_then(|()| self.sim.state_digest());
+            .and_then(|()| self.sim.state_digest().map_err(StepFailure::halfway));
         let digest = match stepped {
             Ok(digest) => digest,
-            Err(e) => {
-                // The tick may have failed halfway, so the world is made again from the ticks
-                // that ran.
-                let failed = json!(self.sim.tick.saturating_add(1));
-                let mut events = std::mem::take(&mut self.sim.events);
-                events.retain(|event| event["tick"] != failed);
-                let (sim, _) = self.replayed(current_len).map_err(|why| {
-                    format!("{e}. The session could not go back either ({why}): start a new one")
-                })?;
-                self.sim = sim;
-                self.sim.events = events;
-                return Err(e);
-            }
+            Err(failure) if failure.halfway => return Err(self.go_back(current_len, failure.why)),
+            Err(failure) => return Err(failure.why),
         };
         // Stepping forward from a scrubbed earlier tick truncates the future branch cleanly
         // and starts a fresh rolling branch (journal writer cannot rewind on disk).
         if current_len < self.recorded.len() {
             self.recorded.truncate(current_len);
-            self.writer = None;
+            self.writer = Err("Session scrubbed before stepping".to_owned());
         }
-        if let Some(writer) = &mut self.writer {
+        if let Ok(writer) = &mut self.writer {
             let written = serde_json::to_value(&input)
                 .map_err(|e| e.to_string())
                 .and_then(|input| {
@@ -1146,10 +1188,10 @@ impl ActiveDebugSession {
                 });
             // The tick stands. A journal with a gap would not replay, so it ends here.
             if let Err(e) = written {
-                self.writer = None;
                 self.sim.push_event(json!({
-                    "tick": self.sim.tick, "kind": "journal_stopped", "reason": e,
+                    "tick": self.sim.tick, "kind": JOURNAL_STOPPED, "reason": e,
                 }));
+                self.writer = Err(format!("The replay journal could not be written ({e})"));
             }
         }
         self.recorded.push(RecordedStep {
@@ -1157,6 +1199,37 @@ impl ActiveDebugSession {
             digest: digest.clone(),
         });
         Ok(digest)
+    }
+
+    /// [`progress`] of a call whose tick after `ran` others failed.
+    fn progress(&self, error: Value, ran: u64) -> Value {
+        let mut error = progress(error, self.sim.tick, ran);
+        if self.stranded.is_some() {
+            error["mutated"] = json!(true);
+        }
+        error
+    }
+
+    /// Makes the world again as it was after `ticks` ticks, since the next failed halfway for
+    /// `why`, and says why it failed.
+    fn go_back(&mut self, ticks: usize, why: String) -> String {
+        let done = u64::try_from(ticks).unwrap_or(u64::MAX);
+        self.sim.tick = done;
+        let ran = |event: &Value| event["tick"].as_u64().is_none_or(|tick| tick <= done);
+        self.sim.events.retain(ran);
+        match self.replayed(ticks) {
+            Ok((sim, _)) => {
+                self.sim.events = std::mem::replace(&mut self.sim, sim).events;
+                why
+            }
+            Err(lost) => {
+                let why = format!(
+                    "{why}. The ticks before it could not be run again ({lost}), so the session cannot step. Scrub to an earlier tick, or start a new session"
+                );
+                self.stranded = Some(why.clone());
+                why
+            }
+        }
     }
 
     fn scrub_to(&mut self, target_tick: u64) -> Result<String, String> {
@@ -1169,6 +1242,7 @@ impl ActiveDebugSession {
         let limit = usize::try_from(target_tick).map_err(|_| "tick out of range".to_owned())?;
         let (fresh, digest) = self.replayed(limit)?;
         self.sim = fresh;
+        self.stranded = None;
         self.frozen = true;
         Ok(digest)
     }
@@ -1184,7 +1258,7 @@ impl ActiveDebugSession {
             self.sim.root.as_deref(),
         )?;
         for step in self.recorded.iter().take(ticks) {
-            fresh.apply_step(&step.input)?;
+            fresh.apply_step(&step.input).map_err(|e| e.why)?;
             let actual = fresh.state_digest()?;
             if actual != step.digest {
                 return Err(format!(
@@ -1505,7 +1579,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 digest = active.step_one(input.clone()).map_err(|e| {
                     let hint = "Check movement/entity args.";
                     let error = debug_err("debug_session_error", e, "step", hint);
-                    progress(error, active.sim.tick, ran)
+                    active.progress(error, ran)
                 })?;
             }
             let new_events: Vec<Value> = active
@@ -1578,7 +1652,8 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 hit: Some(hit),
             };
             let digest = active.step_one(input).map_err(|e| {
-                debug_err("debug_session_error", e, "hit", "Check the hit arguments.")
+                let error = debug_err("debug_session_error", e, "hit", "Check the hit arguments.");
+                active.progress(error, 0)
             })?;
             let new_events: Vec<Value> = active
                 .sim
@@ -1672,7 +1747,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 digest = active.step_one(input.clone()).map_err(|e| {
                     let hint = "Check step arguments.";
                     let error = debug_err("debug_session_error", e, "step_until", hint);
-                    progress(error, active.sim.tick, ticks_run)
+                    active.progress(error, ticks_run)
                 })?;
                 ticks_run += 1;
                 matched = match cond.kind.as_str() {
@@ -1692,11 +1767,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                             .iter()
                             .rev()
                             .take_while(|e| e.get("tick").and_then(Value::as_u64) == Some(tick_now))
-                            .any(|e| {
-                                cond.event_kind.as_deref().is_none_or(|want| {
-                                    e.get("kind").and_then(Value::as_str) == Some(want)
-                                })
-                            })
+                            .any(|e| awaited(e, cond.event_kind.as_deref()))
                     }
                     // Any other kind was refused above.
                     _ => false,
@@ -2313,58 +2384,58 @@ pub(crate) fn call_pins(
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default();
-            let (session_dir, session_id, tick, xy, replay_unavailable) =
-                if let Some(active) = &state.active {
-                    let pos = a
-                        .position
-                        .map(Vec2::from_array)
-                        .or_else(|| entity_id.and_then(|id| active.sim.entity_position(id)))
-                        .or_else(|| {
-                            active
-                                .sim
-                                .default_focus_actor()
-                                .and_then(|id| active.sim.entity_position(id))
-                        })
-                        .unwrap_or(Vec2::ZERO);
-                    let replay_err = active.writer.is_none().then(|| {
-                        "Session scrubbed before stepping; pin contains screenshot only.".to_owned()
-                    });
-                    (
-                        active.session_dir.clone(),
-                        active.session_id.clone(),
-                        active.sim.tick,
-                        pos,
-                        replay_err,
-                    )
-                } else {
-                    let prefix = studio_project_prefix(project_root);
-                    let sid = format!("{prefix}{}-{}", now.as_nanos(), std::process::id());
-                    let sdir = data_root.join("debug-sessions").join(&sid);
-                    let pos = a
-                        .position
-                        .map(Vec2::from_array)
-                        .or_else(|| {
-                            entity_id.and_then(|id| {
-                                doc.entities.get(&id).and_then(|rec| {
-                                    rec.components.get("engine.transform").and_then(|tf| {
-                                        let arr = tf.get("xy")?.as_array()?;
-                                        Some(Vec2::new(
-                                            arr.first()?.as_f64()? as f32,
-                                            arr.get(1)?.as_f64()? as f32,
-                                        ))
-                                    })
+            let (session_dir, session_id, tick, xy, replay_unavailable) = if let Some(active) =
+                &state.active
+            {
+                let pos = a
+                    .position
+                    .map(Vec2::from_array)
+                    .or_else(|| entity_id.and_then(|id| active.sim.entity_position(id)))
+                    .or_else(|| {
+                        active
+                            .sim
+                            .default_focus_actor()
+                            .and_then(|id| active.sim.entity_position(id))
+                    })
+                    .unwrap_or(Vec2::ZERO);
+                let ended = active.writer.as_ref().err();
+                let replay_err = ended.map(|why| format!("{why}; pin contains screenshot only."));
+                (
+                    active.session_dir.clone(),
+                    active.session_id.clone(),
+                    active.sim.tick,
+                    pos,
+                    replay_err,
+                )
+            } else {
+                let prefix = studio_project_prefix(project_root);
+                let sid = format!("{prefix}{}-{}", now.as_nanos(), std::process::id());
+                let sdir = data_root.join("debug-sessions").join(&sid);
+                let pos = a
+                    .position
+                    .map(Vec2::from_array)
+                    .or_else(|| {
+                        entity_id.and_then(|id| {
+                            doc.entities.get(&id).and_then(|rec| {
+                                rec.components.get("engine.transform").and_then(|tf| {
+                                    let arr = tf.get("xy")?.as_array()?;
+                                    Some(Vec2::new(
+                                        arr.first()?.as_f64()? as f32,
+                                        arr.get(1)?.as_f64()? as f32,
+                                    ))
                                 })
                             })
                         })
-                        .unwrap_or(Vec2::ZERO);
-                    (
-                        sdir,
-                        sid,
-                        0,
-                        pos,
-                        Some("Pinned without an active recorded debug session.".to_owned()),
-                    )
-                };
+                    })
+                    .unwrap_or(Vec2::ZERO);
+                (
+                    sdir,
+                    sid,
+                    0,
+                    pos,
+                    Some("Pinned without an active recorded debug session.".to_owned()),
+                )
+            };
             let ts = doc.tile_size.max(1) as f32;
             let tile_coord = (xy / ts).floor().as_ivec2().to_array();
             if dry_run {
@@ -2954,12 +3025,49 @@ mod tests {
             assert!(error.contains("coordinate range"), "{error}");
             assert_eq!((active.sim.tick, active.recorded.len()), (3, digests.len()));
             assert_eq!(active.sim.state_digest().unwrap(), digests[2]);
-            assert!(active.writer.is_some());
+            assert!(active.writer.is_ok());
         }
         assert_eq!(active.scrub_to(5).unwrap(), digests[4]);
         active.scrub_to(3).unwrap();
         assert_eq!(active.step_one(walk(1)).unwrap(), digests[3]);
         assert_eq!(active.recorded.len(), 4);
+    }
+
+    /// A refused argument costs no replay. A world that failed halfway and cannot be made again
+    /// keeps its events and steps no further, until a scrub mends it.
+    #[test]
+    fn a_session_that_cannot_go_back_says_so() {
+        let (project, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (registry, prefabs, doc) = with_a_lost_entity();
+        let sim = IsolatedSim::new(&doc, &registry, &prefabs, 20, None).unwrap();
+        let mut active =
+            ActiveDebugSession::start(project.path(), data.path(), &doc, &prefabs, sim, true)
+                .unwrap();
+        for _ in 0..2 {
+            active.step_one(walk(1)).unwrap();
+        }
+        let event = json!({"tick":2,"kind":"seen"});
+        active.sim.push_event(event.clone());
+        // As when a structure file changed on disk: the first tick no longer comes out the same.
+        let first = std::mem::replace(&mut active.recorded[0].digest, "other".into());
+        let mut backwards = walk(1);
+        backwards.speed = -1.0;
+        let error = active.step_one(backwards).unwrap_err();
+        assert!(error.contains("non-negative"), "{error}");
+        assert_eq!(active.sim.events.back(), Some(&event));
+        active.step_one(walk(1)).unwrap();
+
+        active.sim.push_event(json!({"tick":4,"kind":"seen"}));
+        active.sim.tick = 4;
+        let error = active.go_back(3, "It stopped halfway".into());
+        assert!(error.contains("diverged at tick 1"), "{error}");
+        assert_eq!(active.sim.events.back(), Some(&event));
+        assert_eq!(active.sim.tick, 3);
+        assert_eq!(active.step_one(walk(1)).unwrap_err(), error);
+        active.recorded[0].digest = first;
+        active.scrub_to(3).unwrap();
+        active.step_one(walk(1)).unwrap();
+        assert_eq!(active.sim.tick, 4);
     }
 
     /// A journal that cannot be written ends there and says so. The tick it was of stands.
@@ -2977,8 +3085,12 @@ mod tests {
         // The journal of a session still at tick 0 refuses tick 2.
         active.writer = begin().writer;
         let second = active.step_one(walk(1)).unwrap();
-        assert!(active.writer.is_none());
-        assert_eq!(active.sim.events.back().unwrap()["kind"], "journal_stopped");
+        let ended = active.writer.as_ref().err().unwrap();
+        assert!(ended.contains("could not be written"), "{ended}");
+        let stopped = active.sim.events.back().unwrap();
+        assert_eq!(stopped["kind"], "journal_stopped");
+        assert!(!awaited(stopped, None) && awaited(stopped, Some("journal_stopped")));
+        assert!(awaited(&json!({"kind":"trigger"}), None));
         assert_eq!((active.sim.tick, active.recorded.len()), (2, 2));
         assert_eq!(active.scrub_to(1).unwrap(), first);
         assert_eq!(active.scrub_to(2).unwrap(), second);
