@@ -157,6 +157,15 @@ pub fn game_frame_unavailable(got: &str) -> Value {
     })
 }
 
+/// Why a 3D map does not play, the same at every door that would play it: Studio Play,
+/// `game_frame` and `debug_session`.
+#[must_use]
+pub fn play_3d_refused(error: engine_scene::SceneSdkError) -> Value {
+    let mut refused = crate::session::scene_error(error);
+    refused["mutated"] = json!(false);
+    refused
+}
+
 /// Refuses a 3D `doc` for a host's game view, as the tools refuse it.
 ///
 /// # Errors
@@ -412,8 +421,16 @@ pub trait LentFiles {
     /// `debug_session` stop).
     fn note_played(&mut self) {}
 
-    /// Advance live Studio Play by bounded fixed 20 Hz ticks between lends, journaling into the
-    /// running `PlayRecorder` so live debug pins still replay.
+    /// What the last [`Self::viewport`] edit that asked a 3D map to play came to, once: its
+    /// warnings, or the refusal every door gives that map ([`play_3d_refused`]). `None` when
+    /// none did.
+    fn take_play_start(&mut self) -> Option<Result<Vec<Value>, Value>> {
+        None
+    }
+
+    /// Advance live Studio Play by bounded fixed ticks between lends: 20 Hz on a 2D map,
+    /// journaling into the running `PlayRecorder` so live debug pins still replay, and 60 Hz on
+    /// a 3D one, which keeps no journal.
     fn step_play(&mut self, _call: LivePlayStep<'_>) -> Result<Value, Value> {
         Err(studio_play_step_unavailable("host without Studio Play"))
     }

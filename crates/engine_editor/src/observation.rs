@@ -4,16 +4,103 @@ mod state;
 
 use crate::{
     StudioState,
-    runner::{offscreen_device, read_game_frame},
+    renderer3d_gpu::StudioRenderer3d,
+    runner::{offscreen_device_with_instance, read_game_frame},
     viewport_gpu::{StudioAtlasData, WgpuViewportRenderer},
 };
 use engine_debug::RgbaImage;
 use engine_mcp::embed::{
-    GAME_FRAME_SIZE, GameFrame, GameFrameRequest, HostGpu, MAX_GAME_FRAME_SAMPLES,
+    GAME_FRAME_SIZE, GameFrame, GameFrameRequest, HostGpu, MAX_GAME_FRAME_SAMPLES, play_3d_refused,
+};
+use engine_mcp::renderer3d::GameScene3d;
+use engine_scene::{
+    Refused3d, ResolvedPlayScene3d, document::Space, viewport::gizmo3d::document_space,
 };
 use serde_json::{Value, json};
 
-type Render<'a> = dyn FnMut(&StudioState) -> Result<RgbaImage, String> + 'a;
+/// The moment a frame is of. A 3D map in Edit is resolved for the frame as Play starts it, so
+/// both doors draw one picture and refuse one map alike.
+#[derive(Clone, Copy)]
+pub(crate) struct Moment<'a> {
+    pub(crate) studio: &'a StudioState,
+    edit_3d: Option<&'a ResolvedPlayScene3d>,
+}
+
+impl<'a> Moment<'a> {
+    /// What Play shows now.
+    pub(crate) const fn live(studio: &'a StudioState) -> Self {
+        Self {
+            studio,
+            edit_3d: None,
+        }
+    }
+
+    /// The 3D game to draw, if the map is 3D, and whether it is the one Play shows.
+    pub(crate) fn game_3d(self) -> Option<(GameScene3d<'a>, bool)> {
+        if let Some(edit) = self.edit_3d {
+            let world = edit.preview.world();
+            let models = &edit.models;
+            return Some((GameScene3d { world, models }, false));
+        }
+        let pie = self.studio.pie.as_ref()?;
+        let models = pie.run_3d()?.models();
+        let world = pie.session.world();
+        Some((GameScene3d { world, models }, true))
+    }
+
+    fn of<T>(
+        studio: &StudioState,
+        read: impl FnOnce(Moment<'_>) -> Result<T, Value>,
+    ) -> Result<T, Value> {
+        let edit = (studio.pie.is_none() && document_space(&studio.doc) == Space::ThreeD)
+            .then(|| studio.prepare_play_3d())
+            .transpose()
+            .map_err(play_3d_refused)?;
+        read(Moment {
+            studio,
+            edit_3d: edit.as_ref(),
+        })
+    }
+}
+
+/// Why a game frame was not drawn: the map's own refusal, or the host's reason.
+#[derive(Debug)]
+pub(crate) enum FrameError {
+    Game(Refused3d),
+    Host(String),
+}
+
+impl std::fmt::Display for FrameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Game(refused) => refused.fmt(f),
+            Self::Host(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl From<Refused3d> for FrameError {
+    fn from(refused: Refused3d) -> Self {
+        Self::Game(refused)
+    }
+}
+
+impl From<String> for FrameError {
+    fn from(reason: String) -> Self {
+        Self::Host(reason)
+    }
+}
+
+impl FrameError {
+    fn wire(self) -> Value {
+        match self {
+            Self::Game(refused) => refused.wire(),
+            Self::Host(reason) => failed(reason),
+        }
+    }
+}
+
+type Render<'a> = dyn FnMut(Moment<'_>) -> Result<RgbaImage, FrameError> + 'a;
 
 fn failed(reason: impl ToString) -> Value {
     json!({
@@ -32,7 +119,7 @@ fn guard<T>(work: impl FnOnce() -> Result<T, Value>) -> Result<T, Value> {
 /// The clean 640 × 360 game frame of the moment `studio` shows, as a pin keeps it: a failed
 /// or panicking render is `game_frame_failed`.
 pub(crate) fn still(studio: &StudioState, render: &mut Render<'_>) -> Result<RgbaImage, Value> {
-    guard(|| render(studio).map_err(failed))
+    guard(|| Moment::of(studio, |moment| render(moment).map_err(FrameError::wire)))
 }
 
 /// A paused borrow of the shared map. Keep all fallible work inside the
@@ -54,7 +141,10 @@ pub(crate) fn live(
 /// for a named checkpoint. Neither the GPU nor frame timing feeds Play.
 pub struct HeadlessCapture {
     renderer: WgpuViewportRenderer,
-    renderer_3d: Option<crate::renderer3d_gpu::StudioRenderer3d>,
+    /// Made for the first 3D frame, on the same device.
+    renderer_3d: Option<StudioRenderer3d>,
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
     gpu: HostGpu,
@@ -67,7 +157,7 @@ impl HeadlessCapture {
         let request = GameFrameRequest::checked(crop, true, entity)?;
         let strip = Strip::new(request)?;
         guard(|| {
-            let (adapter, device, queue) = offscreen_device().map_err(|reason| {
+            let (instance, adapter, device, queue) = offscreen_device_with_instance().map_err(|reason| {
                 json!({
                     "code":"game_frame_unavailable", "path":"capture", "mutated":false,
                     "message":"Studio could not open an offscreen GPU.",
@@ -81,23 +171,11 @@ impl HeadlessCapture {
                 adapter: info.name,
             };
             let renderer = WgpuViewportRenderer::new(&device, &queue, &StudioAtlasData::build());
-            let renderer_3d =
-                engine_mcp::renderer3d::open_offscreen_gpu()
-                    .ok()
-                    .map(|(inst, ad, dev, q)| {
-                        crate::renderer3d_gpu::StudioRenderer3d::new(
-                            inst,
-                            ad,
-                            dev,
-                            q,
-                            None,
-                            GAME_FRAME_SIZE[0],
-                            GAME_FRAME_SIZE[1],
-                        )
-                    });
             Ok(Self {
                 renderer,
-                renderer_3d,
+                renderer_3d: None,
+                instance,
+                adapter,
                 device,
                 queue,
                 gpu,
@@ -123,12 +201,22 @@ impl HeadlessCapture {
             state_digest,
         };
         guard(|| {
-            let renderer = &mut self.renderer;
-            let renderer_3d = &mut self.renderer_3d;
-            let device = &self.device;
-            let queue = &self.queue;
-            self.strip.push(studio, Some(point), &mut |s| {
-                read_game_frame(s, renderer, renderer_3d.as_mut(), device, queue)
+            let (device, queue) = (&self.device, &self.queue);
+            self.strip.push(studio, Some(point), &mut |moment| {
+                if moment.game_3d().is_some() && self.renderer_3d.is_none() {
+                    let [width, height] = GAME_FRAME_SIZE;
+                    self.renderer_3d = Some(StudioRenderer3d::new(
+                        self.instance.clone(),
+                        self.adapter.clone(),
+                        device.clone(),
+                        queue.clone(),
+                        None,
+                        width,
+                        height,
+                    ));
+                }
+                let renderer_3d = self.renderer_3d.as_mut();
+                read_game_frame(moment, &mut self.renderer, renderer_3d, device, queue)
             })
         })
     }
@@ -179,12 +267,14 @@ impl Strip {
                 "hint":"Split the checkpoints over multiple runs of this journey."
             }));
         }
-        let metadata = self
-            .request
-            .state
-            .then(|| state::snapshot(studio, self.request, at, index))
-            .transpose()?;
-        let image = render(studio).map_err(failed)?;
+        let (metadata, image) = Moment::of(studio, |moment| {
+            let metadata = self
+                .request
+                .state
+                .then(|| state::snapshot(moment, self.request, at, index))
+                .transpose()?;
+            Ok((metadata, render(moment).map_err(FrameError::wire)?))
+        })?;
         if [image.width, image.height] != GAME_FRAME_SIZE {
             return Err(failed("renderer returned an unexpected image size"));
         }

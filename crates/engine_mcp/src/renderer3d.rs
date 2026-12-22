@@ -24,6 +24,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use engine_assets::{AssetEvent, AssetServer, Handle, ImageAsset};
@@ -66,7 +67,8 @@ use engine_scene::viewport::{
     Renderer3dShading, Renderer3dState, Renderer3dTonemap,
 };
 use engine_scene::{
-    ComponentRegistry, PrefabRegistry, SceneDocument, SceneEntityId, document::Space,
+    ComponentRegistry, FrozenModels3d, Play3dRefusal, PrefabRegistry, Refused3d, SceneDocument,
+    SceneEntityId, document::Space,
 };
 use glam::{DVec3, Quat, UVec2, Vec2, Vec3};
 
@@ -209,20 +211,53 @@ struct CachedGlbScene {
     last_used_frame: u64,
 }
 
-#[derive(Clone, PartialEq)]
-struct GameMeshOwnerSig {
-    id: SceneEntityId,
-    parent: Option<SceneEntityId>,
-    mesh: Option<AuthoredMesh3d>,
-    stamp: Option<GlbStamp>,
+/// One moment of a 3D game: its world, and the models it started with ([`FrozenModels3d`]).
+#[derive(Clone, Copy)]
+pub struct GameScene3d<'a> {
+    pub world: &'a World,
+    pub models: &'a FrozenModels3d,
 }
 
-struct CachedGameBatch3d {
-    signature: Vec<GameMeshOwnerSig>,
+/// What of an entity decides which meshes the game's batch holds. Everything else about it is
+/// copied each frame.
+#[derive(Clone, PartialEq)]
+struct GameShape {
+    id: SceneEntityId,
+    parent: Option<SceneEntityId>,
+    /// The kind of mesh, and its model when it is a `.glb`.
+    mesh: Option<(AuthoredMeshSource3d, Option<String>)>,
+}
+
+/// The game's meshes, resolved in a world of their own, so drawing adds nothing to the game.
+struct GameBatch3d {
+    shapes: Vec<GameShape>,
+    models: FrozenModels3d,
     world: World,
     entities: BTreeMap<SceneEntityId, engine_core::Entity>,
-    _resolved: engine_mesh::ResolvedMeshes3d,
+    resolved: engine_mesh::ResolvedMeshes3d,
 }
+
+/// Why a frame of the game was not drawn, about the scene as a whole.
+fn frame_refused(
+    code: &'static str,
+    expected: impl Into<String>,
+    got: impl Into<String>,
+    hint: &'static str,
+) -> Refused3d {
+    let got = got.into();
+    Box::new(Play3dRefusal {
+        code,
+        path: "scene/entities".to_owned(),
+        entity: None,
+        asset: None,
+        expected: expected.into(),
+        message: format!("The 3D game frame was not drawn: {got}."),
+        got,
+        hint,
+    })
+}
+
+const RETRY_GPU: &str = "Check the GPU and its driver, then draw the frame again.";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct MaterialCacheKey {
@@ -279,7 +314,7 @@ pub struct PreviewRenderer3d {
     glb_override_cache: BTreeMap<(u64, bool), Handle<StandardMaterial3d>>,
     glb_cache: BTreeMap<String, CachedGlbScene>,
     retired_glb_scenes: Vec<GltfSceneAsset>,
-    cached_game_batch: Option<CachedGameBatch3d>,
+    game_batch: Option<GameBatch3d>,
     frame_index: u64,
     target_tex: wgpu::Texture,
     target_view: wgpu::TextureView,
@@ -359,7 +394,7 @@ impl PreviewRenderer3d {
             glb_override_cache: BTreeMap::new(),
             glb_cache: BTreeMap::new(),
             retired_glb_scenes: Vec::new(),
-            cached_game_batch: None,
+            game_batch: None,
             frame_index: 0,
             target_tex,
             target_view,
@@ -687,12 +722,7 @@ impl PreviewRenderer3d {
             .insert(DirectionalShadowSettings3d::disabled());
         let _ = self.sim_resources.remove::<SkyDomeSettings3d>();
         let _ = self.sim_resources.remove::<HeightFogSettings3d>();
-        let _ = self
-            .sim_resources
-            .remove::<engine_core::RenderOrderContract3d>();
-        let _ = self
-            .sim_resources
-            .remove::<engine_render::mesh3d::Camera3dOverride>();
+        forget_game_resources(&mut self.sim_resources);
         self.sim_resources.insert(LookSettings {
             quality: LookQuality::High,
             gl_quality_cap: LookQuality::High,
@@ -803,12 +833,7 @@ impl PreviewRenderer3d {
         self.sim_resources.insert(map_tonemap(settings.tonemap));
         let _ = self.sim_resources.remove::<SkyDomeSettings3d>();
         let _ = self.sim_resources.remove::<HeightFogSettings3d>();
-        let _ = self
-            .sim_resources
-            .remove::<engine_core::RenderOrderContract3d>();
-        let _ = self
-            .sim_resources
-            .remove::<engine_render::mesh3d::Camera3dOverride>();
+        forget_game_resources(&mut self.sim_resources);
         let _ = self.sim_resources.remove::<DirectionalShadowSettings3d>();
         let _ = self.sim_resources.remove::<LookSettings>();
 
@@ -872,21 +897,22 @@ impl PreviewRenderer3d {
         }
     }
 
-    /// Drops any cached live 3D game-world mesh resolution batch so unused `.glb` assets release
-    /// on the next `AssetServer::pump`.
-    pub fn drop_cached_game_batch(&mut self) {
-        self.cached_game_batch = None;
+    /// Lets go of the game's meshes and models once it no longer plays. Cheap when there are none.
+    pub fn end_game(&mut self) {
+        if self.game_batch.take().is_some() {
+            self.assets.pump(&mut self.sim_resources);
+        }
     }
 
-    /// Renders a live 3D game [`World`] into `self.target_tex` (`surface = "game_3d"`), resizing
-    /// the primary display target if needed. Uses the winning active visible authored [`Camera3d`]
-    /// and authored lights/meshes with zero editor floor, proxy boxes, beacon, or fallback sun.
-    pub fn render_game_world_to_display_target(
+    /// Draws the game into the display target, first giving it `requested_output_px`. The first
+    /// value says that the target was replaced, also when the frame was refused.
+    ///
+    /// The camera, lights and meshes are the map's own: no editor ground, boxes, or sun.
+    pub fn render_game_to_display(
         &mut self,
-        project_root: Option<&Path>,
-        world: &World,
+        scene: GameScene3d<'_>,
         requested_output_px: [f64; 2],
-    ) -> Result<(Renderer3dRuntimeStatus, bool), String> {
+    ) -> (bool, Result<Renderer3dRuntimeStatus, Refused3d>) {
         let [w, h] = requested_output_px;
         let resized = self.ensure_size(whole_px(w), whole_px(h));
         let external = ExternalTarget {
@@ -894,429 +920,343 @@ impl PreviewRenderer3d {
             size: UVec2::new(self.target_size[0], self.target_size[1]),
             format: Self::TARGET_FORMAT,
         };
-        let status =
-            self.render_game_world_into_target(project_root, world, &external, None, "game_3d")?;
-        Ok((status, resized))
+        (resized, self.render_game(scene, &external, None))
     }
 
-    /// Renders a live 3D game [`World`] into a dedicated offscreen `[width, height]` texture
-    /// (`640×360` for `game_frame`, `--screenshot-game-frame`, and `debug_session` `capture`),
-    /// reading back straight RGBA8 pixels without disturbing Studio's live `egui` target.
-    pub fn capture_game_world_rgba8(
+    /// Draws one frame of the game at `size` pixels and reads it back, leaving the display
+    /// target as it was. `aim_at` turns the game's camera, where it stands, toward an entity.
+    ///
+    /// # Errors
+    /// Why the game cannot be drawn.
+    pub fn capture_game_rgba8(
         &mut self,
-        project_root: Option<&Path>,
-        world: &World,
-        requested_size_px: [u32; 2],
-        focus_entity: Option<SceneEntityId>,
-    ) -> Result<(RgbaImage, Renderer3dRuntimeStatus), String> {
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.capture_game_world_rgba8_inner(
-                project_root,
-                world,
-                requested_size_px,
-                focus_entity,
-            )
-        }));
-        match caught {
-            Ok(result) => result,
-            Err(panic) => {
-                self.renderer.drop_frame_passes();
-                std::panic::resume_unwind(panic)
-            }
-        }
+        scene: GameScene3d<'_>,
+        size: [u32; 2],
+        aim_at: Option<SceneEntityId>,
+    ) -> Result<(RgbaImage, Renderer3dRuntimeStatus), Refused3d> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.capture_game(scene, size, aim_at)
+        }))
+        .unwrap_or_else(|panic| {
+            self.renderer.drop_frame_passes();
+            self.game_batch = None;
+            std::panic::resume_unwind(panic)
+        })
     }
 
-    fn capture_game_world_rgba8_inner(
+    /// [`Self::capture_game_rgba8`] of a game that is not the one on display, whose meshes stay
+    /// loaded. Nothing of this one does.
+    ///
+    /// # Errors
+    /// Why the game cannot be drawn.
+    pub fn capture_other_game_rgba8(
         &mut self,
-        project_root: Option<&Path>,
-        world: &World,
-        requested_size_px: [u32; 2],
-        focus_entity: Option<SceneEntityId>,
-    ) -> Result<(RgbaImage, Renderer3dRuntimeStatus), String> {
-        let [w, h] = requested_size_px;
-        if w == 0 || h == 0 {
-            return Err(format!(
-                "Requested 3D game capture size {w}x{h} must be non-zero."
+        scene: GameScene3d<'_>,
+        size: [u32; 2],
+    ) -> Result<(RgbaImage, Renderer3dRuntimeStatus), Refused3d> {
+        let shown = self.game_batch.take();
+        let drawn = self.capture_game_rgba8(scene, size, None);
+        self.end_game();
+        self.game_batch = shown;
+        drawn
+    }
+
+    fn capture_game(
+        &mut self,
+        scene: GameScene3d<'_>,
+        size: [u32; 2],
+        aim_at: Option<SceneEntityId>,
+    ) -> Result<(RgbaImage, Renderer3dRuntimeStatus), Refused3d> {
+        let [w, h] = size;
+        let limit = self.max_texture_dimension_2d;
+        if !(1..=limit).contains(&w) || !(1..=limit).contains(&h) {
+            return Err(frame_refused(
+                "capture_3d_size_exceeds_device",
+                format!("1 to {limit} pixels a side"),
+                format!("{w}x{h}"),
+                "Ask for a smaller frame, or use a GPU with a higher texture limit.",
             ));
         }
-        if w > self.max_texture_dimension_2d || h > self.max_texture_dimension_2d {
-            return Err(format!(
-                "Game frame {w}x{h} exceeds the GPU's {}px limit.",
-                self.max_texture_dimension_2d
-            ));
-        }
-        let needs_shrink = requested_size_px != self.target_size;
-        let capture_tex = create_target_texture(
+        let texture = create_target_texture(
             &self.renderer.gpu().device,
             w,
             h,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         );
-        let capture_view = capture_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let external = ExternalTarget {
-            view: capture_view,
+            view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
             size: UVec2::new(w, h),
             format: Self::TARGET_FORMAT,
         };
-        let status_res = self.render_game_world_into_target(
-            project_root,
-            world,
-            &external,
-            focus_entity,
-            "game_3d",
-        );
-        let status = match status_res {
-            Ok(s) => s,
-            Err(err) => {
-                drop(external);
-                drop(capture_tex);
-                if needs_shrink {
-                    self.release_transient_capture_targets();
-                }
-                return Err(err);
-            }
-        };
-        let rgba8_res = read_texture_rgba8(self.renderer.gpu(), &capture_tex);
+        let drawn = self
+            .render_game(scene, &external, aim_at)
+            .and_then(|status| {
+                read_texture_rgba8(self.renderer.gpu(), &texture)
+                    .map_err(|err| err.to_string())
+                    .and_then(|pixels| RgbaImage::from_raw(w, h, pixels))
+                    .map(|image| (image, status))
+                    .map_err(|err| {
+                        frame_refused("capture_3d_failed", "readable GPU pixels", err, RETRY_GPU)
+                    })
+            });
         drop(external);
-        drop(capture_tex);
-        if needs_shrink {
+        drop(texture);
+        if size != self.target_size {
             self.release_transient_capture_targets();
         }
-        let rgba8 = rgba8_res.map_err(|e| format!("Could not read back 3D game pixels: {e}"))?;
-        let image = RgbaImage::from_raw(w, h, rgba8)?;
-        Ok((image, status))
+        drawn
     }
 
-    /// Captures an offscreen PNG + SHA-256 of a live 3D game [`World`] (used by MCP `debug_session` `capture`).
-    pub fn capture_game_world_png(
+    /// [`Self::capture_game_rgba8`] as a PNG with its SHA-256.
+    ///
+    /// # Errors
+    /// Why the game cannot be drawn.
+    pub fn capture_game_png(
         &mut self,
-        project_root: Option<&Path>,
-        world: &World,
-        requested_size_px: [u32; 2],
-        focus_entity: Option<SceneEntityId>,
-    ) -> Result<Capture3dRaw, String> {
-        let [w, h] = requested_size_px;
-        let (img, status) =
-            self.capture_game_world_rgba8(project_root, world, requested_size_px, focus_entity)?;
-        let png = crop_and_encode_png(&img.rgba8, [w, h], [0, 0, w, h])?;
-        let sha256 = sha256_hex(&png);
+        scene: GameScene3d<'_>,
+        size: [u32; 2],
+        aim_at: Option<SceneEntityId>,
+    ) -> Result<Capture3dRaw, Refused3d> {
+        let [w, h] = size;
+        let (image, status) = self.capture_game_rgba8(scene, size, aim_at)?;
+        let crop = [0, 0, w, h];
+        let png = crop_and_encode_png(&image.rgba8, size, crop)
+            .map_err(|err| frame_refused("capture_3d_failed", "a PNG image", err, RETRY_GPU))?;
         Ok(Capture3dRaw {
+            sha256: sha256_hex(&png),
             png,
-            sha256,
-            size: [w, h],
-            crop: [0, 0, w, h],
+            size,
+            crop,
             backend: self.backend_name.to_owned(),
             adapter: self.adapter_name.clone(),
             status,
         })
     }
 
-    fn sync_game_batch(
-        &mut self,
-        project_root: Option<&Path>,
-        source: &World,
-    ) -> Result<(), String> {
-        let mut records = Vec::new();
-        for (entity, id) in source
+    /// Brings the batch up to `scene`. Its models are decoded only when an entity, its parent or
+    /// its model changed since the frame before.
+    fn sync_game_batch(&mut self, scene: GameScene3d<'_>) -> Result<(), Refused3d> {
+        let source = scene.world;
+        let mut owners: Vec<(SceneEntityId, engine_core::Entity)> = source
             .query::<(engine_core::Entity, &SceneEntityId)>()
             .iter()
-        {
-            records.push((*id, entity));
-        }
-        records.sort_unstable_by_key(|(id, _)| *id);
-
-        let mut signature = Vec::with_capacity(records.len());
-        for &(id, entity) in &records {
-            let parent = source
-                .get::<&engine_ecs::Parent>(entity)
-                .ok()
-                .and_then(|p| source.get::<&SceneEntityId>(p.0).ok().map(|r| *r));
-            let mesh = source
-                .get::<&AuthoredMesh3d>(entity)
-                .ok()
-                .map(|m| (*m).clone());
-            let stamp = if let Some(m) = &mesh
-                && m.source == AuthoredMeshSource3d::Glb
-            {
-                let root = project_root.ok_or_else(|| {
-                    format!(
-                        "missing_project_root at entities[{}].glb: a project root is required to load `{}`.",
-                        id.0, m.glb
-                    )
-                })?;
-                let full_path = confined_join(root, &m.glb).map_err(|reason| {
-                    format!(
-                        "path_outside_project at entities[{}].glb: Project files stay inside the project: {reason}.",
-                        id.0
-                    )
-                })?;
-                let meta = fs::symlink_metadata(&full_path).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        format!(
-                            "glb_not_found at entities[{}].glb: No `.glb` file exists at `{}`.",
-                            id.0, m.glb
-                        )
-                    } else {
-                        format!("glb_unreadable at entities[{}].glb: {e}", id.0)
-                    }
-                })?;
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(format!(
-                        "glb_not_regular_file at entities[{}].glb: `{}` is not a regular file.",
-                        id.0, m.glb
-                    ));
-                }
-                Some(GlbStamp::from_meta(full_path, &meta))
-            } else {
-                None
-            };
-            signature.push(GameMeshOwnerSig {
+            .map(|(entity, id)| (*id, entity))
+            .collect();
+        owners.sort_unstable_by_key(|(id, _)| *id);
+        let meshes: Vec<_> = owners
+            .iter()
+            .filter_map(|&(id, entity)| {
+                let mesh = source.get::<&AuthoredMesh3d>(entity).ok()?;
+                Some((id, entity, (*mesh).clone()))
+            })
+            .collect();
+        let mut drawn = meshes.iter().peekable();
+        let shapes: Vec<_> = owners
+            .iter()
+            .map(|&(id, entity)| GameShape {
                 id,
-                parent,
-                mesh,
-                stamp,
-            });
+                parent: source
+                    .get::<&engine_ecs::Parent>(entity)
+                    .ok()
+                    .and_then(|p| source.get::<&SceneEntityId>(p.0).ok().map(|id| *id)),
+                mesh: drawn
+                    .next_if(|(owner, _, _)| *owner == id)
+                    .map(|(_, _, m)| {
+                        let glb = m.source == AuthoredMeshSource3d::Glb;
+                        (m.source, glb.then(|| m.glb.clone()))
+                    }),
+            })
+            .collect();
+        let current = self.game_batch.as_ref().is_some_and(|batch| {
+            batch.shapes == shapes
+                && (Arc::ptr_eq(&batch.models, scene.models) || batch.models == *scene.models)
+        });
+        if !current {
+            self.game_batch = None;
+            let batch = self.resolve_game_batch(scene, &owners, &meshes, shapes);
+            // The batch before it, or half of a refused one, frees its assets now.
+            self.assets.pump(&mut self.sim_resources);
+            self.game_batch = Some(batch?);
         }
-
-        let reuse = self
-            .cached_game_batch
-            .as_ref()
-            .is_some_and(|b| b.signature == signature);
-
-        if !reuse {
-            self.cached_game_batch = None;
-            let mut batch_world = World::new();
-            let mut entity_map = BTreeMap::new();
-            for &(id, src_entity) in &records {
-                let tf = source
-                    .get::<&Transform>(src_entity)
-                    .ok()
-                    .map_or(Transform::IDENTITY, |r| *r);
-                let prev = source
-                    .get::<&engine_core::PreviousTransform>(src_entity)
-                    .ok()
-                    .map_or(engine_core::PreviousTransform(tf), |r| *r);
-                let dst = batch_world.spawn((
-                    id,
-                    engine_core::RenderOrderKey3d::root(id.0),
-                    tf,
-                    prev,
-                    engine_core::GlobalTransform::from(tf),
-                ));
-                if let Ok(vis) = source.get::<&engine_core::Visibility>(src_entity) {
-                    let _ = batch_world.insert_one(dst, *vis);
-                }
-                if let Ok(cam) = source.get::<&Camera3d>(src_entity) {
-                    let _ = batch_world.insert_one(dst, (*cam).clone());
-                }
-                if let Ok(light) = source.get::<&Light3d>(src_entity) {
-                    let _ = batch_world.insert_one(dst, *light);
-                }
-                entity_map.insert(id, dst);
+        let Some(batch) = self.game_batch.as_mut() else {
+            return Ok(());
+        };
+        for &(id, entity) in &owners {
+            copy_owner(source, entity, &mut batch.world, batch.entities[&id]);
+        }
+        let looks: BTreeMap<u64, _> = meshes.iter().map(|(id, _, m)| (id.0, m)).collect();
+        for draw in batch.resolved.draws() {
+            if let Some(look) = looks.get(&draw.key.scene_entity)
+                && let Ok(mut mesh) = batch.world.get::<&mut engine_mesh::Mesh3d>(draw.entity)
+            {
+                mesh.tint = look.tint_color().unwrap_or(mesh.tint);
+                mesh.cast_shadows = look.cast_shadows;
+                mesh.receive_shadows = look.receive_shadows;
             }
-            for sig in &signature {
-                if let Some(pid) = sig.parent {
-                    let parent_dst = *entity_map.get(&pid).ok_or_else(|| {
-                        format!(
-                            "hierarchy_parent_missing at entities[{}].parent: missing parent {}",
-                            sig.id.0, pid.0
-                        )
-                    })?;
-                    let child_dst = entity_map[&sig.id];
-                    let _ = batch_world.insert_one(child_dst, engine_ecs::Parent(parent_dst));
-                }
-            }
-            engine_ecs::propagate_hierarchy_3d(
-                &mut batch_world,
-                engine_mesh::MAX_HIERARCHY_DEPTH_3D,
+        }
+        engine_scene::propagate_scene_3d(&mut batch.world).map_err(|err| {
+            frame_refused(
+                "invalid_render_transform",
+                "a finite place for every entity",
+                err.to_string(),
+                "Correct the entity's transform or its parents.",
             )
-            .map_err(|e| e.to_string())?;
+        })
+    }
 
-            let mut glb_bytes_by_path: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-            for sig in &signature {
-                if let Some(m) = &sig.mesh
-                    && m.source == AuthoredMeshSource3d::Glb
-                    && !glb_bytes_by_path.contains_key(&m.glb)
-                {
-                    let root = project_root.expect("checked above");
-                    let bytes = read_confined_project_glb_bytes(root, &m.glb).map_err(|f| {
-                        format!(
-                            "{} at entities[{}].glb ({}): {} {}",
-                            f.code, sig.id.0, f.path, f.message, f.hint
-                        )
-                    })?;
-                    glb_bytes_by_path.insert(m.glb.clone(), bytes);
-                }
+    fn resolve_game_batch(
+        &mut self,
+        scene: GameScene3d<'_>,
+        owners: &[(SceneEntityId, engine_core::Entity)],
+        meshes: &[(SceneEntityId, engine_core::Entity, AuthoredMesh3d)],
+        shapes: Vec<GameShape>,
+    ) -> Result<GameBatch3d, Refused3d> {
+        let mut world = World::new();
+        let mut entities = BTreeMap::new();
+        for &(id, entity) in owners {
+            let owner = world.spawn((
+                id,
+                engine_core::RenderOrderKey3d::root(id.0),
+                engine_core::GlobalTransform::default(),
+            ));
+            copy_owner(scene.world, entity, &mut world, owner);
+            entities.insert(id, owner);
+        }
+        for shape in &shapes {
+            if let Some(&parent) = shape.parent.and_then(|id| entities.get(&id)) {
+                let _ = world.insert_one(entities[&shape.id], engine_ecs::Parent(parent));
             }
+        }
+        let meshes: Vec<_> = meshes
+            .iter()
+            .map(|(id, _, mesh)| (*id, entities[id], mesh.clone()))
+            .collect();
+        let requests = engine_scene::mesh_requests_3d(&meshes, scene.models)?;
+        let resolved = engine_mesh::resolve_meshes_3d(&mut world, &mut self.assets, &requests)
+            .map_err(|err| Play3dRefusal::resolved(&err, &requests))?;
+        for draw in resolved.draws() {
+            self.check_texture_sizes(&world, draw, &requests)?;
+        }
+        Ok(GameBatch3d {
+            shapes,
+            models: Arc::clone(scene.models),
+            world,
+            entities,
+            resolved,
+        })
+    }
 
-            let mut requests = Vec::new();
-            for sig in &signature {
-                let Some(m) = &sig.mesh else {
-                    continue;
-                };
-                let tint = m
-                    .tint_color()
-                    .map_err(|e| format!("invalid_mesh3d at entities[{}].tint: {e}", sig.id.0))?;
-                let mesh_source = match m.source {
-                    AuthoredMeshSource3d::Box => engine_mesh::MeshSource3d::Box,
-                    AuthoredMeshSource3d::Plane => engine_mesh::MeshSource3d::Plane,
-                    AuthoredMeshSource3d::Sphere => engine_mesh::MeshSource3d::Sphere,
-                    AuthoredMeshSource3d::Glb => engine_mesh::MeshSource3d::Glb {
-                        path: m.glb.as_str(),
-                        bytes: glb_bytes_by_path[m.glb.as_str()].as_slice(),
-                    },
-                };
-                requests.push(engine_mesh::MeshRequest3d {
-                    scene_entity: sig.id.0,
-                    owner: entity_map[&sig.id],
-                    source: mesh_source,
-                    tint,
-                    cast_shadows: m.cast_shadows,
-                    receive_shadows: m.receive_shadows,
-                });
+    /// Names a texture this GPU cannot hold, which would otherwise only be missing.
+    fn check_texture_sizes(
+        &self,
+        world: &World,
+        draw: &engine_mesh::ResolvedDraw3d,
+        requests: &[engine_mesh::MeshRequest3d<'_>],
+    ) -> Result<(), Refused3d> {
+        let (_, material) = draw
+            .handles(world)
+            .map_err(|err| Play3dRefusal::resolved(&err, requests))?;
+        let limit = self.max_texture_dimension_2d;
+        let Some(material) = self.assets.get(&material) else {
+            return Ok(());
+        };
+        for image in material.texture_handles().into_iter().flatten() {
+            let Some(image) = self.assets.get(image) else {
+                continue;
+            };
+            if image.width.max(image.height) > limit {
+                let id = draw.key.scene_entity;
+                let asset = requests
+                    .iter()
+                    .find(|r| r.scene_entity == id)
+                    .and_then(|r| match r.source {
+                        engine_mesh::MeshSource3d::Glb { path, .. } => Some(path.to_owned()),
+                        _ => None,
+                    });
+                return Err(Box::new(Play3dRefusal {
+                    code: "texture_exceeds_device_limit",
+                    path: format!("scene/entities/{id}/components/engine.mesh3d/glb"),
+                    entity: Some(SceneEntityId(id)),
+                    asset,
+                    expected: format!("textures of at most {limit} pixels a side on this GPU"),
+                    got: format!("{}x{}", image.width, image.height),
+                    message: "A texture of this model is larger than this GPU allows.".to_owned(),
+                    hint: "Shrink the texture and export the `.glb` again.",
+                }));
             }
-
-            let resolved =
-                engine_mesh::resolve_meshes_3d(&mut batch_world, &mut self.assets, &requests)
-                    .map_err(|e| e.to_string())?;
-            self.cached_game_batch = Some(CachedGameBatch3d {
-                signature,
-                world: batch_world,
-                entities: entity_map,
-                _resolved: resolved,
-            });
-        } else if let Some(batch) = self.cached_game_batch.as_mut() {
-            for &(id, src_entity) in &records {
-                let dst = batch.entities[&id];
-                let tf = source
-                    .get::<&Transform>(src_entity)
-                    .ok()
-                    .map_or(Transform::IDENTITY, |r| *r);
-                let prev = source
-                    .get::<&engine_core::PreviousTransform>(src_entity)
-                    .ok()
-                    .map_or(engine_core::PreviousTransform(tf), |r| *r);
-                if let Ok(mut dst_tf) = batch.world.get::<&mut Transform>(dst) {
-                    *dst_tf = tf;
-                }
-                if let Ok(mut dst_prev) =
-                    batch.world.get::<&mut engine_core::PreviousTransform>(dst)
-                {
-                    *dst_prev = prev;
-                }
-                match source.get::<&engine_core::Visibility>(src_entity) {
-                    Ok(vis) => {
-                        let _ = batch.world.insert_one(dst, *vis);
-                    }
-                    Err(_) => {
-                        let _ = batch.world.remove_one::<engine_core::Visibility>(dst);
-                    }
-                }
-                match source.get::<&Camera3d>(src_entity) {
-                    Ok(cam) => {
-                        let _ = batch.world.insert_one(dst, (*cam).clone());
-                    }
-                    Err(_) => {
-                        let _ = batch.world.remove_one::<Camera3d>(dst);
-                    }
-                }
-                match source.get::<&Light3d>(src_entity) {
-                    Ok(light) => {
-                        let _ = batch.world.insert_one(dst, *light);
-                    }
-                    Err(_) => {
-                        let _ = batch.world.remove_one::<Light3d>(dst);
-                    }
-                }
-            }
-            engine_ecs::propagate_hierarchy_3d(
-                &mut batch.world,
-                engine_mesh::MAX_HIERARCHY_DEPTH_3D,
-            )
-            .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
 
-    fn render_game_world_into_target(
+    fn render_game(
         &mut self,
-        project_root: Option<&Path>,
-        source: &World,
+        scene: GameScene3d<'_>,
         external: &ExternalTarget,
-        focus_entity: Option<SceneEntityId>,
-        surface_label: &'static str,
-    ) -> Result<Renderer3dRuntimeStatus, String> {
+        aim_at: Option<SceneEntityId>,
+    ) -> Result<Renderer3dRuntimeStatus, Refused3d> {
         self.begin_frame();
-        self.sync_game_batch(project_root, source)?;
-        let batch = self
-            .cached_game_batch
-            .as_ref()
-            .expect("sync_game_batch populates cached_game_batch");
+        self.sync_game_batch(scene)?;
+        let Some(batch) = self.game_batch.as_ref() else {
+            return Err(frame_refused(
+                "render_3d_failed",
+                "a scene",
+                "none",
+                RETRY_GPU,
+            ));
+        };
+        let camera = engine_scene::select_active_camera_3d(&batch.world)
+            .ok_or_else(|| Box::new(Play3dRefusal::no_active_camera()))?;
+        let aimed = aim_at
+            .filter(|&id| id != camera.id)
+            .map(|id| {
+                let entity = batch.entities.get(&id).ok_or_else(|| {
+                    frame_refused(
+                        "unknown_entity",
+                        "an entity of the running game",
+                        id.0.to_string(),
+                        "Read the entity IDs with debug_session inspect.",
+                    )
+                })?;
+                Ok::<_, Refused3d>(
+                    batch
+                        .world
+                        .get::<&engine_core::GlobalTransform>(*entity)
+                        .map_or(Vec3::ZERO, |g| g.0.w_axis.truncate()),
+                )
+            })
+            .transpose()?
+            .and_then(|target| aim(camera.world_transform.position, target));
 
-        let active_cam = engine_scene::select_active_camera_3d(&batch.world).ok_or_else(|| {
-            "no_active_camera: 3D game rendering requires at least one active, visible engine.camera3d entity.".to_owned()
-        })?;
-        let (win_id, win_cam, win_tf) =
-            (active_cam.id, active_cam.camera, active_cam.world_transform);
-
-        let clear = match win_cam.sky_mode {
-            SkyMode3d::SolidColor(c) => c,
+        let clear = match camera.camera.sky_mode {
+            SkyMode3d::SolidColor(color) => color,
             SkyMode3d::Transparent => Color::TRANSPARENT,
             SkyMode3d::ProceduralAtmosphere => Color::BLACK,
         };
-        let vp = viewport_config_for_target(external.size, clear);
-        self.sim_resources.insert(vp);
-
-        let authored_res = engine_scene::authored_3d_render_resources(&win_cam);
+        self.sim_resources
+            .insert(viewport_config_for_target(external.size, clear));
         engine_render::mesh3d::apply_authored_render_resources_3d(
             &mut self.sim_resources,
-            &authored_res,
+            &engine_scene::authored_3d_render_resources(&camera.camera),
         );
-        if let Some(vp_mut) = self.sim_resources.get_mut::<ViewportConfig>() {
-            vp_mut.clear_color = clear;
+        if let Some(viewport) = self.sim_resources.get_mut::<ViewportConfig>() {
+            viewport.clear_color = clear;
         }
         let _ = self
             .sim_resources
             .remove::<engine_render::mesh3d::Camera3dOverride>();
-        if let Some(target_id) = focus_entity
-            && target_id != win_id
-        {
-            let target_dst = *batch.entities.get(&target_id).ok_or_else(|| {
-                format!(
-                    "unknown_entity: entity {} is not in the 3D world",
-                    target_id.0
-                )
-            })?;
-            let target_pos = batch
-                .world
-                .get::<&engine_core::GlobalTransform>(target_dst)
-                .map_or(Vec3::ZERO, |g| g.0.w_axis.truncate());
-            let delta = target_pos - win_tf.position;
-            if delta.is_finite() && delta.length_squared() > 1e-6 {
-                let up = if delta.normalize().dot(Vec3::Y).abs() > 0.999 {
-                    Vec3::Z
-                } else {
-                    Vec3::Y
-                };
-                let back = (-delta).normalize();
-                let right = up.cross(back).normalize();
-                let true_up = back.cross(right);
-                let look_rot =
-                    glam::Quat::from_mat3(&glam::Mat3::from_cols(right, true_up, back)).normalize();
-                let look_tf = Transform {
-                    position: win_tf.position,
-                    rotation: look_rot,
-                    scale: Vec3::ONE,
-                };
-                self.sim_resources
-                    .insert(engine_render::mesh3d::Camera3dOverride {
-                        camera: win_cam.clone(),
-                        transform: look_tf,
-                    });
-            }
+        if let Some(rotation) = aimed {
+            self.sim_resources
+                .insert(engine_render::mesh3d::Camera3dOverride {
+                    camera: camera.camera.clone(),
+                    transform: Transform {
+                        position: camera.world_transform.position,
+                        rotation,
+                        scale: Vec3::ONE,
+                    },
+                });
         }
 
-        let frame_stats = {
+        let frame = {
             let guard = LentAssetServerGuard::lend(&mut self.assets, &mut self.sim_resources);
             extract_look(&batch.world, guard.sim_resources, &mut self.render_world);
             extract_lighting(&batch.world, guard.sim_resources, &mut self.render_world);
@@ -1326,70 +1266,66 @@ impl PreviewRenderer3d {
             self.renderer
                 .render_to_external(&self.render_world, guard.sim_resources, external)
         };
+        forget_game_resources(&mut self.sim_resources);
 
-        let _ = self
-            .sim_resources
-            .remove::<engine_core::RenderOrderContract3d>();
-        let _ = self
-            .sim_resources
-            .remove::<engine_render::mesh3d::Camera3dOverride>();
-
-        let mesh_stats = self.renderer.mesh3d_stats();
-        if let Some(err) = frame_stats.native_target_error {
-            return Err(format!("{}: {}", err.code, err));
+        let mesh = self.renderer.mesh3d_stats();
+        if let Some(err) = frame.native_target_error {
+            return Err(frame_refused(
+                err.code,
+                "a 3D target this GPU can hold",
+                err.to_string(),
+                "Lower the camera's render scale or make the window smaller.",
+            ));
         }
-        if let Some(err) = mesh_stats.input_error {
-            return Err(format!("{}: {}", err.code, err));
+        // An unplannable shadow still leaves a true picture without it.
+        if let Some(code) = mesh
+            .proof_error_code()
+            .filter(|&code| code != "shadow_unplannable")
+        {
+            return Err(refused_frame(code, &mesh, &batch.shapes));
         }
-        if let Some(err) = mesh_stats.limit_error {
-            return Err(format!("mesh3d_limit_exceeded: {err}"));
+        if !frame.rendered || !mesh.active {
+            return Err(frame_refused(
+                "render_3d_failed",
+                "a drawn 3D frame",
+                "the GPU drew nothing",
+                RETRY_GPU,
+            ));
         }
-        if mesh_stats.render_order_rejected > 0 || !frame_stats.rendered || !mesh_stats.active {
-            return Err(
-                "render_3d_failed: 3D game frame did not produce an active rendered pass.".into(),
-            );
-        }
-
         let msaa4 = self.renderer.msaa4_support();
-        let (is_native, scale_f32, requested_msaa) = match win_cam.resolution {
-            RenderResolution3d::PixelArtSceneTarget => (false, 1.0, 1),
+        let (requested_scale, requested_msaa_samples) = match camera.camera.resolution {
+            RenderResolution3d::PixelArtSceneTarget => (1.0, 1),
             RenderResolution3d::Native {
                 scale_factor,
                 msaa_samples,
-            } => (true, scale_factor, msaa_samples),
-        };
-        let fog_density = if mesh_stats.active_fog_density.is_finite() {
-            mesh_stats.active_fog_density
-        } else {
-            0.0
+            } => (scale_factor, msaa_samples),
         };
         Ok(Renderer3dRuntimeStatus {
-            active: frame_stats.rendered,
-            surface: Some(surface_label),
+            active: true,
+            surface: Some("game_3d"),
             backend: Some(self.backend_name),
             output_size_px: [external.size.x, external.size.y],
-            logical_size_px: [frame_stats.logical_size.x, frame_stats.logical_size.y],
-            native_size_px: [mesh_stats.native_size.x, mesh_stats.native_size.y],
-            native_resampled: mesh_stats.native_resampled,
-            requested_scale: if is_native { scale_f32 } else { 1.0 },
-            requested_msaa_samples: if is_native { requested_msaa } else { 1 },
-            effective_msaa_samples: mesh_stats.msaa_samples,
+            logical_size_px: [frame.logical_size.x, frame.logical_size.y],
+            native_size_px: [mesh.native_size.x, mesh.native_size.y],
+            native_resampled: mesh.native_resampled,
+            requested_scale,
+            requested_msaa_samples,
+            effective_msaa_samples: mesh.msaa_samples,
             msaa4_color_resolve: msaa4.color_resolve,
             msaa4_depth: msaa4.depth,
-            msaa_fallback: mesh_stats.msaa_fallback,
+            msaa_fallback: mesh.msaa_fallback,
             native_target_error: None,
             max_texture_dimension_2d: self.max_texture_dimension_2d,
-            drawn_submeshes: mesh_stats.drawn_submeshes,
-            culled_submeshes: mesh_stats.culled_submeshes,
-            draw_calls: frame_stats.draw_calls.saturating_add(mesh_stats.draw_calls),
-            shadow_passes: mesh_stats.shadow_passes,
-            shadow_atlas_bytes: mesh_stats.shadow_atlas_bytes,
-            sky_drawn: mesh_stats.sky_drawn,
-            active_fog_density: fog_density,
-            bloom_active: false,
-            bloom_levels: 0,
-            grade_active: false,
-            vignette_active: false,
+            drawn_submeshes: mesh.drawn_submeshes,
+            culled_submeshes: mesh.culled_submeshes,
+            draw_calls: frame.draw_calls.saturating_add(mesh.draw_calls),
+            shadow_passes: mesh.shadow_passes,
+            shadow_atlas_bytes: mesh.shadow_atlas_bytes,
+            sky_drawn: mesh.sky_drawn,
+            active_fog_density: Some(mesh.active_fog_density)
+                .filter(|density| density.is_finite())
+                .unwrap_or(0.0),
+            ..Renderer3dRuntimeStatus::default()
         })
     }
 
@@ -1401,12 +1337,7 @@ impl PreviewRenderer3d {
         surface_label: &'static str,
     ) -> Renderer3dRuntimeStatus {
         self.begin_frame();
-        let _ = self
-            .sim_resources
-            .remove::<engine_core::RenderOrderContract3d>();
-        let _ = self
-            .sim_resources
-            .remove::<engine_render::mesh3d::Camera3dOverride>();
+        forget_game_resources(&mut self.sim_resources);
         let settings = inputs.settings;
         let clear = Color::from_rgba8(
             inputs.clear_rgba8[0],
@@ -2102,12 +2033,115 @@ impl PreviewRenderer3d {
     }
 }
 
-/// Reads confined, regular-file `.glb` bytes up to [`MAX_GLB_FILE_BYTES`] without following
-/// symlinks or allowing identity swaps, returning [`GlbInspectFailure`] on any violation.
-pub fn read_confined_project_glb_bytes(
+/// Takes a game frame's own resources out of the set the editor's frames share, so that the next
+/// of those is not drawn by the game's rules.
+fn forget_game_resources(resources: &mut Resources) {
+    let _ = resources.remove::<engine_core::RenderOrderContract3d>();
+    let _ = resources.remove::<engine_render::mesh3d::Camera3dOverride>();
+}
+
+/// Copies what an entity of the game may change from one frame to the next.
+fn copy_owner(
+    source: &World,
+    from: engine_core::Entity,
+    batch: &mut World,
+    to: engine_core::Entity,
+) {
+    fn one<T: Clone + Send + Sync + 'static>(
+        source: &World,
+        from: engine_core::Entity,
+        batch: &mut World,
+        to: engine_core::Entity,
+    ) {
+        let value = source.get::<&T>(from).ok().map(|value| (*value).clone());
+        match value {
+            Some(value) => drop(batch.insert_one(to, value)),
+            None => drop(batch.remove_one::<T>(to)),
+        }
+    }
+    let place = source
+        .get::<&Transform>(from)
+        .map_or(Transform::IDENTITY, |t| *t);
+    let previous = source
+        .get::<&engine_core::PreviousTransform>(from)
+        .map_or(engine_core::PreviousTransform(place), |t| *t);
+    let _ = batch.insert(to, (place, previous));
+    one::<engine_core::Visibility>(source, from, batch, to);
+    one::<Camera3d>(source, from, batch, to);
+    one::<Light3d>(source, from, batch, to);
+}
+
+/// The rotation that looks from `eye` at `target`, unless they are in one place.
+fn aim(eye: Vec3, target: Vec3) -> Option<Quat> {
+    let back = (eye - target).try_normalize()?;
+    let up = if back.y.abs() > 0.999 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    let right = up.cross(back).normalize();
+    let axes = glam::Mat3::from_cols(right, back.cross(right), back);
+    Some(Quat::from_mat3(&axes).normalize())
+}
+
+/// The renderer's own refusal `code` of a frame, naming the entity it is about when it knows.
+fn refused_frame(
+    code: &'static str,
+    mesh: &engine_render::mesh3d::Mesh3dFrameStats,
+    shapes: &[GameShape],
+) -> Refused3d {
+    if let Some(err) = mesh.input_error.filter(|err| err.code == code) {
+        let id = SceneEntityId(err.key.scene_entity);
+        return Box::new(Play3dRefusal {
+            code,
+            path: format!("scene/entities/{}/components/engine.mesh3d", id.0),
+            entity: Some(id),
+            asset: shapes
+                .iter()
+                .find(|shape| shape.id == id)
+                .and_then(|shape| shape.mesh.as_ref()?.1.clone()),
+            expected: err.expected.to_owned(),
+            got: "an input this GPU could not use".to_owned(),
+            message: "The 3D game frame was not drawn: one of its meshes is not ready.".to_owned(),
+            hint: err.fix,
+        });
+    }
+    let report = &mesh.report;
+    let (expected, got, hint) = match code {
+        "no_active_camera" => return Box::new(Play3dRefusal::no_active_camera()),
+        "mesh3d_limit_exceeded" => (
+            "a scene within the renderer's limits",
+            mesh.limit_error
+                .map_or_else(String::new, |err| err.to_string()),
+            "Draw fewer or simpler meshes at once.",
+        ),
+        "invalid_render_transform" => (
+            "meshes, lights and cameras with a finite place and no zero scale",
+            format!("{} that have not", report.invalid_transforms),
+            "Give each entity, and each node of its model, a scale other than zero.",
+        ),
+        "invalid_render_light" => (
+            "lights with finite, usable values",
+            format!("{} that have not", report.invalid_lights),
+            "Correct the values of engine.light3d.",
+        ),
+        _ => (
+            "one stable place in the draw order for each mesh",
+            report
+                .first_error
+                .map_or_else(|| code.to_owned(), |err| err.to_string()),
+            "Reload the map. If it happens again, report it as a bug with the map.",
+        ),
+    };
+    frame_refused(code, expected, got, hint)
+}
+
+/// Validates and inspects a confined project-relative `.glb` path before a `glb` 3D capture,
+/// returning the exact [`GlbInspectFailure`] codes used by `glb_inspect` and Studio's Inspector.
+pub fn validate_project_glb_for_capture(
     project_root: &Path,
     rel_path: &str,
-) -> Result<Vec<u8>, GlbInspectFailure> {
+) -> Result<GlbInspectionReport, GlbInspectFailure> {
     let full_path = confined_join(project_root, rel_path).map_err(|reason| GlbInspectFailure {
         code: "path_outside_project",
         message: format!("Project files stay inside the project: {reason}.").into_boxed_str(),
@@ -2235,107 +2269,6 @@ pub fn read_confined_project_glb_bytes(
         got: actual_len.to_string().into_boxed_str(),
         hint: "Wait for external writes to finish or shrink the `.glb` below 160 MiB.",
     })?;
-    Ok(bytes)
-}
-
-/// Validates an instantiated 3D [`World`] for 3D Play or `debug_session` startup without requiring
-/// a GPU device: requires an active visible [`Camera3d`], reads and validates every referenced
-/// `.glb` source against `project_root` via [`engine_mesh::validate_meshes_3d`], and returns the
-/// `path -> sha256` map for [`engine_scene::scene_content_identity_3d`].
-pub fn preflight_game_world_3d(
-    project_root: Option<&Path>,
-    world: &World,
-) -> Result<BTreeMap<String, String>, engine_scene::SceneSdkError> {
-    use engine_scene::SceneSdkError;
-
-    if engine_scene::select_active_camera_3d(world).is_none() {
-        return Err(SceneSdkError::ValidationFailed {
-            component: "engine.camera3d".into(),
-            field: "active".into(),
-            reason: "no_active_camera_3d: 3D Play requires at least one active, visible engine.camera3d entity.".into(),
-        });
-    }
-
-    let mut mesh_rows = Vec::new();
-    for (entity, id, mesh) in world
-        .query::<(engine_core::Entity, &SceneEntityId, &AuthoredMesh3d)>()
-        .iter()
-    {
-        mesh_rows.push((*id, entity, mesh.clone()));
-    }
-    mesh_rows.sort_unstable_by_key(|(id, _, _)| *id);
-
-    let mut glb_bytes_by_path: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut glb_sha256_by_path: BTreeMap<String, String> = BTreeMap::new();
-
-    for (id, _, mesh) in &mesh_rows {
-        if mesh.source == AuthoredMeshSource3d::Glb && !glb_bytes_by_path.contains_key(&mesh.glb) {
-            let root = project_root.ok_or_else(|| SceneSdkError::ValidationFailed {
-                component: "engine.mesh3d".into(),
-                field: format!("entities[{}].glb", id.0),
-                reason: format!(
-                    "missing_project_root: a project root is required to load `{}`.",
-                    mesh.glb
-                ),
-            })?;
-            let bytes = read_confined_project_glb_bytes(root, &mesh.glb).map_err(|f| {
-                SceneSdkError::ValidationFailed {
-                    component: "engine.mesh3d".into(),
-                    field: format!("entities[{}].glb", id.0),
-                    reason: format!("{}: {} {}", f.code, f.message, f.hint),
-                }
-            })?;
-            glb_sha256_by_path.insert(mesh.glb.clone(), sha256_hex(&bytes));
-            glb_bytes_by_path.insert(mesh.glb.clone(), bytes);
-        }
-    }
-
-    let mut requests = Vec::with_capacity(mesh_rows.len());
-    for (id, entity, mesh) in &mesh_rows {
-        let tint = mesh
-            .tint_color()
-            .map_err(|e| SceneSdkError::ValidationFailed {
-                component: "engine.mesh3d".into(),
-                field: format!("entities[{}].tint", id.0),
-                reason: e.to_string(),
-            })?;
-        let source = match mesh.source {
-            AuthoredMeshSource3d::Box => engine_mesh::MeshSource3d::Box,
-            AuthoredMeshSource3d::Plane => engine_mesh::MeshSource3d::Plane,
-            AuthoredMeshSource3d::Sphere => engine_mesh::MeshSource3d::Sphere,
-            AuthoredMeshSource3d::Glb => engine_mesh::MeshSource3d::Glb {
-                path: mesh.glb.as_str(),
-                bytes: glb_bytes_by_path[mesh.glb.as_str()].as_slice(),
-            },
-        };
-        requests.push(engine_mesh::MeshRequest3d {
-            scene_entity: id.0,
-            owner: *entity,
-            source,
-            tint,
-            cast_shadows: mesh.cast_shadows,
-            receive_shadows: mesh.receive_shadows,
-        });
-    }
-
-    engine_mesh::validate_meshes_3d(world, &requests).map_err(|e| {
-        SceneSdkError::ValidationFailed {
-            component: "engine.mesh3d".into(),
-            field: format!("entities[{}].glb", e.key.scene_entity),
-            reason: format!("{}: {}", e.code, e),
-        }
-    })?;
-
-    Ok(glb_sha256_by_path)
-}
-
-/// Validates and inspects a confined project-relative `.glb` path before a `glb` 3D capture,
-/// returning the exact [`GlbInspectFailure`] codes used by `glb_inspect` and Studio's Inspector.
-pub fn validate_project_glb_for_capture(
-    project_root: &Path,
-    rel_path: &str,
-) -> Result<GlbInspectionReport, GlbInspectFailure> {
-    let bytes = read_confined_project_glb_bytes(project_root, rel_path)?;
     let (_, report) = inspect_authored_glb_with_document(&bytes)?;
     Ok(report)
 }

@@ -28,7 +28,7 @@ const MAX_STEPS: u32 = 8;
 const UNITS_PER_TICK: u64 = 1_000_000_000;
 const METRES: RangeInclusive<f64> = -10_000.0..=10_000.0;
 const SCALE: RangeInclusive<f64> = 0.001..=10_000.0;
-const MOTION: &str = "engine.linear_motion3d";
+pub(crate) const MOTION: &str = "engine.linear_motion3d";
 
 /// At tick zero the world holds the resolved initial transforms.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -208,45 +208,47 @@ pub(crate) fn missing_transform_error(id: SceneEntityId) -> SceneSdkError {
     )
 }
 
-/// Bind runtime [`LinearMotion3d`] components (freezing tick-zero `origin_m` from each
-/// entity's current [`Transform`]) for every entity carrying [`crate::scene3d::AuthoredLinearMotion3d`]
-/// that does not already carry [`LinearMotion3d`].
-pub fn bind_authored_motions_3d(world: &mut World) -> Result<(), SceneSdkError> {
-    let mut pending = Vec::new();
-    for (entity, authored, scene_id, tf, existing) in world
-        .query::<(
-            engine_core::Entity,
-            &crate::scene3d::AuthoredLinearMotion3d,
-            Option<&SceneEntityId>,
-            Option<&Transform>,
-            Option<&LinearMotion3d>,
-        )>()
-        .iter()
-    {
-        if existing.is_some() {
-            continue;
+/// The motion entity `id` starts with, from its resolved `components`: frozen at its authored
+/// transform, before any rounding. `None` when it has none.
+///
+/// # Errors
+/// A motion without a transform (`missing_transform`), or one that leaves the scene's range.
+pub(crate) fn authored_motion_3d(
+    id: SceneEntityId,
+    components: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<Option<LinearMotion3d>, SceneSdkError> {
+    let Some(motion) = components.get(MOTION) else {
+        return Ok(None);
+    };
+    let authored: crate::scene3d::AuthoredLinearMotion3d = serde_json::from_value(motion.clone())?;
+    let transform = components
+        .get("engine.transform")
+        .ok_or_else(|| missing_transform_error(id))?;
+    let number = |value: Option<&serde_json::Value>| value.and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let origin = [
+        number(transform["xy"].get(0)),
+        number(transform["xy"].get(1)),
+        number(transform.get("z")),
+    ];
+    LinearMotion3d::from_authored(id, origin, authored.delta_m, authored.duration_ticks).map(Some)
+}
+
+/// Brings every global transform and inherited visibility of a 3D `world` up to date.
+///
+/// # Errors
+/// The scene entity whose place in the hierarchy cannot be worked out.
+pub fn propagate_scene_3d(world: &mut World) -> Result<(), SceneSdkError> {
+    engine_ecs::propagate_hierarchy_3d(world, engine_mesh::MAX_HIERARCHY_DEPTH_3D).map_err(|err| {
+        let place = err.key.map_or_else(
+            || format!("ecs_entity[{}]", err.entity.id()),
+            |key| format!("entities[{}]", key.scene_entity),
+        );
+        SceneSdkError::ValidationFailed {
+            component: "engine.hierarchy3d".into(),
+            field: format!("{place}.transform"),
+            reason: format!("{}: {}", err.code, err),
         }
-        let id = scene_id
-            .copied()
-            .ok_or_else(|| SceneSdkError::ValidationFailed {
-                component: MOTION.into(),
-                field: format!("entity[{}].scene_id", entity.id()),
-                reason: "missing_scene_id: attach SceneEntityId before binding linear motion."
-                    .into(),
-            })?;
-        let tf = tf.ok_or_else(|| missing_transform_error(id))?;
-        let motion = LinearMotion3d::from_authored(
-            id,
-            tf.position.as_dvec3().to_array(),
-            authored.delta_m,
-            authored.duration_ticks,
-        )?;
-        pending.push((entity, motion));
-    }
-    for (entity, motion) in pending {
-        let _ = world.insert_one(entity, motion);
-    }
-    Ok(())
+    })
 }
 
 /// Advance exactly one fixed tick. No script or wall-clock system runs here.
@@ -421,9 +423,7 @@ pub fn step_scene_3d(
                 *tf = next;
             }
         }
-        if let Err(err) =
-            engine_ecs::propagate_hierarchy_3d(world, engine_mesh::MAX_HIERARCHY_DEPTH_3D)
-        {
+        if let Err(err) = propagate_scene_3d(world) {
             for (entity, old_tf, old_prev, old_global, _) in updates {
                 if let Ok(mut tf) = world.get::<&mut Transform>(entity) {
                     *tf = old_tf;
@@ -439,11 +439,7 @@ pub fn step_scene_3d(
                     *glob = g;
                 }
             }
-            return Err(SceneSdkError::ValidationFailed {
-                component: "engine.hierarchy3d".into(),
-                field: format!("entities[{}].transform", err.entity.id()),
-                reason: format!("{}: {}", err.code, err),
-            });
+            return Err(err);
         }
     }
     clock.completed_ticks = tick;
@@ -530,8 +526,14 @@ impl ScenePacer3d {
         let steps = u32::try_from((pending / UNITS_PER_TICK).min(u64::from(MAX_STEPS)))
             .expect("at most eight steps");
         clock.after(u64::from(steps))?;
-        for _ in 0..steps {
-            step_scene_3d(world, resources, clock)?;
+        for done in 0..steps {
+            if let Err(err) = step_scene_3d(world, resources, clock) {
+                // A refused frame is not owed: only the ticks that ran are paid for.
+                self.pending = self
+                    .pending
+                    .saturating_sub(u64::from(done) * UNITS_PER_TICK);
+                return Err(err);
+            }
         }
         self.pending = pending - u64::from(steps) * UNITS_PER_TICK;
         Ok(PaceReport3d {

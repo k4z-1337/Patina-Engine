@@ -14,6 +14,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+use crate::observation::{FrameError, Moment};
 use crate::state::{
     GridProjection, SimpleTab, StudioModal, StudioState, StudioTheme, StudioTool, UiMode,
 };
@@ -1139,22 +1140,14 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                         );
                     }
                     if let Some(gf_path) = self.options.screenshot_game_frame_path.as_deref() {
-                        let write_res = read_game_frame(
+                        let write_res = save_game_frame(
                             &self.studio,
                             &mut gpu.viewport_renderer,
-                            Some(&mut gpu.studio_renderer_3d),
+                            &mut gpu.studio_renderer_3d,
                             &gpu.device,
                             &gpu.queue,
-                        )
-                        .and_then(|img| {
-                            let png = img.encode_png()?;
-                            if let Some(parent) = gf_path.parent()
-                                && !parent.as_os_str().is_empty()
-                            {
-                                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                            }
-                            std::fs::write(gf_path, png).map_err(|e| e.to_string())
-                        });
+                            gf_path,
+                        );
                         if let Err(err) = write_res {
                             self.exit_error =
                                 Some(format!("Game-frame screenshot capture failed: {err}"));
@@ -1842,9 +1835,11 @@ impl StudioState {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Option<engine_mcp::embed::PumpReport> {
-        let mut adapter =
-            |studio: &StudioState| read_game_frame(studio, renderer, None, device, queue);
-        self.pump_with_host(Some(&mut adapter))
+        let mut frame = |studio: &StudioState| {
+            read_game_frame(Moment::live(studio), renderer, None, device, queue)
+                .map_err(|err| err.to_string())
+        };
+        self.pump_with_host(Some(&mut frame))
     }
 
     /// [`Self::pump_shared_session`] with both Studio's 2D `WgpuViewportRenderer` (`game_frame`)
@@ -1868,10 +1863,10 @@ impl StudioState {
         impl crate::live_session::SharedRenderHost for StudioGpuRenderHost<'_> {
             fn render_game_frame(
                 &mut self,
-                studio: &StudioState,
-            ) -> Result<engine_debug::RgbaImage, String> {
+                moment: Moment<'_>,
+            ) -> Result<engine_debug::RgbaImage, FrameError> {
                 read_game_frame(
-                    studio,
+                    moment,
                     self.renderer,
                     Some(self.renderer_3d),
                     self.device,
@@ -1949,7 +1944,21 @@ pub fn sync_studio_renderer_3d_for_paint_jobs(
     } else {
         studio_renderer_3d.inactive_status()
     };
-    if studio.renderer_3d_runtime_status.as_ref() != Some(&next_status) {
+    if !studio.playing_3d() {
+        studio_renderer_3d.end_game();
+    }
+    let refused = studio_renderer_3d.game_refused();
+    let refusal_changed = studio.game_frame_refused_3d.as_ref() != refused;
+    if refusal_changed {
+        studio.game_frame_refused_3d = refused.cloned();
+        if let Some(refused) = refused {
+            studio.log(
+                crate::state::LogLevel::Error,
+                format!("The 3D game cannot be drawn: {refused}"),
+            );
+        }
+    }
+    if refusal_changed || studio.renderer_3d_runtime_status.as_ref() != Some(&next_status) {
         studio.renderer_3d_runtime_status = Some(next_status);
         egui_ctx.request_repaint();
         true
@@ -2084,26 +2093,50 @@ fn capture_studio_3d_for_mcp(
 /// Shared with offscreen journeys. The renderer takes a read-only Studio
 /// borrow and never advances input, simulation or the editor layout.
 pub(crate) fn read_game_frame(
-    studio: &StudioState,
+    moment: Moment<'_>,
     renderer: &mut WgpuViewportRenderer,
     renderer_3d: Option<&mut crate::renderer3d_gpu::StudioRenderer3d>,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-) -> Result<engine_debug::RgbaImage, String> {
+) -> Result<engine_debug::RgbaImage, FrameError> {
     let [width, height] = engine_mcp::embed::GAME_FRAME_SIZE;
     let limit = device.limits().max_texture_dimension_2d;
     if width.max(height) > limit {
-        return Err(format!(
+        return Err(FrameError::Host(format!(
             "Game frame {width}x{height} exceeds the GPU's {limit}px limit."
-        ));
+        )));
     }
-    if studio.doc.space().map_err(|e| e.to_string())? == engine_scene::document::Space::ThreeD {
-        let r3d = renderer_3d.ok_or_else(|| "3D game frame renderer is not attached".to_owned())?;
-        return r3d.capture_game_frame_3d(studio, width, height);
+    if let Some((game, shown)) = moment.game_3d() {
+        let renderer = renderer_3d
+            .ok_or_else(|| FrameError::Host("this host has no 3D renderer".to_owned()))?;
+        return Ok(renderer.capture_game_frame_3d(game, shown, [width, height])?);
     }
+    let studio = moment.studio;
     let texture = renderer.render_game_frame_to_texture(device, queue, studio, width, height);
     let pixels = read_wgpu_rgba(device, queue, &texture, width, height, texture.format())?;
-    engine_debug::RgbaImage::from_raw(width, height, pixels)
+    Ok(engine_debug::RgbaImage::from_raw(width, height, pixels)?)
+}
+
+/// `--screenshot-game-frame`: the frame `game_frame` reads, as a PNG file.
+fn save_game_frame(
+    studio: &StudioState,
+    renderer: &mut WgpuViewportRenderer,
+    renderer_3d: &mut crate::renderer3d_gpu::StudioRenderer3d,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let frame = crate::observation::still(studio, &mut |moment| {
+        read_game_frame(moment, renderer, Some(renderer_3d), device, queue)
+    })
+    .map_err(|refused| refused.to_string())?;
+    let png = frame.encode_png()?;
+    if let Some(folder) = path.parent()
+        && !folder.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, png).map_err(|e| e.to_string())
 }
 
 fn finish_comment_capture(
@@ -2116,12 +2149,14 @@ fn finish_comment_capture(
     if !ui.comments.capture_requested() {
         return;
     }
-    let result = read_game_frame(studio, renderer, None, device, queue).and_then(|frame| {
-        ui.comments
-            .save(studio, &frame)
-            .map(|_| ())
-            .map_err(|e| e.banner())
-    });
+    let result = read_game_frame(Moment::live(studio), renderer, None, device, queue)
+        .map_err(|err| err.to_string())
+        .and_then(|frame| {
+            ui.comments
+                .save(studio, &frame)
+                .map(|_| ())
+                .map_err(|e| e.banner())
+        });
     if let Err(e) = result {
         studio.last_error_banner = Some(e);
     }
@@ -2295,10 +2330,6 @@ pub fn offscreen_device_with_instance()
             Ok((instance, adapter, device, queue))
         },
     ))
-}
-
-pub(crate) fn offscreen_device() -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
-    offscreen_device_with_instance().map(|(_, a, d, q)| (a, d, q))
 }
 
 fn run_headless_patina_studio(
@@ -2567,20 +2598,14 @@ fn run_headless_patina_studio(
         if frame_idx == capture_frame
             && let Some(gf_path) = options.screenshot_game_frame_path.as_deref()
         {
-            let img = read_game_frame(
+            save_game_frame(
                 &studio,
                 &mut viewport_renderer,
-                Some(&mut studio_renderer_3d),
+                &mut studio_renderer_3d,
                 &device,
                 &queue,
+                gf_path,
             )?;
-            let png = img.encode_png()?;
-            if let Some(parent) = gf_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(gf_path, png).map_err(|e| e.to_string())?;
             log::info!(
                 "Saved headless Patina Studio 640x360 game-frame PNG to {}",
                 gf_path.display()

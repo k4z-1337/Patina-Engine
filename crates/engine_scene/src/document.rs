@@ -876,46 +876,13 @@ impl SceneDocument {
                                 .ok_or_else(|| SceneSdkError::UnknownComponent(comp_id.clone()))?;
                             desc.attach(world, ecs_entity, comp_json)?;
                         }
-                        let authored_motion = world
-                            .get::<&crate::scene3d::AuthoredLinearMotion3d>(ecs_entity)
-                            .ok()
-                            .map(|r| *r);
-                        if let Some(authored) = authored_motion {
-                            let tf_pos = world
-                                .get::<&engine_core::Transform>(ecs_entity)
-                                .map_err(|_| crate::clock3d::missing_transform_error(scene_id))?
-                                .position;
-                            let origin_m = resolved
-                                .get("engine.transform")
-                                .map(|val| {
-                                    let xy = val.get("xy").and_then(Value::as_array);
-                                    let x = xy
-                                        .and_then(|a| a.first())
-                                        .and_then(Value::as_f64)
-                                        .unwrap_or(0.0);
-                                    let y = xy
-                                        .and_then(|a| a.get(1))
-                                        .and_then(Value::as_f64)
-                                        .unwrap_or(0.0);
-                                    let z = val.get("z").and_then(Value::as_f64).unwrap_or(0.0);
-                                    [x, y, z]
-                                })
-                                .unwrap_or_else(|| tf_pos.as_dvec3().to_array());
-                            let motion = crate::clock3d::LinearMotion3d::from_authored(
-                                scene_id,
-                                origin_m,
-                                authored.delta_m,
-                                authored.duration_ticks,
-                            )?;
+                        if let Some(motion) =
+                            crate::clock3d::authored_motion_3d(scene_id, &resolved)?
+                        {
                             let _ = world.insert_one(ecs_entity, motion);
                         }
                     }
-                    engine_ecs::propagate_hierarchy_3d(world, engine_mesh::MAX_HIERARCHY_DEPTH_3D)
-                        .map_err(|err| SceneSdkError::ValidationFailed {
-                            component: "engine.hierarchy3d".into(),
-                            field: format!("entities[{}].transform", err.entity.id()),
-                            reason: format!("{}: {}", err.code, err),
-                        })?;
+                    crate::clock3d::propagate_scene_3d(world)?;
                 }
             }
             Ok(())

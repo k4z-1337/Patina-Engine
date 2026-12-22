@@ -634,6 +634,8 @@ pub(in crate::ui) fn view_controls(
                     {
                         s.execute_command_action(CommandAction::ToggleFocusView);
                     }
+                    // A 3D game is seen through its own camera.
+                    let width = if s.playing_3d() { 0. } else { width };
                     if width > 220.
                         && button(ui, s.theme, Glyph::Fit, "", "Fit map in view (Home)", false)
                             .clicked()

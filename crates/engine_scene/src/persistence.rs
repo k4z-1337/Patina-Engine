@@ -36,6 +36,8 @@ impl PersistentScene {
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
     ) -> Result<Self, String> {
+        // Saved games hold 2D scenes: a 3D one would come back without where its motions began.
+        doc.require_2d().map_err(|e| e.to_string())?;
         let instance = doc
             .instantiate(world, registry, prefabs)
             .map_err(|e| e.to_string())?;
@@ -49,15 +51,7 @@ impl PersistentScene {
             if let Some(delta) = delta {
                 // Instantiate *all* replacements before removing any source entities. SceneDocument
                 // rolls back its own partial work on errors (invalid component, missing plugin).
-                #[cfg(not(feature = "mesh3d"))]
                 let mut replacement = SceneDocument::new_template(&doc.name, doc.tile_size);
-                #[cfg(feature = "mesh3d")]
-                let mut replacement = match doc.space().map_err(|e| e.to_string())? {
-                    crate::document::Space::TwoD => {
-                        SceneDocument::new_template(&doc.name, doc.tile_size)
-                    }
-                    crate::document::Space::ThreeD => SceneDocument::new_3d(&doc.name),
-                };
                 for (&id, change) in &delta.entities {
                     let id = SceneEntityId(id);
                     match change {

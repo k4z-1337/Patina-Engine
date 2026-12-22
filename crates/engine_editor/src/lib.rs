@@ -45,6 +45,8 @@ mod physics_gizmos;
 #[cfg(not(target_family = "wasm"))]
 mod pin_changes;
 #[cfg(not(target_family = "wasm"))]
+mod play_3d_ui;
+#[cfg(not(target_family = "wasm"))]
 mod play_pins;
 #[cfg(not(target_family = "wasm"))]
 pub mod project_upgrade;

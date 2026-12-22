@@ -1295,6 +1295,9 @@ impl StudioState {
 
     /// One step of the toolbar's zoom: closer or farther in 3D, the next pixel scale in 2D.
     pub(crate) fn step_zoom(&mut self, delta: i32) {
+        if self.playing_3d() {
+            return;
+        }
         if self.view_3d_active() {
             let mut rig = *self.rig_3d();
             rig.dolly(if delta > 0 {

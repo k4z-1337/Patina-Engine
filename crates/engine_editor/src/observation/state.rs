@@ -1,6 +1,6 @@
 //! Match the game renderer's logical positions and projected anchors. Keep
 //! authoring diagnostics separate from the runtime errors of a Play fork.
-use super::{Checkpoint, failed};
+use super::{Checkpoint, Moment, failed};
 use crate::{
     GridProjection, StudioState,
     state::{SCRIPT_DAMAGE_REPORTS, SCRIPT_NOT_PLAYED_REPORTS, extract_xy},
@@ -9,7 +9,7 @@ use crate::{
 use engine_core::Transform;
 use engine_debug::replay::{ReplayGame, canonical_digest};
 use engine_mcp::embed::{GAME_FRAME_SIZE, GameFrameRequest};
-use engine_scene::{ProblemSeverity, SceneEntityId, starter};
+use engine_scene::{Play3dRefusal, ProblemSeverity, SceneEntityId, starter};
 use glam::{UVec2, Vec2};
 use serde_json::{Value, json};
 
@@ -172,15 +172,14 @@ fn errors(studio: &StudioState) -> Result<(Vec<Value>, u64), Value> {
 }
 
 pub(super) fn snapshot(
-    studio: &StudioState,
+    moment: Moment<'_>,
     request: GameFrameRequest,
     at: Option<Checkpoint<'_>>,
     index: u32,
 ) -> Result<Value, Value> {
-    if engine_scene::viewport::gizmo3d::document_space(&studio.doc)
-        == engine_scene::document::Space::ThreeD
-    {
-        return snapshot_3d(studio, request, at, index);
+    let studio = moment.studio;
+    if let Some((game, _)) = moment.game_3d() {
+        return snapshot_3d(studio, game.world, request, at, index);
     }
     let play = studio.pie.as_ref();
     let tick = play.map(|p| p.world_tick);
@@ -277,6 +276,7 @@ pub(super) fn snapshot(
 
 fn snapshot_3d(
     studio: &StudioState,
+    world: &engine_core::World,
     request: GameFrameRequest,
     at: Option<Checkpoint<'_>>,
     index: u32,
@@ -306,21 +306,8 @@ fn snapshot_3d(
         ("edit", None, None)
     };
 
-    let mut scratch_world;
-    let world = if let Some(pie) = play {
-        pie.session.world()
-    } else {
-        scratch_world = engine_core::World::new();
-        studio
-            .doc
-            .instantiate(&mut scratch_world, &studio.registry, &studio.prefabs)
-            .map_err(failed)?;
-        &scratch_world
-    };
-
-    let active_cam = engine_scene::select_active_camera_3d(world).ok_or_else(|| {
-        failed("no_active_camera: 3D game frame requires at least one active, visible engine.camera3d entity.")
-    })?;
+    let active_cam = engine_scene::select_active_camera_3d(world)
+        .ok_or_else(|| Play3dRefusal::no_active_camera().wire())?;
     let (cam_id, cam, cam_tf) = (active_cam.id, active_cam.camera, active_cam.world_transform);
     if !cam_tf.position.is_finite() || !cam_tf.rotation.is_finite() {
         return Err(failed("non-finite 3D game camera"));
@@ -488,7 +475,7 @@ mod tests {
 
     fn inspect(studio: &StudioState, subject: Option<u64>) -> Value {
         let request = GameFrameRequest::checked(None, true, subject).unwrap();
-        snapshot(studio, request, None, 0).unwrap()
+        snapshot(Moment::live(studio), request, None, 0).unwrap()
     }
 
     #[test]

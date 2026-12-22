@@ -94,15 +94,17 @@ pub use proxy::SceneProxySource;
 
 #[cfg(feature = "mesh3d")]
 pub use clock3d::{
-    LinearMotion3d, PaceReport3d, SCENE_HZ_3D, SceneClock, ScenePacer3d, bind_authored_motions_3d,
-    freeze_scene_3d, step_scene_3d,
+    LinearMotion3d, PaceReport3d, SCENE_HZ_3D, SceneClock, ScenePacer3d, freeze_scene_3d,
+    propagate_scene_3d, step_scene_3d,
 };
 #[cfg(feature = "mesh3d")]
 pub use play3d::{
-    NO_ACTIVE_CAMERA_3D, NO_ACTIVE_LIGHT_3D, Play3dInitError, Play3dRefusal, Play3dWarning,
-    ResolvedPlayScene3d, camera_and_light_problems_3d, check_cameras_and_lights_3d,
-    prepare_play_scene_3d, prepare_play_scene_3d_with, read_confined_project_glb_bytes_3d,
+    FrozenModels3d, NO_ACTIVE_CAMERA_3D, NO_ACTIVE_LIGHT_3D, Play3dRefusal, Play3dRun,
+    Play3dWarning, Refused3d, ResolvedPlayScene3d, camera_and_light_problems_3d,
+    check_cameras_and_lights_3d, mesh_requests_3d, prepare_play_scene_3d_with, resolve_scene_3d,
 };
+#[cfg(all(feature = "mesh3d", not(target_family = "wasm")))]
+pub use play3d::{prepare_play_scene_3d, read_confined_project_glb_bytes_3d};
 #[cfg(feature = "mesh3d")]
 pub use render3d::{
     ActiveCamera3d, authored_3d_render_resources, editor_camera_3d, has_active_light_3d,

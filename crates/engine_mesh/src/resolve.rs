@@ -758,6 +758,17 @@ impl MeshTotals3d {
             }
             let mut draws = Vec::new();
             if let Some(mi) = node.mesh_index {
+                // The renderer has no normals for a flattened mesh, so it would only be missing.
+                if global.determinant() == 0.0 {
+                    return Err(issue(
+                        key,
+                        "mesh_scale_zero",
+                        &format!("glb#nodes[{}]/scale", index(i, root)?),
+                        "a scale other than zero on every axis",
+                        "a mesh flattened to nothing",
+                        "Give the node a scale in the model's own program, or delete it there.",
+                    ));
+                }
                 let mesh = &doc.meshes[mi];
                 self.instance(mesh, key)?;
                 for (j, sub) in mesh.submeshes.iter().enumerate() {

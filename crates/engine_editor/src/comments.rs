@@ -265,7 +265,7 @@ impl StudioComments {
                 self.finish(studio, done);
             }
             if let Some(pie) = &studio.pie {
-                if pie.map.space == engine_scene::document::Space::ThreeD {
+                if pie.run_3d().is_some() {
                     ui.label(format!(
                         "Tick {} · {} Hz",
                         pie.world_tick,

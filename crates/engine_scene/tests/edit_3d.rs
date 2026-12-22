@@ -631,17 +631,16 @@ fn validation_judges_a_3d_scene_as_3d() {
             },
         );
     }
-    assert_eq!(
-        problems(&map),
-        [
-            (Some(11), Some("space_unsupported")),
-            (Some(12), Some("space_unsupported")),
-            (Some(13), Some("out_of_range")),
-            (Some(14), Some("prefab_space_mismatch")),
-            (Some(15), None),
-            (Some(16), None),
-        ]
-    );
+    // What the whole map lacks is still said, though none of these loads.
+    let broken = [
+        (Some(11), Some("space_unsupported")),
+        (Some(12), Some("space_unsupported")),
+        (Some(13), Some("out_of_range")),
+        (Some(14), Some("prefab_space_mismatch")),
+        (Some(15), None),
+        (Some(16), None),
+    ];
+    assert_eq!(problems(&map), [&broken, expected_readiness].concat());
 }
 
 /// What New Scene makes in 3D, the same from Studio and MCP and on every target.

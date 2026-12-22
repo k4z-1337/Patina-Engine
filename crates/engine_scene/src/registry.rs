@@ -16,6 +16,10 @@ pub enum SceneSdkError {
     /// A scene or prefab space is invalid, conflicts with legacy data or would change on save.
     #[error(transparent)]
     Space(#[from] Box<crate::document::SpaceRefusal>),
+    /// Why a 3D map does not play, with its own stable code ([`crate::Play3dRefusal`]).
+    #[cfg(feature = "mesh3d")]
+    #[error(transparent)]
+    Play3d(#[from] crate::Refused3d),
     /// Unregistered component stable ID.
     #[error("Unknown component `{0}`")]
     UnknownComponent(String),

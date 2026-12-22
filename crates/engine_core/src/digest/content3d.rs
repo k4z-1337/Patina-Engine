@@ -47,8 +47,9 @@ fn error(
         got: got.to_string().chars().take(1100).collect(),
         hint: match code {
             "content_identity_version" => "Use a player that supports this receipt version.",
-            "content_identity_too_large" => "Reduce the file size or count and export again.",
+            "content_identity_too_large" => "Use fewer or smaller files.",
             "export_reserved_path" => "Rename the project source and update its references.",
+            "duplicate_asset_path" => "Rename one of the two files and update its references.",
             _ => "Export again and keep scene.json, the receipt and every listed file together.",
         },
     }
@@ -143,7 +144,12 @@ fn sources<'a>(paths: impl Iterator<Item = &'a String>) -> Result<()> {
             }
         }
         if let Some(other) = names.insert(key, path) {
-            return Err(error(INVALID, path, "distinct source paths", other));
+            return Err(error(
+                "duplicate_asset_path",
+                path,
+                "file paths that differ by more than letter case",
+                other,
+            ));
         }
     }
     limit("sources", names.len(), MAX_CONTENT_SOURCE_FILES)?;
@@ -151,7 +157,12 @@ fn sources<'a>(paths: impl Iterator<Item = &'a String>) -> Result<()> {
         if let Some((key, other)) = names.range(format!("{name}/")..).next()
             && overlaps(key, name)
         {
-            return Err(error(INVALID, path, "a file, never a folder", other));
+            return Err(error(
+                "duplicate_asset_path",
+                path,
+                "a file, never also a folder",
+                other,
+            ));
         }
     }
     Ok(())

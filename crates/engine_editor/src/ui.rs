@@ -90,7 +90,7 @@ pub struct StudioUiInteraction {
     pub dragging_prefab: Option<String>,
     /// World coordinate under the mouse cursor inside the Viewport (used for GPU hover ghost).
     pub hovered_world_pos: Option<Vec2>,
-    viewport_rect: Option<egui::Rect>,
+    pub(crate) viewport_rect: Option<egui::Rect>,
     crash_inspector: super::crash_inspector::Panel,
     /// Physical pixel size `(width, height)` of the central Viewport image widget on the latest frame.
     pub viewport_pixel_size: [u32; 2],
@@ -1010,7 +1010,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 }
                 ui.close();
             }
-            let no_game = studio.no_game_reason();
+            let no_export = studio.no_export_reason();
             if ui
                 .add_enabled(!unrooted, egui::Button::new("Project upgrade…"))
                 .clicked()
@@ -1026,10 +1026,10 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 ui.close();
             }
             let mut export = ui.add_enabled(
-                !unrooted && no_game.is_none(),
+                !unrooted && no_export.is_none(),
                 egui::Button::new("Export game…"),
             );
-            if let Some(reason) = no_game {
+            if let Some(reason) = no_export {
                 export = export.on_disabled_hover_text(reason);
             }
             if export.clicked() {
@@ -4050,57 +4050,9 @@ fn draw_central_workspace(
                 return;
             }
 
-            if document_space(&studio.doc) == Space::ThreeD && studio.pie.is_some() {
-                ui_state.viewport_rect = Some(rect);
-                ui_state.hovered_world_pos = None;
-                ui_state.renderer3d_glb_target = None;
-                ui_state.renderer3d_pixel_size =
-                    [rect.width(), rect.height()].map(|s| f64::from(s) * f64::from(ppp));
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(18, 23, 29));
-                if let Some(tex_id) = ui_state.renderer3d_tex_id {
-                    ui.painter().image(
-                        tex_id,
-                        rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
-                ui.painter().rect_stroke(
-                    rect,
-                    CornerRadius::ZERO,
-                    Stroke::new(2.0, p.copper),
-                    StrokeKind::Inside,
-                );
-                let pill_text = if studio.comment_paused() {
-                    format!(
-                        "Play · Paused (F9) · Tick {} · 60 Hz",
-                        studio.pie.as_ref().map_or(0, |pie| pie.world_tick)
-                    )
-                } else {
-                    format!(
-                        "Play · Tick {} · 60 Hz · Esc Stop",
-                        studio.pie.as_ref().map_or(0, |pie| pie.world_tick)
-                    )
-                };
-                let pill_pos = Pos2::new(rect.min.x + 12.0, rect.min.y + 12.0);
-                let galley = ui.painter().layout_no_wrap(
-                    pill_text,
-                    egui::FontId::proportional(12.0),
-                    p.text_primary,
-                );
-                let pill_rect =
-                    Rect::from_min_size(pill_pos, galley.size() + egui::vec2(16.0, 10.0));
-                ui.painter()
-                    .rect_filled(pill_rect, CornerRadius::same(6), p.bg_overlay);
-                ui.painter().rect_stroke(
-                    pill_rect,
-                    CornerRadius::same(6),
-                    Stroke::new(1.0, p.copper),
-                    StrokeKind::Inside,
-                );
-                ui.painter()
-                    .galley(pill_pos + egui::vec2(8.0, 5.0), galley, p.text_primary);
+            #[cfg(not(target_family = "wasm"))]
+            if studio.playing_3d() {
+                crate::play_3d_ui::draw(ui, rect, &response, studio, ui_state);
                 return;
             }
 

@@ -268,7 +268,7 @@ fn a_3d_map_and_prefab_open_in_both_hosts_and_name_what_they_cannot_do() {
     studio.open_project_directory(root).unwrap();
     studio.open_scene_from(&root.join(files[0].0)).unwrap();
     assert_eq!(studio.doc, SceneDocument::new_3d("Sky"));
-    assert_eq!(json!(studio.no_game_reason()), hint);
+    assert_eq!(json!(studio.no_export_reason()), hint);
     for (path, text) in files {
         assert_eq!(fs::read_to_string(root.join(path)).unwrap(), text);
     }

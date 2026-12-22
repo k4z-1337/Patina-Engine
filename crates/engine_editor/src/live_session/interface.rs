@@ -111,7 +111,7 @@ impl Presented {
             "active_tab":tab.and_then(|t|key(t.canonical_path())),
             "panels":self.panels, "modal":self.modal,
         });
-        let viewport = json!({
+        let mut viewport = json!({
             "bounds_px": self.bounds, "projection":camera.projection,
             "center_world":camera.center_world.to_array(),
             "scale":camera.effective_px_scale(), "zoom":camera.scale(), "diagnostics_mode":diagnostics,
@@ -127,6 +127,13 @@ impl Presented {
             "renderer_3d": s.renderer_3d(),
             "renderer_3d_status": s.renderer_3d_status().map(|st| st.wire()),
         });
+        if s.playing_3d() {
+            viewport["game_frame_refused"] = json!(
+                s.game_frame_refused_3d
+                    .as_ref()
+                    .map(|refused| refused.wire())
+            );
+        }
         let mut mcp = activity.wire();
         mcp["running"] = json!(true);
         mcp["transport"] = json!("stdio");

@@ -198,7 +198,7 @@ fn simple_unicode_case_aliases_are_rejected_before_files_are_staged() {
         let files = Entries::from(paths.map(|p| (p.to_owned(), p.to_owned())));
         let scene = json!({"manifest":{"files":files, "bundles":{}}}).to_string();
         let error = ContentBuilder3d::new(scene.as_bytes()).unwrap_err();
-        assert_eq!(error.code, INVALID);
+        assert_eq!(error.code, "duplicate_asset_path");
         assert!(paths.contains(&error.path.as_str()));
         assert!(paths.contains(&error.got.as_str()));
         assert_ne!(error.path, error.got);

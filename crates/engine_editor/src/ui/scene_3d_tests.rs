@@ -315,7 +315,7 @@ fn a_3d_map_is_made_from_the_new_scene_window() {
 #[test]
 fn a_3d_map_plays_while_export_and_painting_stay_2d_only() {
     let (_project, mut studio) = yard();
-    let reason = studio.no_game_reason().unwrap();
+    let reason = studio.no_export_reason().unwrap();
     assert!(reason.contains("3D"), "{reason}");
     studio.set_workspace(StudioPatch {
         first_steps: Some(true),
@@ -337,7 +337,7 @@ fn a_3d_map_plays_while_export_and_painting_stay_2d_only() {
     );
 
     studio.new_scene(Space::TwoD, "Flat", 32);
-    assert_eq!(studio.no_game_reason(), None);
+    assert_eq!(studio.no_export_reason(), None);
     window.wait(&mut studio, 3);
     assert!(!shown(&window, "Painting needs a 2D map."));
 }

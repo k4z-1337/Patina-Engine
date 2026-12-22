@@ -321,7 +321,7 @@ fn collect_digest_entities_and_content_identity_ignore_derived_glb_children_and_
     let world = prep_a.preview.world_mut();
     let clock = SceneClock::from_completed_ticks(0);
     let id_a = prep_a.content_identity;
-    let hex_a = world_digest_3d_hex(id_a, &clock, &world).unwrap();
+    let hex_a = world_digest_3d_hex(id_a, &clock, world).unwrap();
     assert_eq!(hex_a.len(), 64);
 
     // Derived GLB child node carries a gltf_node RenderOrderKey3d without SceneEntityId:
@@ -330,7 +330,7 @@ fn collect_digest_entities_and_content_identity_ignore_derived_glb_children_and_
         engine_core::RenderOrderKey3d::glb(1, 0, 0),
         Transform::from_xyz(3.0, 4.0, 5.0),
     ));
-    assert_eq!(world_digest_3d_hex(id_a, &clock, &world).unwrap(), hex_a);
+    assert_eq!(world_digest_3d_hex(id_a, &clock, world).unwrap(), hex_a);
 
     // Untransformed bound entity gets pose tag 0 and never collides with an entity at origin:
     let mut world_no_tf = engine_core::World::new();
@@ -370,5 +370,5 @@ fn collect_digest_entities_and_content_identity_ignore_derived_glb_children_and_
     .unwrap()
     .content_identity;
     assert_ne!(id_a, id_b);
-    assert_ne!(world_digest_3d_hex(id_b, &clock, &world).unwrap(), hex_a);
+    assert_ne!(world_digest_3d_hex(id_b, &clock, world).unwrap(), hex_a);
 }

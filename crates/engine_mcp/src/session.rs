@@ -488,6 +488,9 @@ pub(crate) fn scene_error(e: SceneSdkError) -> Value {
     if let SceneSdkError::Space(refused) = &e {
         return space_refused(refused);
     }
+    if let SceneSdkError::Play3d(refused) = &e {
+        return refused.wire();
+    }
     if let SceneSdkError::FieldInvalid(refused) = &e {
         let mut error = failure("scene_field_invalid", refused, "", refused.detail.hint());
         let mut path = format!("{}.{}", refused.component, refused.field);

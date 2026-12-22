@@ -208,8 +208,19 @@ impl StudioState {
             let result = if dry_run {
                 self.preview_start_play()
             } else {
-                self.start_play().map(drop)
+                self.start_play().map(|_| {
+                    let run = self.pie.as_ref().and_then(|pie| pie.run_3d());
+                    run.map_or_else(Vec::new, |run| run.warnings().to_vec())
+                })
             };
+            #[cfg(not(target_family = "wasm"))]
+            if engine_scene::viewport::gizmo3d::document_space(&self.doc) == Space::ThreeD {
+                self.play_start_3d = match &result {
+                    Ok(warnings) => Some(Ok(warnings.clone())),
+                    Err(super::SceneSdkError::Play3d(refused)) => Some(Err(refused.clone())),
+                    Err(_) => None,
+                };
+            }
             result.map_err(|error| ViewError {
                 code: "studio_play_failed",
                 path: "ops[0].controls.playing",

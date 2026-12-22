@@ -39,12 +39,11 @@ use std::{
 const PUMP_BUDGET: Duration = Duration::from_millis(4);
 const PUMP_MAX: u32 = 32;
 
+type FrameResult = Result<engine_debug::RgbaImage, crate::observation::FrameError>;
+
 /// Borrowed for one pump only. Ordinary requests never render or allocate a frame.
 pub(crate) trait SharedRenderHost {
-    fn render_game_frame(
-        &mut self,
-        studio: &StudioState,
-    ) -> Result<engine_debug::RgbaImage, String>;
+    fn render_game_frame(&mut self, moment: crate::observation::Moment<'_>) -> FrameResult;
 
     fn supports_3d_game_frame(&self) -> bool {
         false
@@ -76,11 +75,8 @@ impl<F> SharedRenderHost for F
 where
     F: FnMut(&StudioState) -> Result<engine_debug::RgbaImage, String>,
 {
-    fn render_game_frame(
-        &mut self,
-        studio: &StudioState,
-    ) -> Result<engine_debug::RgbaImage, String> {
-        self(studio)
+    fn render_game_frame(&mut self, moment: crate::observation::Moment<'_>) -> FrameResult {
+        Ok(self(moment.studio)?)
     }
 }
 
@@ -1169,6 +1165,14 @@ impl LentFiles for SharedMap<'_, '_> {
         self.studio.project_relative(&path)
     }
 
+    fn take_play_start(&mut self) -> Option<Result<Vec<Value>, Value>> {
+        let started = self.studio.play_start_3d.take()?;
+        Some(match started {
+            Ok(warnings) => Ok(warnings.iter().map(|w| json!(w)).collect()),
+            Err(refused) => Err(refused.wire()),
+        })
+    }
+
     fn step_play(&mut self, call: engine_mcp::embed::LivePlayStep<'_>) -> Result<Value, Value> {
         if self.studio.undo.origin() != self.origin {
             return Err(engine_mcp::embed::studio_play_step_unavailable(
@@ -1269,7 +1273,7 @@ impl Lender for SharedMap<'_, '_> {
             {
                 return Err(game_frame_unavailable("no 3D renderer in this pump"));
             }
-            crate::observation::live(s, request, &mut |st| host.render_game_frame(st))
+            crate::observation::live(s, request, &mut |moment| host.render_game_frame(moment))
         };
         let studio = &mut *self.studio;
         if studio.undo.origin() == self.origin {
@@ -1333,7 +1337,8 @@ impl Lender for SharedMap<'_, '_> {
             return Ok(plan.wire(None, studio.pins_revision(), call.actor));
         }
         // The frame the person's Save captures: the paused game, as the renderer draws it.
-        let frame = crate::observation::still(studio, &mut |st| host.render_game_frame(st))?;
+        let frame =
+            crate::observation::still(studio, &mut |moment| host.render_game_frame(moment))?;
         // Never the person's system clipboard.
         let clipboard = engine_debug::MemoryClipboard::new();
         let receipt = studio

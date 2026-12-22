@@ -294,12 +294,15 @@ pub(crate) mod game_projection;
 mod layer_tests;
 #[cfg(not(target_family = "wasm"))]
 mod particles;
+mod play_3d;
 mod workspace;
 use camera::MapView;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use workspace::LAYERS_PAST_CAP;
 
 /// Logged when a whole replaced map brought another layer list ([`StudioState::sync_layers`]).
+/// The notice of an Inspector edit made during Play.
+const TEMPORARY_EDIT: &str = "Play Mode (Temporary) — Inspector tweaks apply to live preview only and are discarded on Stop.";
 const LAYERS_RESTARTED: &str =
     "Layer list changed; view history restarted, every layer shown and unlocked.";
 
@@ -564,14 +567,10 @@ pub struct LivePieRuntime {
     pub temp_overrides: BTreeMap<SceneEntityId, BTreeMap<String, Value>>,
     /// Number of temporary Inspector tweaks applied during Play mode.
     pub temp_tweak_count: usize,
-    /// Fixed 60 Hz 3D simulation clock (`0` on 2D maps).
-    pub(crate) clock_3d: engine_scene::SceneClock,
-    /// Integer nanosecond×60 presentation pacer for 3D Play (`unused` on 2D maps).
-    pub(crate) pacer_3d: engine_scene::ScenePacer3d,
-    /// Frozen 32-byte play content identity for `"world3d/1"` digests during 3D Play.
-    pub(crate) content_identity_3d: [u8; 32],
+    /// The game itself, when the map is 3D ([`play_3d`]). What is about 2D here is then unused.
+    run_3d: Option<engine_scene::Play3dRun>,
     /// The map as Play started on it, which Play keeps (ADR-0014 (i)).
-    pub(crate) map: PlayMap,
+    map: PlayMap,
     /// This Play's journal, begun on its first Studio frame ([`StudioState::advance_play`]).
     /// It ends with Play, and Undo Stop starts a fresh one.
     #[cfg(not(target_family = "wasm"))]
@@ -580,8 +579,7 @@ pub struct LivePieRuntime {
 
 /// What of the map Play reads each step, taken when Play starts: an agent's edit during Play
 /// changes the map, not the game being played.
-pub(crate) struct PlayMap {
-    pub(crate) space: Space,
+struct PlayMap {
     projection: GridProjection,
     /// Use the exported game's fixed controller and swept colliders.
     fixed_controller: bool,
@@ -1538,6 +1536,12 @@ pub struct StudioState {
     /// Latest live GPU runtime status from the embedded M7 3D preview renderer (`#5507`).
     #[cfg(not(target_family = "wasm"))]
     pub(crate) renderer_3d_runtime_status: Option<engine_scene::viewport::Renderer3dRuntimeStatus>,
+    /// Why the 3D game's latest frame was not drawn. The game canvas shows it.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) game_frame_refused_3d: Option<engine_scene::Refused3d>,
+    /// How the last request to play a 3D map went, until the agent that made it is answered.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) play_start_3d: Option<play_3d::PlayStart3d>,
 }
 
 impl Default for StudioState {
@@ -1747,6 +1751,10 @@ impl StudioState {
             animator_drafts: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             renderer_3d_runtime_status: None,
+            #[cfg(not(target_family = "wasm"))]
+            game_frame_refused_3d: None,
+            #[cfg(not(target_family = "wasm"))]
+            play_start_3d: None,
         };
         studio.refresh_validation();
         studio.log(
@@ -4306,19 +4314,21 @@ impl StudioState {
         new_value: Value,
         drag_group: Option<u64>,
     ) -> Result<(), SceneSdkError> {
+        if self.pie.as_ref().is_some_and(|pie| pie.run_3d.is_some()) {
+            return self.set_property_in_play_3d(entity_id, component_id, field_name, new_value);
+        }
         if self.pie.is_some() {
-            let space = document_space(&self.doc);
             // A creation-only field is as fixed in Play as on the map.
             let policy = self.registry.get(component_id).map_or(Ok(()), |desc| {
                 let stored = self
                     .doc
                     .entity(entity_id)
                     .and_then(|rec| rec.components.get(component_id));
-                desc.check_set(space, field_name, stored, &new_value)
+                desc.check_set(Space::TwoD, field_name, stored, &new_value)
             });
             if let Err(err) = policy.and_then(|()| {
                 self.registry
-                    .validate_property_in(space, component_id, field_name, &new_value)
+                    .validate_property(component_id, field_name, &new_value)
             }) {
                 let msg = err.to_string();
                 self.last_error_banner = Some(msg.clone());
@@ -4329,22 +4339,19 @@ impl StudioState {
                 .doc
                 .entity(entity_id)
                 .ok_or(SceneSdkError::UnknownEntity(entity_id.0))?;
-            let mut merged_comps =
-                rec.resolve_components_in(space, &self.registry, &self.prefabs)?;
+            let mut merged_comps = rec.resolve_components(&self.registry, &self.prefabs)?;
             let Some(desc) = self.registry.get(component_id).copied() else {
                 return Err(SceneSdkError::UnknownComponent(component_id.to_owned()));
             };
 
             #[cfg(not(target_family = "wasm"))]
-            if space == Space::TwoD
-                && component_id == engine_scene::sprite_source::COMPONENT
+            if component_id == engine_scene::sprite_source::COMPONENT
                 && self.game_projection() == GridProjection::Isometric2to1
             {
                 diamond_sprites::change_source(self, entity_id, field_name, &new_value)?;
             }
             #[cfg(not(target_family = "wasm"))]
-            if space == Space::TwoD
-                && component_id == engine_scene::particles::COMPONENT
+            if component_id == engine_scene::particles::COMPONENT
                 && field_name == "image"
                 && self.game_projection() == GridProjection::Isometric2to1
                 && let Some(file) = new_value.as_str()
@@ -4359,39 +4366,6 @@ impl StudioState {
                     )?;
                 }
             }
-            let mut merged_preview = merged_comps.clone();
-            if let Some(pie) = &self.pie {
-                if let Some(existing) = pie.temp_overrides.get(&entity_id) {
-                    for (cid, patch) in existing {
-                        let dst = merged_preview.entry(cid.clone()).or_insert_with(|| {
-                            self.registry
-                                .get(cid)
-                                .map_or_else(|| json!({}), |other| other.default_for(space))
-                        });
-                        if let (Some(d), Some(p)) = (dst.as_object_mut(), patch.as_object()) {
-                            for (k, v) in p {
-                                d.insert(k.clone(), v.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            {
-                let dst = merged_preview
-                    .entry(component_id.to_owned())
-                    .or_insert_with(|| desc.default_for(space));
-                if let Some(d) = dst.as_object_mut() {
-                    d.insert(field_name.to_owned(), new_value.clone());
-                }
-            }
-            if let Some(comp_json) = merged_preview.get(component_id)
-                && let Err(err) = desc.validate_resolved_object_in(space, comp_json)
-            {
-                let msg = err.to_string();
-                self.last_error_banner = Some(msg.clone());
-                self.log(LogLevel::Error, format!("Rejected invalid edit: {msg}"));
-                return Err(err);
-            }
             if let Some(pie) = &mut self.pie {
                 let ent_overrides = pie.temp_overrides.entry(entity_id).or_default();
                 let comp_patch = ent_overrides
@@ -4405,7 +4379,7 @@ impl StudioState {
                         // Each under its own defaults, not the edited component's.
                         self.registry
                             .get(cid)
-                            .map_or_else(|| json!({}), |other| other.default_for(space))
+                            .map_or_else(|| json!({}), |other| other.default_for(Space::TwoD))
                     });
                     if let (Some(d), Some(p)) = (dst.as_object_mut(), patch.as_object()) {
                         for (k, v) in p {
@@ -4419,31 +4393,14 @@ impl StudioState {
                     let applied =
                         (desc.apply_to_entity)(pie.session.world_mut(), live_ecs, comp_json);
                     #[cfg(not(target_family = "wasm"))]
-                    if space == Space::TwoD && applied.is_ok() && component_id == "engine.transform"
-                    {
+                    if applied.is_ok() && component_id == "engine.transform" {
                         diamond_sprites::apply_density(pie.session.world(), live_ecs);
-                    }
-                    if space == Space::ThreeD && applied.is_ok() {
-                        if matches!(component_id, "engine.transform" | "engine.linear_motion3d") {
-                            let _ = pie
-                                .session
-                                .world_mut()
-                                .remove_one::<engine_scene::LinearMotion3d>(live_ecs);
-                            let _ = engine_scene::bind_authored_motions_3d(pie.session.world_mut());
-                        }
-                        let _ = engine_ecs::propagate_hierarchy_3d(
-                            pie.session.world_mut(),
-                            engine_mesh::MAX_HIERARCHY_DEPTH_3D,
-                        );
                     }
                     #[cfg(target_family = "wasm")]
                     let _ = applied;
                 }
                 pie.temp_tweak_count += 1;
-                pie.discarded_edit_notice = Some(
-                    "Play Mode (Temporary) — Inspector tweaks apply to live preview only and are discarded on Stop."
-                        .to_owned(),
-                );
+                pie.discarded_edit_notice = Some(TEMPORARY_EDIT.to_owned());
             }
             self.last_error_banner = None;
             return Ok(());
@@ -5899,119 +5856,17 @@ impl StudioState {
         Ok(projection)
     }
 
-    /// The refusal of 2D-only operations (Export, Live Debug Pins) when the open map is 3D.
-    pub(crate) fn no_game(&self) -> Option<Box<engine_scene::document::SpaceRefusal>> {
-        match self.doc.require_2d() {
-            Err(SceneSdkError::Space(refused)) => Some(refused),
-            _ => None,
-        }
-    }
-
-    /// Why the open map cannot be exported or pinned yet, if so: it is 3D. Export and Live Pins
-    /// show it; it is the hint MCP gives in `session_info.unavailable.hint`.
-    pub fn no_game_reason(&self) -> Option<String> {
+    /// Why the open map cannot be exported whatever it holds, if so: it is 3D. Export shows it; it
+    /// is the hint MCP gives. Whether a 3D map plays is `prepare_play_3d`'s to say.
+    pub fn no_export_reason(&self) -> Option<String> {
         self.doc.require_2d().err().map(|error| match error {
             SceneSdkError::Space(refused) => refused.hint.to_owned(),
             other => other.to_string(),
         })
     }
 
-    fn prepare_play_3d(
-        &self,
-        feedback: &mut Option<PlayFeedback>,
-    ) -> Result<(PreviewSession, [u8; 32], Vec<engine_scene::Play3dWarning>), SceneSdkError> {
-        #[cfg(not(target_family = "wasm"))]
-        let prepared = engine_scene::prepare_play_scene_3d(
-            &self.doc,
-            &self.registry,
-            &self.prefabs,
-            self.validation_root().as_deref(),
-        );
-        #[cfg(target_family = "wasm")]
-        let prepared = engine_scene::prepare_play_scene_3d_with(
-            &self.doc,
-            &self.registry,
-            &self.prefabs,
-            |entity, rel_path| {
-                Err(engine_scene::Play3dRefusal {
-                    code: "glb_not_found",
-                    path: format!("scene/entities/{}/components/engine.mesh3d/glb", entity.0),
-                    entity: Some(entity),
-                    asset: Some(rel_path.to_owned()),
-                    expected: "in-memory .glb asset in browser host".to_owned(),
-                    got: "unavailable on browser Studio without project filesystem".to_owned(),
-                    message: format!(
-                        "Cannot read `{rel_path}` in browser Studio without filesystem."
-                    ),
-                    hint: "Use built-in 3D shapes or desktop Patina Studio for .glb Play."
-                        .to_owned(),
-                })
-            },
-        );
-        match prepared {
-            Ok(res) => {
-                *feedback = Some(PlayFeedback::Ready);
-                Ok((res.preview, res.content_identity, res.warnings))
-            }
-            Err(err) => {
-                let sdk_err = err.into_scene_sdk_error();
-                *feedback = Some(PlayFeedback::Blocked(format!(
-                    "Play didn't start: {sdk_err}"
-                )));
-                Err(sdk_err)
-            }
-        }
-    }
-
-    /// Computes the `"world3d/1"` 64-hex state digest when 3D Play is running.
-    pub(crate) fn play_state_digest_3d(&self) -> Result<String, String> {
-        let pie = self
-            .pie
-            .as_ref()
-            .ok_or_else(|| "Studio play session is not running".to_owned())?;
-        engine_scene::world_digest_3d_hex(
-            pie.content_identity_3d,
-            &pie.clock_3d,
-            pie.session.world(),
-        )
-        .map_err(|e| e.to_string())
-    }
-
-    /// Advances 3D Play by `dt` seconds through the shared 60 Hz integer-nanosecond pacer.
-    pub(crate) fn step_play_3d_dt(&mut self, dt: f32) {
-        if !dt.is_finite() || dt <= 0.0 {
-            return;
-        }
-        let clamped = dt.clamp(0.0, 0.25);
-        let Some(pie) = self.pie.as_mut() else {
-            return;
-        };
-        if pie.map.space != Space::ThreeD {
-            return;
-        }
-        let dur = std::time::Duration::from_secs_f32(clamped);
-        let res = pie.pacer_3d.present(
-            &mut pie.session.app.world,
-            &mut pie.session.app.resources,
-            &mut pie.clock_3d,
-            dur,
-            true,
-        );
-        match res {
-            Ok(report) => {
-                pie.world_tick = pie.clock_3d.completed_ticks();
-                pie.elapsed_secs += clamped;
-                if report.steps > 0 {
-                    engine_scene::freeze_scene_3d(&mut pie.session.app.world);
-                }
-            }
-            Err(err) => {
-                self.last_error_banner = Some(format!("3D Play stopped stepping: {err}"));
-            }
-        }
-    }
-
-    fn preview_start_play(&self) -> Result<(), SceneSdkError> {
+    /// Whether Play can start, and what a 3D map would warn about. Changes nothing.
+    fn preview_start_play(&self) -> Result<Vec<engine_scene::Play3dWarning>, SceneSdkError> {
         #[cfg(not(target_family = "wasm"))]
         let _generation = if self.play_from_held_documents() {
             None
@@ -6019,12 +5874,12 @@ impl StudioState {
             self.project_generation_guard()?
         };
         if self.doc.space()? == Space::ThreeD {
-            return self.prepare_play_3d(&mut None).map(drop);
+            return self.preview_play_3d();
         }
         let projection = self.checked_play_projection()?;
         let package = self.scripts.drafts.compiled_package();
         self.prepare_play(projection, |path| package.get(path), &mut None)
-            .map(drop)
+            .map(|_| Vec::new())
     }
 
     fn prepare_play<'a>(
@@ -6214,105 +6069,7 @@ impl StudioState {
             self.active_project_read()?
         };
         if self.doc.space()? == Space::ThreeD {
-            let mut feedback = None;
-            let prepared_3d = self.prepare_play_3d(&mut feedback);
-            if let Some(notice) = feedback {
-                self.publish_play_feedback(notice);
-            }
-            let (session, content_identity_3d, warnings_3d) = prepared_3d?;
-            for warn in &warnings_3d {
-                self.log(
-                    LogLevel::Warn,
-                    format!("{}: {} {}", warn.code, warn.message, warn.hint),
-                );
-            }
-            let fork_us = session.fork_duration_us;
-            let cam_entity = engine_scene::select_active_camera_3d(session.world())
-                .expect("prepare_play_3d verified active visible Camera3d")
-                .entity;
-            let saved_camera_center = self.view.camera.center_world;
-            let saved_logical_center = self.camera_center();
-            let saved_selection = self.selected_entity;
-            let saved_tool = self.active_tool;
-            let saved_simple_tab = self.simple_tab;
-            let saved_surface = self.scripts.surface;
-            self.scripts.surface = WorkspaceSurface::Map;
-            let (client_transport, server_transport) = LoopbackTransport::pair(256);
-            let _ = client_transport.poll_events();
-            let _ = server_transport.poll_events();
-            self.clear_file_focus_request();
-            #[cfg(not(target_family = "wasm"))]
-            self.rest_autosave_clock();
-            self.pie = Some(LivePieRuntime {
-                comment_paused: false,
-                session,
-                player_entity: cam_entity,
-                npc_patrols: HashMap::new(),
-                saved_camera_center,
-                saved_logical_center,
-                saved_selection,
-                saved_tool,
-                saved_simple_tab,
-                saved_surface,
-                elapsed_secs: 0.0,
-                active_interaction: None,
-                script_runtime: ScriptRuntime::new(),
-                scene_tweens: Default::default(),
-                scene_camera: engine_script::camera::SceneCamera::new(&self.doc, 0)
-                    .with_reduced_motion(self.play_reduced_motion),
-                camera_shake: Vec2::ZERO,
-                #[cfg(not(target_family = "wasm"))]
-                game_menu: None,
-                #[cfg(not(target_family = "wasm"))]
-                menu_audio: PlayMenuAudio {
-                    sounds: engine_audio::MenuSounds::new(Ok(BTreeMap::new())),
-                    project: self.validation_root(),
-                    reader: Default::default(),
-                },
-                running_script_revs: BTreeMap::new(),
-                play_revision: self.undo.revision(),
-                world_tick: 0,
-                script_tick: 1,
-                sensor_reader: Default::default(),
-                fixed_tick_accum: 0.0,
-                dynamics_accum: 0.0,
-                dynamics_tick: 0,
-                rig_accum: 0.0,
-                next_intent_seq: 1,
-                scripted_dialogue: None,
-                discarded_edit_notice: None,
-                client_transport,
-                server_transport,
-                loopback_frames_exchanged: 0,
-                temp_overrides: BTreeMap::new(),
-                temp_tweak_count: 0,
-                clock_3d: engine_scene::SceneClock::default(),
-                pacer_3d: engine_scene::ScenePacer3d::default(),
-                content_identity_3d,
-                #[cfg(not(target_family = "wasm"))]
-                recorder: None,
-                map: PlayMap {
-                    space: Space::ThreeD,
-                    projection: GridProjection::Orthogonal,
-                    fixed_controller: false,
-                    follow_offset: None,
-                    tile_size: 32.0,
-                    bounds: None,
-                    collision: None,
-                },
-                #[cfg(not(target_family = "wasm"))]
-                pending_hits: Vec::new(),
-                #[cfg(not(target_family = "wasm"))]
-                script_damage: VecDeque::new(),
-                script_not_played: VecDeque::new(),
-            });
-            self.log(
-                LogLevel::Info,
-                format!(
-                    "3D Play-In-Editor started in {fork_us} µs (60 Hz, F9 to pause, Esc to Stop)."
-                ),
-            );
-            return Ok(fork_us);
+            return self.start_play_3d();
         }
         let projection = self.checked_play_projection()?;
         self.follow_game_projection();
@@ -6586,13 +6343,10 @@ impl StudioState {
             loopback_frames_exchanged: 0,
             temp_overrides: BTreeMap::new(),
             temp_tweak_count: 0,
-            clock_3d: engine_scene::SceneClock::default(),
-            pacer_3d: engine_scene::ScenePacer3d::default(),
-            content_identity_3d: [0; 32],
+            run_3d: None,
             #[cfg(not(target_family = "wasm"))]
             recorder: None,
             map: PlayMap {
-                space: Space::TwoD,
                 projection,
                 fixed_controller,
                 follow_offset,
@@ -7727,7 +7481,7 @@ end
             }
             pie.server_transport.close("stop_play");
             pie.client_transport.close("stop_play");
-            if pie.map.space == Space::TwoD {
+            if pie.run_3d.is_none() {
                 self.follow_game_projection();
                 self.focus_camera(pie.saved_logical_center);
             }
@@ -7930,6 +7684,9 @@ end
                 }]);
             }
             CommandAction::ResetCameraView => {
+                if self.playing_3d() {
+                    return;
+                }
                 if self.view_3d_active() {
                     self.apply_workspace(&[ViewportOp::SetCamera3d {
                         camera: Camera3dPatch {
@@ -11745,40 +11502,40 @@ mod play_snapshot_tests {
         path
     }
 
-    /// 3D Play runs at 60 Hz on a valid 3D map without mutating the authoring document or 3D
-    /// editor orbit camera, and refuses cleanly without mutating state when no active visible
-    /// `engine.camera3d` exists.
+    /// A 3D map without a camera does not play, whichever door asks, and nothing but the message
+    /// that says so changes.
     #[test]
-    fn play_starts_steps_and_restores_a_3d_map_and_refuses_without_camera() {
+    fn play_refuses_a_3d_map_without_a_camera_and_changes_nothing() {
         let mut studio = StudioState::new_with_sample();
-        studio.doc = engine_scene::starter::maps::blank_3d("Yard", &studio.registry).unwrap();
+        studio.doc = SceneDocument::new_3d("Yard");
         studio.view.camera.projection = GridProjection::Isometric2to1;
-        let saved_doc = studio.doc.clone();
-        let saved_rig = *studio.rig_3d();
-        let saved_rev = studio.undo.revision();
-
-        studio.preview_start_play().unwrap();
+        let seen = |s: &StudioState| {
+            (
+                s.doc.clone(),
+                s.undo.revision(),
+                s.undo.is_dirty(),
+                s.view.camera.projection,
+                *s.rig_3d(),
+                s.scripts.surface,
+            )
+        };
+        let before = seen(&studio);
+        let lines = studio.console.len();
+        let refusals = [
+            studio.preview_start_play().map(drop),
+            studio.start_play().map(drop),
+        ];
+        for refused in refusals {
+            let Err(SceneSdkError::Play3d(refused)) = refused else {
+                panic!("{refused:?}");
+            };
+            assert_eq!(refused.code, "no_active_camera");
+        }
         assert!(studio.pie.is_none());
-        studio.start_play().unwrap();
-        assert!(studio.pie.is_some());
-        let d0 = studio.play_state_digest_3d().unwrap();
-        assert_eq!(d0.len(), 64);
-        studio.advance_play(0.05, Vec2::ZERO, false);
-        assert_eq!(studio.pie.as_ref().unwrap().world_tick, 3);
-        let d3 = studio.play_state_digest_3d().unwrap();
-        assert_ne!(d0, d3);
-        studio.stop_play();
-        assert!(studio.pie.is_none());
-        assert_eq!(studio.doc, saved_doc);
-        assert_eq!(*studio.rig_3d(), saved_rig);
-        assert_eq!(studio.undo.revision(), saved_rev);
-        assert_eq!(studio.view.camera.projection, GridProjection::Isometric2to1);
-
-        // Camera-less 3D map refuses both preview_start_play and start_play cleanly:
-        studio.doc = SceneDocument::new_3d("NoCamera");
-        assert!(studio.preview_start_play().is_err());
-        assert!(studio.start_play().is_err());
-        assert!(studio.pie.is_none());
+        assert!(before == seen(&studio));
+        assert_eq!(studio.console.len(), lines + 1);
+        let banner = studio.last_error_banner.as_deref().unwrap();
+        assert!(banner.starts_with("Play didn't start: "), "{banner}");
     }
 
     /// An agent's edits during Play change the map, not the game being played (ADR-0014 (i)):

@@ -824,7 +824,17 @@ impl Session {
                         );
                     }
                     let stats = host.studio_stats();
-                    let view = host.viewport(request).map_err(refusal)?;
+                    // Only this request's own answer about Play is reported with it.
+                    host.take_play_start();
+                    let view = match host.viewport(request) {
+                        Ok(view) => view,
+                        Err(err) => {
+                            return Err(match host.take_play_start() {
+                                Some(Err(refused)) => refused,
+                                _ => refusal(err),
+                            });
+                        }
+                    };
                     let display = json!({
                         "center_world":view.display_center.to_array(),
                         "shake":view.shake.to_array(), "zoom":view.zoom, "scale":view.scale,
@@ -858,7 +868,9 @@ impl Session {
         // The view borrow ends at the audit. Read live controls after a commit
         // while keeping the measurements and layout from the last present.
         // A preview only changes the proposed status.
+        let mut warnings = None;
         if let Some(host) = files {
+            warnings = host.take_play_start().and_then(Result::ok);
             display["studio"] = host.studio_interface().unwrap_or(Value::Null);
             display["first_steps"] = host.studio_first_steps().unwrap_or(Value::Null);
         }
@@ -949,6 +961,9 @@ impl Session {
         }
         if let Some(receipt) = play_receipt {
             result["play"] = receipt;
+        }
+        if let Some(warnings) = warnings {
+            result["warnings"] = json!(warnings);
         }
         if let Some(tab_return) = tab_return {
             let is_dry_run = parsed.as_ref().is_some_and(|e| e.dry_run);

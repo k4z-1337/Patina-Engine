@@ -16,13 +16,14 @@
 use std::path::PathBuf;
 
 use engine_mcp::renderer3d::{
-    Capture3dFailure, Capture3dRaw, DARK_CLEAR_RGBA8, LIGHT_CLEAR_RGBA8, PreviewLens3d,
-    PreviewRenderer3d, PreviewSceneInputs3d, PreviewTarget3d,
+    Capture3dFailure, Capture3dRaw, DARK_CLEAR_RGBA8, GameScene3d, LIGHT_CLEAR_RGBA8,
+    PreviewLens3d, PreviewRenderer3d, PreviewSceneInputs3d, PreviewTarget3d,
 };
 use engine_render::{ExternalTarget, Renderer};
-use engine_scene::SceneEntityId;
 use engine_scene::viewport::Renderer3dRuntimeStatus;
+use engine_scene::{Refused3d, SceneEntityId};
 
+use crate::observation::Moment;
 use crate::state::{CameraRig3d, StudioState, StudioTheme};
 
 /// Embedded M7 `engine_render::Renderer` preview instance shared by Studio's 3D Viewport Stage,
@@ -30,6 +31,7 @@ use crate::state::{CameraRig3d, StudioState, StudioTheme};
 pub struct StudioRenderer3d {
     inner: PreviewRenderer3d,
     egui_tex_id: Option<egui::TextureId>,
+    game_refused: Option<Refused3d>,
 }
 
 impl StudioRenderer3d {
@@ -50,7 +52,11 @@ impl StudioRenderer3d {
         let egui_tex_id = egui_renderer.map(|ui| {
             ui.register_native_texture(&device, inner.target_view(), wgpu::FilterMode::Linear)
         });
-        Self { inner, egui_tex_id }
+        Self {
+            inner,
+            egui_tex_id,
+            game_refused: None,
+        }
     }
 
     /// Registered `egui::TextureId`, when attached to an `egui_wgpu::Renderer`.
@@ -87,9 +93,13 @@ impl StudioRenderer3d {
         width: u32,
         height: u32,
     ) {
-        if self.inner.ensure_size(width, height)
-            && let (Some(ui), Some(id)) = (egui_renderer, self.egui_tex_id)
-        {
+        let resized = self.inner.ensure_size(width, height);
+        self.show_resized(egui_renderer, resized);
+    }
+
+    /// Points egui at the display target after it was replaced.
+    fn show_resized(&self, egui_renderer: Option<&mut egui_wgpu::Renderer>, resized: bool) {
+        if resized && let (Some(ui), Some(id)) = (egui_renderer, self.egui_tex_id) {
             ui.update_egui_texture_from_wgpu_texture(
                 &self.inner.inner_renderer().gpu().device,
                 self.inner.target_view(),
@@ -111,32 +121,16 @@ impl StudioRenderer3d {
     ) -> Renderer3dRuntimeStatus {
         let project_root = resolve_project_root(studio);
         let out_px = requested_output_px.map(Into::into);
+        self.game_refused = None;
         if glb_override.is_none()
-            && engine_scene::viewport::gizmo3d::document_space(&studio.doc)
-                == engine_scene::document::Space::ThreeD
-            && let Some(pie) = studio.pie.as_ref()
+            && let Some((game, _)) = Moment::live(studio).game_3d()
         {
-            match self.inner.render_game_world_to_display_target(
-                Some(&project_root),
-                pie.session.world(),
-                out_px,
-            ) {
-                Ok((status, resized)) => {
-                    if resized && let (Some(ui), Some(id)) = (egui_renderer, self.egui_tex_id) {
-                        ui.update_egui_texture_from_wgpu_texture(
-                            &self.inner.inner_renderer().gpu().device,
-                            self.inner.target_view(),
-                            wgpu::FilterMode::Linear,
-                            id,
-                        );
-                    }
-                    return status;
-                }
-                Err(err) => {
-                    log::error!("3D Play viewport render refused: {err}");
-                    return self.inner.inactive_status();
-                }
-            }
+            let (resized, drawn) = self.inner.render_game_to_display(game, out_px);
+            self.show_resized(egui_renderer, resized);
+            return drawn.unwrap_or_else(|refused| {
+                self.game_refused = Some(refused);
+                self.inner.inactive_status()
+            });
         }
         let settings = studio.renderer_3d();
         let selected = collect_selected(studio);
@@ -164,48 +158,36 @@ impl StudioRenderer3d {
             target,
         };
         let (status, resized) = self.inner.render_to_display_target(&inputs, out_px);
-        if resized && let (Some(ui), Some(id)) = (egui_renderer, self.egui_tex_id) {
-            ui.update_egui_texture_from_wgpu_texture(
-                &self.inner.inner_renderer().gpu().device,
-                self.inner.target_view(),
-                wgpu::FilterMode::Linear,
-                id,
-            );
-        }
+        self.show_resized(egui_renderer, resized);
         status
     }
 
-    /// Captures a clean `width × height` (`640×360`) RGBA8 3D game frame for `studio` in either
-    /// 3D Play mode (`studio.pie`'s live world) or 3D Edit mode (instantiating `studio.doc` into a
-    /// temporary world), without disturbing Studio's live `egui` display texture.
-    pub fn capture_game_frame_3d(
+    /// Why the latest frame of the 3D game was not drawn, if it was not.
+    #[must_use]
+    pub fn game_refused(&self) -> Option<&Refused3d> {
+        self.game_refused.as_ref()
+    }
+
+    /// Lets go of the 3D game once Studio no longer plays one.
+    pub fn end_game(&mut self) {
+        self.game_refused = None;
+        self.inner.end_game();
+    }
+
+    /// Reads back one 3D game frame at `size` pixels, whatever is on display. `shown` says that
+    /// it is the game Play shows, whose meshes stay loaded.
+    pub(crate) fn capture_game_frame_3d(
         &mut self,
-        studio: &StudioState,
-        width: u32,
-        height: u32,
-    ) -> Result<engine_debug::RgbaImage, String> {
-        let project_root = resolve_project_root(studio);
-        if let Some(pie) = studio.pie.as_ref() {
-            let (img, _) = self.inner.capture_game_world_rgba8(
-                Some(&project_root),
-                pie.session.world(),
-                [width, height],
-                None,
-            )?;
-            return Ok(img);
-        }
-        let mut scratch_world = engine_core::World::new();
-        studio
-            .doc
-            .instantiate(&mut scratch_world, &studio.registry, &studio.prefabs)
-            .map_err(|e| e.to_string())?;
-        let (img, _) = self.inner.capture_game_world_rgba8(
-            Some(&project_root),
-            &scratch_world,
-            [width, height],
-            None,
-        )?;
-        Ok(img)
+        game: GameScene3d<'_>,
+        shown: bool,
+        size: [u32; 2],
+    ) -> Result<engine_debug::RgbaImage, Refused3d> {
+        let (image, _) = if shown {
+            self.inner.capture_game_rgba8(game, size, None)?
+        } else {
+            self.inner.capture_other_game_rgba8(game, size)?
+        };
+        Ok(image)
     }
 
     /// Captures a PNG screenshot of `studio`'s 3D Viewport Stage or `.glb` Inspector into a

@@ -503,6 +503,37 @@ fn invalid_material_or_combined_transform_is_not_published() {
     assert!(world.get::<&Children>(first).is_err());
 }
 
+/// A mesh flattened to nothing has no normals to light it by, so it is named before Play starts
+/// instead of being missing. A flat node with no mesh under it draws nothing either way.
+#[test]
+fn a_mesh_a_model_scales_to_nothing_is_refused_by_node() {
+    for (node, scale, refused) in [
+        (1, [1., 0., 1.], true),
+        (2, [0., 1., 1.], true),
+        (1, [1., -1., 1.], false),
+        (0, [0., 0., 0.], false),
+    ] {
+        let mut doc = model();
+        doc["nodes"][node]["scale"] = json!(scale);
+        let bytes = encode(&doc);
+        let mut world = World::new();
+        let entity = owner(&mut world, 7);
+        let request = [Request::new(7, entity, glb(&bytes))];
+        let checked = validate_meshes_3d(&world, &request);
+        if refused {
+            let error = checked.unwrap_err();
+            assert_eq!(error.code, "mesh_scale_zero", "{node} {scale:?}");
+            assert!(
+                error.path.ends_with("/glb#nodes[1]/scale"),
+                "{}",
+                error.path
+            );
+        } else {
+            checked.unwrap();
+        }
+    }
+}
+
 #[test]
 fn ignored_metadata_is_bounded_across_unique_files_but_shared_between_instances() {
     let mut source = model();

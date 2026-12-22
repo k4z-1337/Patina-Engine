@@ -957,16 +957,15 @@ fn a_shared_3d_map_refuses_what_needs_a_2d_one() {
             .unwrap();
         let data = tempfile::tempdir().unwrap();
         studio.pin_store_root = Some(data.path().to_owned());
-        let hint = studio.no_game_reason().unwrap();
+        let hint = studio.no_export_reason().unwrap();
         let mut agent = Client::with_grants(studio, sessions, "agent", true, true);
         let view = agent.read(studio);
         let start = json!({"op":"viewport.studio","controls":{"playing":true}});
         let play = |dry_run: bool| super::request(&view, start.clone(), dry_run);
-        // `Sky` is an empty 3D map with no `engine.camera3d`: both dry-run and commit refuse
-        // with `studio_play_failed`, while `play.ticks` when stopped refuses with `studio_not_playing`.
+        // The map has no camera, which is all that keeps a 3D one from playing.
         for args in [play(true), play(false)] {
             let error = agent.viewport(studio, args, false);
-            assert_eq!(error["code"], "studio_play_failed", "{error}");
+            assert_eq!(error["code"], "no_active_camera", "{error}");
         }
         let error = agent.viewport(studio, json!({"play":{"ticks":1}}), false);
         assert_eq!(error["code"], "studio_not_playing", "{error}");

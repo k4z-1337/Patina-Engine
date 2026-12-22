@@ -8,8 +8,9 @@ use egui::{
     Align2, Area, FontId, Frame, Id, Margin, Rect, Sense, Stroke, Ui, WidgetInfo, accesskit::Role,
     vec2,
 };
+use engine_scene::document::Space;
 use engine_scene::first_steps::{FirstSteps, PAINT_GOAL, Step};
-use engine_scene::viewport::studio::StudioPatch;
+use engine_scene::viewport::{gizmo3d::document_space, studio::StudioPatch};
 
 const ROW: f32 = 20.;
 /// The card's height with all seven rows, its header, bar and margins.
@@ -149,7 +150,7 @@ pub(crate) fn card(ctx: &egui::Context, s: &mut StudioState, state: &mut StudioU
     }
     state.visible_panels.push("first_steps");
     let steps = s.first_steps().clone();
-    let flat = s.no_game_reason().is_none();
+    let flat = document_space(&s.doc) == Space::TwoD;
     let p = palette_for(s.theme);
     let done = steps.completed();
     let frame = Frame::popup(&ctx.global_style())
