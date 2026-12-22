@@ -37,6 +37,7 @@ use egui::{
     RichText, Sense, Stroke, StrokeKind, Ui, WidgetInfo, vec2,
 };
 use engine_scene::document::Space;
+use engine_scene::viewport::gizmo3d::document_space;
 use engine_scene::{FieldKind, FieldSpec, ProblemSeverity, SceneEntityId};
 use glam::{IVec2, Vec2};
 use serde_json::{Value, json};
@@ -562,6 +563,13 @@ fn draw_studio_ui_frame(
         ui_state.last_painted_tile = None;
         ui_state.dragging_entity = None;
         if let Some(pid) = ui_state.dragging_prefab.take() {
+            let in_3d = document_space(&studio.doc) == Space::ThreeD;
+            let ground = in_3d
+                .then(|| {
+                    let at = ctx.input(|i| i.pointer.latest_pos())?;
+                    crate::gizmo3d_ui::ground_under_pointer(studio, ui_state.viewport_rect?, at)
+                })
+                .flatten();
             let drop_pos = if studio.view_3d_active() && studio.pie.is_none() {
                 ui_state.hovered_world_pos.or_else(|| {
                     let rect = ui_state.viewport_rect?;
@@ -571,7 +579,11 @@ fn draw_studio_ui_frame(
             } else {
                 ui_state.hovered_world_pos
             };
-            if let Some(world_pos) = drop_pos {
+            if let Some(ground) = ground {
+                if let Err(error) = studio.place_prefab_on_ground(&pid, ground) {
+                    studio.last_error_banner = Some(error.to_string());
+                }
+            } else if let Some(world_pos) = drop_pos {
                 if let Err(error) = studio.place_prefab_at(&pid, world_pos) {
                     studio.last_error_banner = Some(error.to_string());
                 }
@@ -580,21 +592,18 @@ fn draw_studio_ui_frame(
                     ctx.input(|i| i.pointer.latest_pos().is_some_and(|p| r.contains(p)))
                 })
             {
-                if let Some(prefab) = studio.prefabs.get(&pid)
-                    && let Err(error) = prefab.require_2d()
-                {
-                    studio.last_error_banner = Some(error.to_string());
-                } else {
-                    studio.last_error_banner = Some(
-                        if engine_scene::viewport::gizmo3d::document_space(&studio.doc)
-                            == engine_scene::document::Space::ThreeD
-                        {
-                            "2D prefab placement is unavailable in a 3D scene.".to_owned()
-                        } else {
-                            "Point the 3D camera ray at the XY plane (z = 0) within ±10,000 to drop a prefab.".to_owned()
-                        },
-                    );
-                }
+                let space = document_space(&studio.doc);
+                let refused = studio
+                    .prefabs
+                    .get(&pid)
+                    .and_then(|prefab| prefab.require_space(space).err());
+                studio.last_error_banner = Some(match refused {
+                    Some(error) => error.to_string(),
+                    None if in_3d => {
+                        "Point at the ground (y = 0) within ±10,000 m to drop a prefab.".to_owned()
+                    }
+                    None => "Point the 3D camera ray at the XY plane (z = 0) within ±10,000 to drop a prefab.".to_owned(),
+                });
             }
         }
     }
@@ -2090,8 +2099,12 @@ fn draw_prefab_browser(
                             .clicked()
                         {
                             studio.selected_prefab_id = pid.clone();
-                            let target = studio.camera_center();
-                            if let Ok(new_id) = studio.place_prefab_at(&pid, target) {
+                            let placed = if document_space(&studio.doc) == Space::ThreeD {
+                                studio.place_prefab_in_view(&pid)
+                            } else {
+                                studio.place_prefab_at(&pid, studio.camera_center())
+                            };
+                            if let Ok(new_id) = placed {
                                 studio.selected_entity = Some(new_id);
                                 studio.execute_command_action(CommandAction::SelectTool(
                                     StudioTool::Move,
@@ -2128,13 +2141,18 @@ fn draw_entity_hierarchy(ui: &mut Ui, studio: &mut StudioState) {
             .color(p.text_primary),
     );
 
+    let space = document_space(&studio.doc);
+    if space == Space::ThreeD && studio.pie.is_none() {
+        draw_add_object_3d(ui, studio);
+    }
+
     let rows: Vec<(SceneEntityId, String, String, Vec2)> = studio
         .doc
         .entities
         .iter()
         .map(|(&id, rec)| {
             let resolved = rec
-                .resolve_components(&studio.registry, &studio.prefabs)
+                .resolve_components_in(space, &studio.registry, &studio.prefabs)
                 .unwrap_or_default();
             let label = entity_short_name(&resolved);
             let kind = rec.prefab.clone().unwrap_or_else(|| "custom".to_owned());
@@ -2152,9 +2170,73 @@ fn draw_entity_hierarchy(ui: &mut Ui, studio: &mut StudioState) {
         }
         if row_resp.double_clicked() {
             studio.select_entity(Some(id), false);
-            studio.focus_camera(xy);
+            frame_entity(studio, xy);
         }
     }
+}
+
+/// Brings the selected entity, at `xy` of a 2D map, into view.
+fn frame_entity(studio: &mut StudioState, xy: Vec2) {
+    if document_space(&studio.doc) == Space::ThreeD {
+        crate::gizmo3d_ui::frame_selection_3d(studio);
+    } else {
+        studio.focus_camera(xy);
+    }
+}
+
+/// Adds an object to a 3D map, which has no tiles or starter pack to begin from.
+fn draw_add_object_3d(ui: &mut Ui, studio: &mut StudioState) {
+    use engine_scene::scene3d::{CAMERA, LIGHT, MESH};
+    let menu = ui.menu_button("+ Add object", |ui| {
+        // At heights that leave a box standing on the ground, and the others clear of it.
+        for (label, component, height) in [
+            ("Box", Some(MESH), 0.5),
+            ("Light", Some(LIGHT), 4.0),
+            ("Camera", Some(CAMERA), 1.5),
+            ("Empty object", None, 0.0),
+        ] {
+            if ui.button(label).clicked() {
+                if let Err(error) = studio.add_object_3d(label, component, height) {
+                    studio.last_error_banner = Some(error.to_string());
+                }
+                ui.close();
+            }
+        }
+    });
+    menu.response
+        .on_hover_text("Add it in the middle of the 3D view");
+}
+
+/// Adds any component a 3D map can use to `entity`, with its default values.
+fn draw_add_component_3d(
+    ui: &mut Ui,
+    studio: &mut StudioState,
+    entity: SceneEntityId,
+    resolved: &std::collections::BTreeMap<String, Value>,
+) {
+    ui.menu_button("Add component", |ui| {
+        let mut chosen = None;
+        for desc in studio.registry.iter() {
+            if resolved.contains_key(desc.stable_id) || desc.check_add(Space::ThreeD).is_err() {
+                continue;
+            }
+            // Setting one field to its default adds the component, as over MCP.
+            let Some(field) = desc.fields_in(Space::ThreeD).next() else {
+                continue;
+            };
+            if ui.button(desc.display_name).clicked() {
+                let value = desc.default_for(Space::ThreeD)[field.name].clone();
+                chosen = Some((desc.stable_id, field.name, value));
+                ui.close();
+            }
+        }
+        if let Some((component, field, value)) = chosen {
+            studio.last_error_banner = studio
+                .set_entity_property(entity, component, field, value, None)
+                .err()
+                .map(|error| error.to_string());
+        }
+    });
 }
 
 // ---------------- Dynamic ComponentRegistry + FieldSpec Inspector (`T-25` Card Style) ----------------
@@ -2247,14 +2329,19 @@ fn draw_inspector_panel(
             }
         }
         if studio.pie.is_none() {
-            // The preview belongs to the tab, even without a saved network preset.
-            ui.collapsing("Play x2 · movement sandbox", |ui| {
-                net_panel::draw_pair(ui, studio)
-            });
-            for field in engine_scene::metadata::FIELDS
-                .iter()
-                .filter(|f| f.name != engine_scene::metadata::SCENE_ID.name)
+            use engine_scene::metadata::{PROPERTIES, SCENE_ID};
+            let space = document_space(&studio.doc);
+            if space == Space::TwoD {
+                // The preview belongs to the tab, even without a saved network preset.
+                ui.collapsing("Play x2 · movement sandbox", |ui| {
+                    net_panel::draw_pair(ui, studio)
+                });
+            }
+            for field in PROPERTIES
+                .fields_in(space)
+                .filter(|f| f.name != SCENE_ID.name)
             {
+                let field = &field;
                 ui.separator();
                 let Some(current) = studio.doc.properties.get(field.name).cloned() else {
                     if ui
@@ -2391,7 +2478,7 @@ fn draw_inspector_panel(
                             .on_hover_text("Center viewport camera on this entity")
                             .clicked()
                         {
-                            studio.focus_camera(extract_xy(&resolved));
+                            frame_entity(studio, extract_xy(&resolved));
                         }
                         let del_r = ui.small_button(RichText::new("Delete").color(p.error));
                         paint_focus_ring(ui, &del_r, studio.theme);
@@ -2408,8 +2495,206 @@ fn draw_inspector_panel(
 
     ui.add_space(8.0);
 
+    let space = document_space(&studio.doc);
+    if space == Space::ThreeD {
+        if studio.pie.is_none() {
+            draw_add_component_3d(ui, studio, entity_id, &resolved);
+        }
+    } else {
+        draw_2d_sections(
+            ui,
+            studio,
+            ui_state,
+            entity_id,
+            &rec_snapshot,
+            &resolved,
+            &ent_title,
+        );
+    }
+    let mut pending_edit: Option<(String, String, Value, Option<u64>)> = None;
+    let mut pending_reset: Option<(String, String)> = None;
+    let mut pending_remove: Option<String> = None;
+    let mut pending_open_glb: Option<String> = None;
+    let mut pending_model: Option<String> = None;
+
+    for (comp_id, comp_val) in &resolved {
+        if comp_id == "patina.behavior" {
+            continue;
+        }
+        let Some(desc) = studio.registry.get(comp_id).copied() else {
+            ui.collapsing(format!("Unsupported Component ({comp_id})"), |ui| {
+                ui.monospace(comp_val.to_string());
+            });
+            continue;
+        };
+
+        egui::CollapsingHeader::new(
+            RichText::new(desc.display_name)
+                .strong()
+                .size(14.5)
+                .color(p.text_primary),
+        )
+        .id_salt(("inspector_comp", entity_id.0, comp_id.as_str()))
+        .default_open(true)
+        .show(ui, |ui| {
+            let own = rec_snapshot.components.get(comp_id);
+            // The entity's own data can be removed here; a prefab's in the prefab.
+            let own_unused = own.and_then(|own| unused_in(space, &desc, own));
+            let removable = own_unused.is_some() && studio.pie.is_none();
+            if let Some(why) = own_unused.or_else(|| unused_in(space, &desc, comp_val)) {
+                ui.colored_label(ui.visuals().warn_fg_color, why);
+                if removable && ui.button("Remove component").clicked() {
+                    pending_remove = Some(comp_id.clone());
+                }
+            }
+            for field in desc.fields_in(space) {
+                if field.hidden && studio.ui_mode == UiMode::Simple {
+                    continue;
+                }
+                let is_overridden = rec_snapshot
+                    .components
+                    .get(comp_id)
+                    .and_then(|c| c.get(field.name))
+                    .is_some();
+
+                let current_val = comp_val
+                    .get(field.name)
+                    .cloned()
+                    .unwrap_or_else(|| (field.default_value)());
+                let def_val = (field.default_value)();
+                let locked = desc.creation_only(space, field.name, own);
+
+                // Stacked label + Reset header row so sliders and inputs NEVER clip!
+                ui.horizontal(|ui| {
+                    if is_overridden {
+                        let (dr, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+                        ui.painter().circle_filled(dr.center(), 3.0, p.copper);
+                    }
+                    let lbl_col = if is_overridden {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    };
+                    ui.label(RichText::new(field.label).size(13.0).color(lbl_col))
+                        .on_hover_text(format!(
+                            "{}\nDefault: {}\nField: `{}.{}`",
+                            field.tooltip, def_val, comp_id, field.name
+                        ));
+
+                    if let Some(detail) = locked {
+                        draw_creation_only_note(ui, field.label, detail, p.text_secondary);
+                    } else if is_overridden {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let rst = ui.add(
+                                egui::Button::new(
+                                    RichText::new("Reset").size(12.0).color(p.accent_text),
+                                )
+                                .frame(false),
+                            );
+                            rst.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::Button,
+                                    true,
+                                    format!("Reset {} to default", field.label),
+                                )
+                            });
+                            paint_focus_ring(ui, &rst, studio.theme);
+                            if rst
+                                .on_hover_text("Revert property to prefab default")
+                                .clicked()
+                            {
+                                pending_reset = Some((comp_id.clone(), field.name.to_owned()));
+                            }
+                        });
+                    }
+                });
+
+                let widget_scope = (&studio.files.project_root, &studio.scene_path);
+                let document_widget = ui.make_persistent_id(widget_scope);
+                if let Some((new_val, drag_grp)) = ui
+                    .push_id(document_widget, |ui| {
+                        render_component_field(
+                            ui,
+                            space,
+                            entity_id,
+                            &desc,
+                            &field,
+                            own,
+                            comp_val,
+                            &current_val,
+                            ui_state,
+                            &mut || studio.start_gesture(),
+                        )
+                    })
+                    .inner
+                {
+                    pending_edit =
+                        Some((comp_id.clone(), field.name.to_owned(), new_val, drag_grp));
+                }
+                if matches!(field.kind, FieldKind::Asset { .. })
+                    && let Some(asset_path) = current_val.as_str()
+                    && crate::glb_inspector::draw_inline_asset_card(
+                        ui,
+                        studio,
+                        &mut ui_state.glb_inspector,
+                        asset_path,
+                    )
+                {
+                    pending_open_glb = Some(asset_path.trim().to_owned());
+                }
+                if studio.pie.is_none()
+                    && comp_id == engine_scene::scene3d::MESH
+                    && field.name == "glb"
+                {
+                    let models = studio.project_models();
+                    ui.add_enabled_ui(!models.is_empty(), |ui| {
+                        let menu = ui.menu_button("Choose model…", |ui| {
+                            for path in models {
+                                if ui.button(&path).clicked() {
+                                    pending_model = Some(path);
+                                    ui.close();
+                                }
+                            }
+                        });
+                        menu.response.on_disabled_hover_text(
+                            "Copy a .glb file into the project folder to choose it here.",
+                        );
+                    });
+                }
+                ui.add_space(4.0);
+            }
+        });
+        ui.separator();
+    }
+
+    if let Some(path) = pending_model {
+        if let Err(error) = studio.use_model(entity_id, &path) {
+            studio.last_error_banner = Some(error.to_string());
+        }
+    } else if let Some(component) = pending_remove {
+        remove_component(studio, entity_id, component);
+    } else if let Some((cid, fname)) = pending_reset {
+        let _ = studio.reset_property_to_default(entity_id, &cid, &fname);
+    } else if let Some((cid, fname, val, grp)) = pending_edit {
+        let _ = studio.set_entity_property(entity_id, &cid, &fname, val, grp);
+    } else if let Some(glb_path) = pending_open_glb {
+        studio.open_project_file(&glb_path);
+    }
+}
+
+/// The Inspector's cards for what only a 2D map has: behaviors, animation, brains, 2D lights
+/// and the like.
+fn draw_2d_sections(
+    ui: &mut Ui,
+    studio: &mut StudioState,
+    ui_state: &mut StudioUiInteraction,
+    entity_id: SceneEntityId,
+    rec_snapshot: &engine_scene::document::EntityRecord,
+    resolved: &std::collections::BTreeMap<String, Value>,
+    ent_title: &str,
+) {
     // Patina Script (`patina.behavior`) card + `+ Add behavior` picker (`T-21` S1)!
-    crate::script_ui::draw_inspector_behavior_section(ui, studio, entity_id, &resolved, &ent_title);
+    crate::script_ui::draw_inspector_behavior_section(ui, studio, entity_id, resolved, ent_title);
 
     if studio.pie.is_none() {
         use engine_scene::starter::platformer::COMPONENT;
@@ -2531,149 +2816,6 @@ fn draw_inspector_panel(
             }
         });
     }
-    let mut pending_edit: Option<(String, String, Value, Option<u64>)> = None;
-    let mut pending_reset: Option<(String, String)> = None;
-    let mut pending_remove: Option<String> = None;
-    let mut pending_open_glb: Option<String> = None;
-
-    for (comp_id, comp_val) in &resolved {
-        if comp_id == "patina.behavior" {
-            continue;
-        }
-        let Some(desc) = studio.registry.get(comp_id).copied() else {
-            ui.collapsing(format!("Unsupported Component ({comp_id})"), |ui| {
-                ui.monospace(comp_val.to_string());
-            });
-            continue;
-        };
-
-        egui::CollapsingHeader::new(
-            RichText::new(desc.display_name)
-                .strong()
-                .size(14.5)
-                .color(p.text_primary),
-        )
-        .id_salt(("inspector_comp", entity_id.0, comp_id.as_str()))
-        .default_open(true)
-        .show(ui, |ui| {
-            let own = rec_snapshot.components.get(comp_id);
-            // The entity's own data can be removed here; a prefab's in the prefab.
-            let own_unused = own.and_then(|own| unused_in_2d(&desc, own));
-            let removable = own_unused.is_some() && studio.pie.is_none();
-            if let Some(why) = own_unused.or_else(|| unused_in_2d(&desc, comp_val)) {
-                ui.colored_label(ui.visuals().warn_fg_color, why);
-                if removable && ui.button("Remove component").clicked() {
-                    pending_remove = Some(comp_id.clone());
-                }
-            }
-            for field in desc.fields_in(Space::TwoD) {
-                if field.hidden && studio.ui_mode == UiMode::Simple {
-                    continue;
-                }
-                let is_overridden = rec_snapshot
-                    .components
-                    .get(comp_id)
-                    .and_then(|c| c.get(field.name))
-                    .is_some();
-
-                let current_val = comp_val
-                    .get(field.name)
-                    .cloned()
-                    .unwrap_or_else(|| (field.default_value)());
-                let def_val = (field.default_value)();
-                let locked = desc.creation_only(Space::TwoD, field.name, own);
-
-                // Stacked label + Reset header row so sliders and inputs NEVER clip!
-                ui.horizontal(|ui| {
-                    if is_overridden {
-                        let (dr, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
-                        ui.painter().circle_filled(dr.center(), 3.0, p.copper);
-                    }
-                    let lbl_col = if is_overridden {
-                        p.text_primary
-                    } else {
-                        p.text_secondary
-                    };
-                    ui.label(RichText::new(field.label).size(13.0).color(lbl_col))
-                        .on_hover_text(format!(
-                            "{}\nDefault: {}\nField: `{}.{}`",
-                            field.tooltip, def_val, comp_id, field.name
-                        ));
-
-                    if let Some(detail) = locked {
-                        draw_creation_only_note(ui, field.label, detail, p.text_secondary);
-                    } else if is_overridden {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let rst = ui.add(
-                                egui::Button::new(
-                                    RichText::new("Reset").size(12.0).color(p.accent_text),
-                                )
-                                .frame(false),
-                            );
-                            rst.widget_info(|| {
-                                WidgetInfo::labeled(
-                                    Role::Button,
-                                    true,
-                                    format!("Reset {} to default", field.label),
-                                )
-                            });
-                            paint_focus_ring(ui, &rst, studio.theme);
-                            if rst
-                                .on_hover_text("Revert property to prefab default")
-                                .clicked()
-                            {
-                                pending_reset = Some((comp_id.clone(), field.name.to_owned()));
-                            }
-                        });
-                    }
-                });
-
-                let widget_scope = (&studio.files.project_root, &studio.scene_path);
-                let document_widget = ui.make_persistent_id(widget_scope);
-                if let Some((new_val, drag_grp)) = ui
-                    .push_id(document_widget, |ui| {
-                        render_component_field(
-                            ui,
-                            entity_id,
-                            &desc,
-                            &field,
-                            own,
-                            &current_val,
-                            ui_state,
-                            &mut || studio.start_gesture(),
-                        )
-                    })
-                    .inner
-                {
-                    pending_edit =
-                        Some((comp_id.clone(), field.name.to_owned(), new_val, drag_grp));
-                }
-                if matches!(field.kind, FieldKind::Asset { .. })
-                    && let Some(asset_path) = current_val.as_str()
-                    && crate::glb_inspector::draw_inline_asset_card(
-                        ui,
-                        studio,
-                        &mut ui_state.glb_inspector,
-                        asset_path,
-                    )
-                {
-                    pending_open_glb = Some(asset_path.trim().to_owned());
-                }
-                ui.add_space(4.0);
-            }
-        });
-        ui.separator();
-    }
-
-    if let Some(component) = pending_remove {
-        remove_component(studio, entity_id, component);
-    } else if let Some((cid, fname)) = pending_reset {
-        let _ = studio.reset_property_to_default(entity_id, &cid, &fname);
-    } else if let Some((cid, fname, val, grp)) = pending_edit {
-        let _ = studio.set_entity_property(entity_id, &cid, &fname, val, grp);
-    } else if let Some(glb_path) = pending_open_glb {
-        studio.open_project_file(&glb_path);
-    }
 }
 
 /// Removes the entity's own `component` through the shared, undoable `component.remove`, and
@@ -2699,17 +2841,21 @@ fn remove_component(studio: &mut StudioState, entity: SceneEntityId, component: 
     studio.last_error_banner = refused.map(|error| error.to_string());
 }
 
-/// Why a 2D map cannot use component `desc`, or a field `stored` holds, if so: the words its
-/// validation gives.
-fn unused_in_2d(desc: &engine_scene::ComponentDescriptor, stored: &Value) -> Option<String> {
-    if let Err(refused) = desc.check_space(Space::TwoD) {
+/// Why a map in `space` cannot use component `desc`, or a field `stored` holds, if so: the words
+/// its validation gives.
+fn unused_in(
+    space: Space,
+    desc: &engine_scene::ComponentDescriptor,
+    stored: &Value,
+) -> Option<String> {
+    if let Err(refused) = desc.check_space(space) {
         return Some(refused.to_string());
     }
     desc.fields
         .iter()
-        .filter(|f| desc.effective_field(Space::TwoD, f.name).is_none())
+        .filter(|f| desc.effective_field(space, f.name).is_none())
         .find_map(|f| {
-            let refused = desc.validate_field_in(Space::TwoD, f.name, stored.get(f.name)?);
+            let refused = desc.validate_field_in(space, f.name, stored.get(f.name)?);
             refused.err().map(|e| e.to_string())
         })
 }
@@ -2773,26 +2919,25 @@ pub(crate) fn draw_creation_only_note(
     });
 }
 
-/// Draws one field of a component whose own object on the entity or prefab is `stored`, and
-/// returns the edit made, if any. A creation-only field is shown as its value's text. While its
+/// Draws one field of a component whose own object on the entity or prefab is `stored` and which
+/// is `whole` with every default filled in, and returns the edit made, if any. A creation-only field is shown as its value's text. While its
 /// stored value is one its check refuses, it is edited as a draft and applied once: the first
 /// valid value fixes the field, so a value passed through on the way must not be taken.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_component_field(
     ui: &mut Ui,
+    space: Space,
     entity_id: SceneEntityId,
     desc: &engine_scene::ComponentDescriptor,
     field: &FieldSpec,
     stored: Option<&Value>,
+    whole: &Value,
     current_val: &Value,
     ui_state: &mut StudioUiInteraction,
     alloc_group: &mut dyn FnMut() -> u64,
 ) -> Option<(Value, Option<u64>)> {
     let comp_id = desc.stable_id;
-    if desc
-        .creation_only(Space::TwoD, field.name, stored)
-        .is_some()
-    {
+    if desc.creation_only(space, field.name, stored).is_some() {
         // As text: an editing widget rounds or clamps what it shows, and then begins a gesture.
         let text = match current_val {
             Value::String(text) if !text.is_empty() => text.clone(),
@@ -2801,8 +2946,35 @@ pub(crate) fn render_component_field(
         ui.add(egui::Label::new(RichText::new(text).monospace()).wrap());
         return None;
     }
-    if desc.creation_only(Space::TwoD, field.name, None).is_some() {
+    if desc.creation_only(space, field.name, None).is_some() {
         return draft_and_apply(ui, entity_id, comp_id, field, current_val);
+    }
+    if matches!(field.kind, FieldKind::String | FieldKind::Asset { .. }) {
+        // The component's rules too, where they are about this field.
+        let judge = |value: &Value| {
+            field.validate(comp_id, value)?;
+            let mut whole = whole.clone();
+            if let Some(whole) = whole.as_object_mut() {
+                whole.insert(field.name.to_owned(), value.clone());
+            }
+            match desc.validate_resolved_object_in(space, &whole) {
+                Err(engine_scene::SceneSdkError::FieldInvalid(refused))
+                    if refused.field == field.name =>
+                {
+                    Err(engine_scene::SceneSdkError::FieldInvalid(refused))
+                }
+                _ => Ok(()),
+            }
+        };
+        return text_field(
+            ui,
+            (entity_id, comp_id),
+            field,
+            current_val,
+            &judge,
+            ui_state,
+            alloc_group,
+        );
     }
     render_field_widget(
         ui,
@@ -2814,6 +2986,51 @@ pub(crate) fn render_component_field(
         alloc_group,
     )
 }
+
+/// A line of text or a path. What `judge` refuses, such as a path typed as far as `mod`, stays in
+/// the box with the reason until it is finished. Accepted text is written as it is typed.
+fn text_field(
+    ui: &mut Ui,
+    (entity, component): (SceneEntityId, &str),
+    field: &FieldSpec,
+    current_val: &Value,
+    judge: &dyn Fn(&Value) -> Result<(), engine_scene::SceneSdkError>,
+    ui_state: &mut StudioUiInteraction,
+    alloc_group: &mut dyn FnMut() -> u64,
+) -> Option<(Value, Option<u64>)> {
+    let stored = current_val.as_str().unwrap_or("").to_owned();
+    let held = ui.make_persistent_id(("refused_text", entity.0, component, field.name));
+    let refused = ui
+        .data(|d| d.get_temp::<(String, String)>(held))
+        .filter(|(from, _)| *from == stored);
+    let mut text = refused.map_or_else(|| stored.clone(), |(_, typed)| typed);
+    let edit = ui.add(
+        egui::TextEdit::singleline(&mut text)
+            .desired_width(f32::INFINITY)
+            .id_salt(("str_field", entity.0, component, field.name)),
+    );
+    let forget = |ui: &Ui| ui.data_mut(|d| d.remove::<(String, String)>(held));
+    if text == stored {
+        forget(ui);
+        return None;
+    }
+    if let Err(problem) = judge(&json!(text)) {
+        ui.data_mut(|d| d.insert_temp(held, (stored, text)));
+        ui.colored_label(ui.visuals().warn_fg_color, format!("Not saved. {problem}"));
+        if ui.button("Put back").clicked() {
+            forget(ui);
+        }
+        return None;
+    }
+    // Finished, or accepted now that another field changed.
+    forget(ui);
+    let group = Some(ui_state.typing_group(edit.id, alloc_group));
+    Some((json!(text), group))
+}
+
+/// The decimals a slider shows, and the largest change its rounding makes.
+const SLIDER_DECIMALS: usize = 2;
+const SLIDER_ROUNDING: f64 = 0.005_01;
 
 /// The decimals the rotation and direction fields show. Leaving one parses its text again, so a
 /// smaller change then is that rounding and not an edit.
@@ -3039,8 +3256,10 @@ pub(crate) fn render_field_widget(
             let resp = if let (Some(lo), Some(hi)) = (min, max) {
                 ui.add(
                     egui::Slider::new(&mut v, lo..=hi)
+                        // Not `Always`, which rounds the stored value just by drawing it.
+                        .clamping(egui::SliderClamping::Edits)
                         .step_by(step)
-                        .max_decimals(2)
+                        .max_decimals(SLIDER_DECIMALS)
                         .suffix(suffix),
                 )
             } else {
@@ -3049,7 +3268,13 @@ pub(crate) fn render_field_widget(
             if resp.hovered() || resp.has_focus() {
                 resp.clone().on_hover_text(field.tooltip);
             }
-            if resp.changed() && (v - orig).abs() > 1e-6 {
+            // Leaving a slider's number parses the text it shows, which is rounded.
+            let least = if min.is_some() && max.is_some() {
+                SLIDER_ROUNDING
+            } else {
+                1e-6
+            };
+            if resp.changed() && (v - orig).abs() > least {
                 let grp = Some(
                     *ui_state
                         .active_pointer_group
@@ -3224,17 +3449,15 @@ pub(crate) fn render_field_widget(
             }
         }
         FieldKind::String | FieldKind::Asset { .. } => {
-            let mut s = current_val.as_str().unwrap_or("").to_owned();
-            let orig = s.clone();
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut s)
-                    .desired_width(f32::INFINITY)
-                    .id_salt(("str_field", entity_id.0, comp_id, field.name)),
+            return text_field(
+                ui,
+                (entity_id, comp_id),
+                field,
+                current_val,
+                &|value| field.validate(comp_id, value),
+                ui_state,
+                alloc_group,
             );
-            if resp.changed() && s != orig {
-                let grp = Some(ui_state.typing_group(resp.id, alloc_group));
-                return Some((json!(s), grp));
-            }
         }
         FieldKind::Text => {
             let mut s = current_val.as_str().unwrap_or("").to_owned();
@@ -5188,6 +5411,8 @@ fn draw_reconnect_digest_game_frame_preview(
 
 #[cfg(test)]
 mod reflected_json_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod scene_3d_tests;
 #[cfg(test)]
 pub(crate) mod viewport_tests;
 

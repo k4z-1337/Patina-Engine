@@ -72,6 +72,10 @@ All notable changes to the engine repository are documented in this file.
     scripts too.
   - Creating a prefab or a map takes a `space`, `2d` unless given. `3d` is refused for
     now with `prefab_space_unsupported` or `scene_space_unsupported`.
+- Studio's Inspector no longer changes a value by showing it. A slider rounded a stored
+  number to two decimals as soon as the object was selected, which made an edit nobody
+  asked for. Text that a field refuses now stays in its box with the reason, and
+  **Put back** returns to the stored value.
 - An edit that newly breaks a rule between two fields of a component, such as a value
   that must stay below another, is refused with that rule's reason. A batch is judged
   by what it leaves. A component already broken in the file can still be repaired one

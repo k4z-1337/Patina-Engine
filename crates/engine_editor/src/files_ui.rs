@@ -394,7 +394,7 @@ impl FileIntent {
             Self::Open(path) => studio.open_project_file(&path),
             Self::Beside(path) => studio.open_project_file_beside_map(&path),
             Self::Place(id) => {
-                if let Err(error) = studio.place_prefab_at(&id, studio.cursor_cell_center()) {
+                if let Err(error) = studio.place_prefab_in_view(&id) {
                     studio.last_error_banner = Some(error.to_string());
                 }
                 studio.scripts.surface = WorkspaceSurface::Map;
