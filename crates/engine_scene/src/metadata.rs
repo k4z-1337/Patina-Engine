@@ -75,6 +75,7 @@ pub(crate) fn read_game_projection(
 }
 
 pub const FIELDS: &[FieldSpec] = &[
+    SPACE,
     SCENE_ID,
     GAME_PROJECTION,
     crate::camera_shakes::PROPERTY,
@@ -93,8 +94,8 @@ pub const FIELDS: &[FieldSpec] = &[
 /// [`FIELDS`] described as a component's fields are, so the spaces a scene property is used in
 /// ([`ComponentDescriptor::field_spaces`], [`ComponentDescriptor::kinds_3d`]) are declared,
 /// published and checked the same way. It is not a registered component, and a scene may hold
-/// other properties too. Every property is for 2D scenes except `scene_id`, which names the
-/// scene in a save. `spaces` is [`Spaces::Any`] so that a property may be used in 3D at all.
+/// other properties too. Every property is for 2D scenes except `space` itself and `scene_id`,
+/// which names the scene in a save. `spaces` is [`Spaces::Any`] so that a property may be used in 3D at all.
 pub const PROPERTIES: ComponentDescriptor = ComponentDescriptor {
     stable_id: "scene.properties",
     display_name: "Scene properties",
@@ -147,24 +148,14 @@ pub const PREFAB_SPACE: FieldSpec = FieldSpec {
     ..FieldSpec::BASE
 };
 
-/// Scene properties the engine owns that are not yet published in [`FIELDS`]: their edit
-/// policy is enforced on every edit, but they are not offered as properties to add and do not
-/// appear in discovery. Scene version 4 stores [`SPACE`]; it moves into [`FIELDS`] once a host
-/// can create a 3D scene.
-pub const RESERVED: &[FieldSpec] = &[SPACE];
-
 /// The scene properties chosen when a scene is created and never changed by an edit afterwards
-/// ([`EditPolicy::CreationOnly`]), from [`FIELDS`] and [`RESERVED`], each with the detail its
-/// refusal carries. A creator that copies outside data into properties checks these against
+/// ([`EditPolicy::CreationOnly`]), from [`FIELDS`], each with the detail its refusal carries. A creator that copies outside data into properties checks these against
 /// their specs, since no edit can repair one afterwards.
 pub(crate) fn creation_only() -> impl Iterator<Item = (&'static FieldSpec, FieldDetail)> {
-    FIELDS
-        .iter()
-        .chain(RESERVED)
-        .filter_map(|spec| match spec.edit {
-            EditPolicy::CreationOnly(detail) => Some((spec, detail)),
-            EditPolicy::Editable => None,
-        })
+    FIELDS.iter().filter_map(|spec| match spec.edit {
+        EditPolicy::CreationOnly(detail) => Some((spec, detail)),
+        EditPolicy::Editable => None,
+    })
 }
 
 /// [`validate_in`] for a 2D scene.
@@ -214,10 +205,7 @@ impl SceneDocument {
         field: &str,
         value: Option<&Value>,
     ) -> Result<(), SceneSdkError> {
-        if let Some(spec) = FIELDS
-            .iter()
-            .chain(RESERVED)
-            .find(|spec| spec.name == field)
+        if let Some(spec) = FIELDS.iter().find(|spec| spec.name == field)
             && let EditPolicy::CreationOnly(detail) = spec.edit
         {
             return Err(SceneSdkError::FieldInvalid(Box::new(FieldRefusal {

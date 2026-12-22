@@ -63,13 +63,12 @@ fn space_edits_are_refused_typed_previewed_or_applied_and_change_nothing() {
     let mut c = open(project.path(), true);
     let initial = c.call("scene_properties", json!({}), true);
     assert!(initial["properties"].get("space").is_none());
-    // Reserved until the scene format stores it: not offered as a property to add.
-    assert!(
-        initial["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|f| f["key"] != "space")
+    // Listed as what no edit sets, so an agent need not try one to learn it.
+    let fields = initial["fields"].as_array().unwrap();
+    let space = fields.iter().find(|f| f["key"] == "space").unwrap();
+    assert_eq!(
+        space["schema"],
+        json!({"type":"string","enum":["2d","3d"],"readOnly":true,"x-patina-creation-only":true})
     );
 
     for value in [json!("3d"), json!("2d"), Value::Null] {

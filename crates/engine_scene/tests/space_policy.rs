@@ -198,9 +198,12 @@ fn the_reflected_space_spec_is_creation_only_and_matches_the_space_type() {
         serde_json::to_value(FieldDetail::PrefabSpaceImmutable).unwrap(),
         json!({"code": "prefab_space_immutable"})
     );
-    // Reserved until the scene format that stores it: not offered as an addable property.
-    assert!(metadata::FIELDS.iter().all(|f| f.name != "space"));
-    assert!(metadata::RESERVED.iter().any(|f| f.name == "space"));
+    // Listed, so a reader learns what it is and that no edit sets it.
+    assert!(
+        metadata::FIELDS
+            .iter()
+            .any(|f| f.name == metadata::SPACE.name)
+    );
     // A stored document with a space still validates; only edits are refused.
     for doc in documents() {
         for (field, value) in &doc.properties {

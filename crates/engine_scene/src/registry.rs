@@ -772,7 +772,7 @@ pub enum EditPolicy {
     Editable,
     /// Chosen at creation and never changed by an edit afterwards: every set or remove is
     /// refused as [`SceneSdkError::FieldInvalid`] with this detail, including one that changes
-    /// nothing. A scene property ([`crate::metadata::FIELDS`], [`crate::metadata::RESERVED`])
+    /// nothing. A scene property ([`crate::metadata::FIELDS`])
     /// is chosen when the scene is created; a component field when its entity is
     /// (`entity.spawn`). [`ComponentDescriptor::check_set`] and
     /// [`ComponentDescriptor::check_remove`] are the component checks; a stored value that is
@@ -2319,17 +2319,11 @@ mod field_kind_tests {
             }
         }
         for field in crate::metadata::FIELDS {
+            let fixed = matches!(field.edit, EditPolicy::CreationOnly(d) if d.is_creation_only());
             assert_eq!(
-                field.edit,
-                EditPolicy::Editable,
+                fixed,
+                field.name == "space",
                 "scene.properties.{}",
-                field.name
-            );
-        }
-        for field in crate::metadata::RESERVED {
-            assert!(
-                matches!(field.edit, EditPolicy::CreationOnly(d) if d.is_creation_only()),
-                "{}",
                 field.name
             );
         }

@@ -801,11 +801,11 @@ fn every_built_in_component_says_where_it_is_used() {
 
 /// Registration checks a component's lists; the scene's properties are never registered.
 #[test]
-fn a_3d_scene_uses_only_the_scene_id_of_the_built_in_properties() {
+fn a_3d_scene_uses_only_its_space_and_scene_id_of_the_built_in_properties() {
     let properties = engine_scene::metadata::PROPERTIES;
     ComponentRegistry::new().register(properties);
     for field in properties.fields {
-        let spaces = if field.name == "scene_id" {
+        let spaces = if ["space", "scene_id"].contains(&field.name) {
             Spaces::Any
         } else {
             Spaces::TwoD

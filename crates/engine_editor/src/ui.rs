@@ -2374,6 +2374,20 @@ fn draw_inspector_panel(
             {
                 let field = &field;
                 ui.separator();
+                if let engine_scene::registry::EditPolicy::CreationOnly(detail) = field.edit {
+                    let stored = studio.doc.properties.get(field.name).cloned();
+                    let value = stored.unwrap_or_else(|| (field.default_value)());
+                    ui.horizontal(|ui| {
+                        ui.label(field.label).on_hover_text(field.tooltip);
+                        ui.label(
+                            value
+                                .as_str()
+                                .map_or_else(|| value.to_string(), str::to_uppercase),
+                        );
+                        draw_creation_only_note(ui, field.label, detail, p.text_secondary);
+                    });
+                    continue;
+                }
                 let Some(current) = studio.doc.properties.get(field.name).cloned() else {
                     if ui
                         .button(format!("Add {}", field.label))
