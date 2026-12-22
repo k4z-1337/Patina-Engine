@@ -2088,7 +2088,9 @@ fn a_3d_map_is_drawn_from_its_own_objects_and_their_prefabs() {
     let _gpu_lock = hold_headless_gpu();
     let expected_backend = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
     let required = expected_backend.is_some()
-        || std::env::var("ENGINE_GPU_TESTS").is_ok_and(|v| v == "1" || v == "true");
+        || std::env::var("ENGINE_GPU_TESTS")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut gpu = match PreviewRenderer3d::open_offscreen(480, 270) {
         Ok(gpu) => gpu,
         Err(err) => {
@@ -2097,8 +2099,12 @@ fn a_3d_map_is_drawn_from_its_own_objects_and_their_prefabs() {
             return;
         }
     };
-    if let Some(backend) = expected_backend {
-        assert_eq!(gpu.backend_name(), backend);
+    if let Some(exp) = expected_backend {
+        assert!(
+            gpu.backend_name().eq_ignore_ascii_case(&exp),
+            "expected GPU backend {exp}, got {}",
+            gpu.backend_name()
+        );
     }
 
     let registry = ComponentRegistry::with_engine_defaults();

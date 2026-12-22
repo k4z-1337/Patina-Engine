@@ -33,6 +33,7 @@ const MOVED: &[(&str, &str)] = &[
     ("viewport", "comment_paused"),
     ("viewport", "hidden_layers"),
     ("viewport", "locked_layers"),
+    ("viewport", "studio stats"),
     ("transaction_apply", "layer_locked"),
 ];
 
@@ -180,6 +181,28 @@ fn every_grant_and_archive_combination_fits_one_tools_list_response() {
         }
     }
     assert!(over.is_empty(), "oversize tools/list responses: {over:?}");
+}
+
+/// The limit counts the request's id, and clients may send a UUID or a large number.
+#[test]
+fn the_largest_tools_list_answers_long_request_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = discovery_client(root.path(), true, true, true);
+    for id in [
+        json!(1000),
+        json!(u64::MAX),
+        json!("123e4567-e89b-12d3-a456-426614174000"),
+    ] {
+        c.send(&json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":{}}));
+        let mut line = String::new();
+        assert_ne!(c.output.read_line(&mut line).unwrap(), 0, "server closed");
+        let listed: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(listed["id"], id);
+        let error = &listed["error"];
+        assert!(listed["result"]["tools"].is_array(), "id {id}: {error}");
+        // The line ends with a newline.
+        assert!(line.len() <= 32768, "id {id}: {} bytes", line.len());
+    }
 }
 
 // Independent copies of the previous summaries and input help. A removed word can

@@ -878,3 +878,26 @@ fn a_trashed_prefabs_name_can_be_used_again() {
     let error = edit(&mut c, built_in, true, false);
     assert_eq!(error["code"], "prefab_id_duplicate", "{error}");
 }
+
+/// A prefab file put back by another program has its ID again, before anything rescans.
+#[test]
+fn a_prefab_put_back_from_outside_keeps_its_id() {
+    const LAMP: &str = "prefabs/lamp.prefab.json";
+    const OTHER: &str = "prefabs/more/lamp.prefab.json";
+    let dir = project();
+    let root = dir.path();
+    let mut c = meadowbrook::open(root, true);
+    let make = json!({"op":"create","path":"lamp.prefab.json"});
+    edit(&mut c, make, false, true);
+    let text = fs::read(root.join(LAMP)).unwrap();
+    edit(&mut c, json!({"op":"trash","path":LAMP}), false, true);
+    let other = json!({"op":"create","path":OTHER});
+    edit(&mut c, other.clone(), true, true);
+    fs::write(root.join(LAMP), &text).unwrap();
+    for dry in [true, false] {
+        let error = edit(&mut c, other.clone(), dry, false);
+        assert_eq!(error["code"], "prefab_id_duplicate", "{error}");
+        assert!(error["actual"].as_str().unwrap().contains(LAMP), "{error}");
+        assert!(!root.join(OTHER).exists());
+    }
+}

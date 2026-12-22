@@ -564,6 +564,58 @@ fn a_3d_recovery_copy_is_refused_by_name_and_the_codes_are_documented() {
     }
 }
 
+/// An export issue's typed refusal names the codes of the rules between fields too.
+#[test]
+fn an_export_refusal_documents_every_code_of_a_3d_component() {
+    let project = meadowbrook_copy();
+    let mut c = open(project.path(), true);
+    for code in [
+        "vec3_not_unit",
+        "not_one_of",
+        "field_order_violation",
+        "required_in_mode",
+        "color_alpha_not_opaque",
+        "asset_extension",
+    ] {
+        let found = c.call("docs_search", json!({"query":code}), true);
+        assert!(
+            found["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["tool"] == "scene_export" && m["output"] == "refusal"),
+            "{code}: {found}"
+        );
+    }
+}
+
+/// A prefab save refused by a rule between fields gives the rule's advice once, then its own.
+#[test]
+fn a_refused_prefab_save_gives_its_advice_once() {
+    let project = meadowbrook_copy();
+    let mut c = open(project.path(), true);
+    let make = json!({"op":"create","path":"eye.prefab.json","space":"3d","expected_revision":"0","dry_run":false});
+    let path = c.call("project_file_edit", make, true)["path"].clone();
+    let mut draft = c.call("prefab_read", json!({"path":path}), true);
+    for mut args in [
+        json!({"op":"add_component","component":"engine.camera3d"}),
+        json!({"op":"field","component":"engine.camera3d","field":"near","value":300.0}),
+    ] {
+        args["path"] = path.clone();
+        args["expected_revision"] = draft["revision"].clone();
+        args["dry_run"] = json!(false);
+        draft = c.call("prefab_edit", args, true);
+    }
+    let save =
+        json!({"op":"save","path":path,"expected_revision":draft["revision"],"dry_run":true});
+    let error = c.call("prefab_edit", save, false);
+    assert_eq!(error["detail"]["code"], "field_order_violation", "{error}");
+    assert_eq!(error["path"], "/components/engine.camera3d/far", "{error}");
+    let hint = error["hint"].as_str().unwrap();
+    assert_eq!(hint.matches("Raise this field").count(), 1, "{hint}");
+    assert!(hint.ends_with("fit together before saving."), "{hint}");
+}
+
 /// An open 3D map that names a script follows its rename as a closed one does, as an unsaved
 /// edit that undoing the rename takes back.
 #[test]
