@@ -65,7 +65,11 @@ pub(crate) fn new_fault(
 }
 
 /// The rule between fields `value` breaks, when each of its fields is valid.
-fn broken(desc: &ComponentDescriptor, space: Space, value: &Value) -> Option<SceneSdkError> {
+pub(crate) fn broken(
+    desc: &ComponentDescriptor,
+    space: Space,
+    value: &Value,
+) -> Option<SceneSdkError> {
     desc.validate_resolved?;
     desc.validate_object_in(space, value).ok()?;
     desc.validate_resolved_object_in(space, value).err()

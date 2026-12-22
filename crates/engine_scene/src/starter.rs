@@ -10,7 +10,7 @@ pub mod maps;
 pub mod platformer;
 pub mod templates;
 
-use crate::document::SceneDocument;
+use crate::document::{SceneDocument, Space};
 use crate::preview::{ProblemSeverity, SceneValidator, ValidationProblem};
 use crate::{
     ComponentDescriptor, ComponentRegistry, FieldKind, FieldSpec, PrefabDocument, PrefabRegistry,
@@ -876,6 +876,10 @@ impl SceneValidator for StarterSceneValidator {
         prefabs: &PrefabRegistry,
         out: &mut Vec<ValidationProblem>,
     ) {
+        // Painted terrain, the painted map's bounds and patrols are a 2D map's.
+        if doc.space().is_ok_and(|space| space == Space::ThreeD) {
+            return;
+        }
         let total_tiles: usize = doc
             .tile_layers
             .iter()

@@ -5,7 +5,6 @@
 //! stale revision, can preview it as a dry run, and records one undo entry per edit (or per
 //! gesture, for Studio's drags). [`PrefabDrafts::save`] writes a draft only over the file it
 //! was read from. Drafts are in-memory state of the process that holds them.
-use crate::document::Space;
 use crate::registry::FieldRefusal;
 use crate::{ComponentRegistry, PrefabDocument, SceneSdkError};
 use serde_json::Value;
@@ -331,7 +330,7 @@ fn known_component<'r>(
 }
 
 /// The refusal of an edit no value could make acceptable: of a creation-only field or component
-/// ([`crate::registry::EditPolicy`]), or of a component a 2D prefab does not use
+/// ([`crate::registry::EditPolicy`]), or of a component the prefab's space does not use
 /// ([`crate::ComponentDescriptor::spaces`]). At the argument `at`, with the value sent, if any.
 fn not_editable(e: SceneSdkError, at: &'static str, sent: Option<&Value>) -> PrefabDraftError {
     PrefabDraftError {
@@ -363,6 +362,33 @@ fn component_fields<'a>(
         })
 }
 
+/// Refuses `file`, read for the open prefab `rel`, when it was made for another space than
+/// `held`: the space a prefab was created in never changes.
+#[cfg(not(target_family = "wasm"))]
+fn same_space(
+    rel: &str,
+    held: &PrefabDocument,
+    file: &PrefabDocument,
+) -> Result<(), PrefabDraftError> {
+    let (Ok(was), Ok(is)) = (held.space(), file.space()) else {
+        // Neither is read or held unless its space can be told.
+        return Ok(());
+    };
+    if was == is {
+        return Ok(());
+    }
+    Err(PrefabDraftError {
+        expected: Some(was.to_string().into()),
+        actual: Some(is.to_string().into()),
+        ..PrefabDraftError::new(
+            "prefab_space_immutable",
+            format!("The file at `{rel}` is now a {is} prefab, and the open one is {was}."),
+            "/space",
+            "Restore the original prefab or open the replacement separately.",
+        )
+    })
+}
+
 /// `doc` with `op` applied, or why it is refused. Undo and redo are not handled here.
 fn changed(
     registry: &ComponentRegistry,
@@ -370,6 +396,14 @@ fn changed(
     op: PrefabOp,
 ) -> Result<PrefabDocument, PrefabDraftError> {
     let mut out = doc.clone();
+    let space = doc.space().map_err(|e| {
+        PrefabDraftError::new(
+            "prefab_space_invalid",
+            e.to_string(),
+            "/space",
+            "Restore the original space from a known good copy. A missing key means 2D.",
+        )
+    })?;
     match op {
         PrefabOp::DisplayName(name) => out.display_name = name,
         PrefabOp::Category(category) => out.category = category,
@@ -382,7 +416,7 @@ fn changed(
             euler_yxz_deg,
         } => {
             let desc = known_component(registry, doc, &component)?;
-            let spec = desc.effective_field(Space::TwoD, &field);
+            let spec = desc.effective_field(space, &field);
             if spec.is_some_and(|(_, kind)| kind != crate::FieldKind::Quat) {
                 return Err(PrefabDraftError::new(
                     "prefab_field_invalid",
@@ -421,8 +455,8 @@ fn changed(
         } => {
             let desc = known_component(registry, doc, &component)?;
             // A component this prefab does not use is refused as a whole below.
-            if desc.field(&field).is_none() && desc.check_space(Space::TwoD).is_ok() {
-                let fields: Vec<_> = desc.fields_in(Space::TwoD).map(|f| f.name).collect();
+            if desc.field(&field).is_none() && desc.check_space(space).is_ok() {
+                let fields: Vec<_> = desc.fields_in(space).map(|f| f.name).collect();
                 return Err(PrefabDraftError {
                     expected: Some(fields.join(", ").into()),
                     actual: Some(field.as_str().into()),
@@ -434,9 +468,9 @@ fn changed(
                     )
                 });
             }
-            desc.check_set(Space::TwoD, &field, doc.components.get(&component), &value)
+            desc.check_set(space, &field, doc.components.get(&component), &value)
                 .map_err(|e| not_editable(e, "value", Some(&value)))?;
-            desc.validate_field_in(Space::TwoD, &field, &value).map_err(|e| {
+            desc.validate_field_in(space, &field, &value).map_err(|e| {
                 PrefabDraftError {
                     actual: Some(value.to_string().into()),
                     ..PrefabDraftError::new(
@@ -454,13 +488,8 @@ fn changed(
             // Validate the component, not the key. An unrecognised key is
             // exactly what can prevent saving this prefab.
             let desc = known_component(registry, doc, &component)?;
-            desc.check_set(
-                Space::TwoD,
-                &field,
-                doc.components.get(&component),
-                &Value::Null,
-            )
-            .map_err(|e| not_editable(e, "field", None))?;
+            desc.check_set(space, &field, doc.components.get(&component), &Value::Null)
+                .map_err(|e| not_editable(e, "field", None))?;
             component_fields(&mut out, &component)?.remove(&field);
         }
         PrefabOp::AddComponent(id) => {
@@ -480,13 +509,13 @@ fn changed(
                     "Edit its fields instead.",
                 ));
             }
-            desc.check_add(Space::TwoD)
+            desc.check_add(space)
                 .map_err(|e| not_editable(e, "component", None))?;
-            out.components.insert(id, desc.added_object(Space::TwoD));
+            out.components.insert(id, desc.added_object(space));
         }
         PrefabOp::RemoveComponent(id) => {
             let desc = known_component(registry, doc, &id)?;
-            desc.check_remove(Space::TwoD, &doc.components[&id])
+            desc.check_remove(space, &doc.components[&id])
                 .map_err(|e| not_editable(e, "component", None))?;
             out.components.remove(&id);
         }
@@ -922,7 +951,7 @@ mod disk {
                 .filter(|r| {
                     r.prefab_id == draft.saved.prefab_id
                         && *r != draft.saved
-                        && r.require_2d().is_ok()
+                        && r.space().ok() == draft.saved.space().ok()
                 });
             let opened = Opened {
                 recovered: recovered.is_some(),
@@ -966,6 +995,8 @@ mod disk {
                     )
                 });
             }
+            // As `prefab_id`: another prefab in this one's place, whose edits do not carry over.
+            super::same_space(rel, &held.saved, &doc)?;
             let mut draft = held.clone();
             let changed = draft.baseline != Some(baseline) || draft.dirty();
             if changed {
@@ -1029,9 +1060,13 @@ mod disk {
             if let Some(problem) = super::thumbnail_problem(&draft.value) {
                 return Err(problem);
             }
+            let space = draft.value.space().map_err(|e| match &e {
+                SceneSdkError::Space(refused) => space_refused(rel, refused),
+                _ => unreadable(rel, e),
+            })?;
             for (id, fields) in &draft.value.components {
                 if let Some(desc) = registry.get(id) {
-                    desc.validate_object(fields).map_err(|e| {
+                    desc.validate_object_in(space, fields).map_err(|e| {
                         // A refusal of the whole component names no field.
                         let whole = e.field_refusal().is_some_and(|r| r.field.is_empty());
                         PrefabDraftError::new(
@@ -1046,6 +1081,24 @@ mod disk {
                         )
                         .with_refusal(e)
                     })?;
+                    // A rule between fields, checked once they are all as wanted. One the file
+                    // already breaks does not stop the save that starts to repair it.
+                    let was_broken =
+                        draft.saved.components.get(id).is_some_and(|saved| {
+                            crate::rules::broken(desc, space, saved).is_some()
+                        });
+                    if !was_broken && let Some(e) = crate::rules::broken(desc, space, fields) {
+                        return Err(PrefabDraftError::new(
+                            "prefab_field_invalid",
+                            e.to_string(),
+                            "component",
+                            e.field_refusal().map_or(
+                                "Change the named component's fields so that they fit together before saving.",
+                                |r| r.detail.hint(),
+                            ),
+                        )
+                        .with_refusal(e));
+                    }
                 }
             }
             let refused = |e: SceneSdkError| match &e {
@@ -1133,6 +1186,7 @@ mod disk {
 mod tests {
     use super::*;
     use crate::PrefabRegistry;
+    use crate::document::Space;
     use serde_json::json;
 
     const REL: &str = "prefabs/crate.prefab.json";
@@ -1175,6 +1229,141 @@ mod tests {
         assert_eq!(after.revision(), before.revision(), "{code}");
         assert_eq!(after.history(), before.history(), "{code}");
         code
+    }
+
+    /// A 3D prefab's edits use its own space's fields, kinds and defaults, and undo exactly.
+    #[test]
+    fn a_3d_prefab_is_edited_in_its_own_space() {
+        const TRANSFORM: &str = "engine.transform";
+        let registry = registry();
+        let start = PrefabDocument::new_3d("prop.rock", "Rock", "Props");
+        let mut d = PrefabDrafts::new();
+        d.hold(REL, start.clone(), false);
+        let field = |field: &str, value| PrefabOp::Field {
+            component: TRANSFORM.into(),
+            field: field.into(),
+            value,
+        };
+        let mut edits = 0;
+        let mut apply = |d: &mut PrefabDrafts, op| {
+            d.apply(REL, None, op, &registry, None, false).unwrap();
+            edits += 1;
+        };
+        apply(&mut d, PrefabOp::AddComponent(TRANSFORM.into()));
+        assert_eq!(
+            d.get(REL).unwrap().value().components[TRANSFORM],
+            registry.get(TRANSFORM).unwrap().added_object(Space::ThreeD)
+        );
+        apply(&mut d, field("scale_z", json!(2.0)));
+        apply(
+            &mut d,
+            PrefabOp::Rotation {
+                component: TRANSFORM.into(),
+                field: "rotation_xyzw".into(),
+                euler_yxz_deg: [180.0, 0.0, 0.0],
+            },
+        );
+        let made = d.get(REL).unwrap().value().clone();
+        assert_eq!(made.components[TRANSFORM]["scale_z"], json!(2.0));
+        assert_eq!(made.components[TRANSFORM]["rotation_xyzw"][1], json!(1.0));
+
+        // What only a 2D prefab uses, and what is past the 3D bounds.
+        for (op, code) in [
+            (field("rotation_deg", json!(1.0)), "space_unsupported"),
+            (field("xy", json!([10_001.0, 0.0])), "out_of_range"),
+            (
+                PrefabOp::AddComponent("engine.collider2d".into()),
+                "space_unsupported",
+            ),
+        ] {
+            let e = d.apply(REL, None, op, &registry, None, false).unwrap_err();
+            assert_eq!(e.refusal.unwrap().detail.code(), code);
+            assert_eq!(d.get(REL).unwrap().value(), &made);
+        }
+        for _ in 0..edits {
+            d.apply(REL, None, PrefabOp::Undo, &registry, None, false)
+                .unwrap();
+        }
+        assert_eq!(d.get(REL).unwrap().value(), &start);
+    }
+
+    /// A rule between fields is checked when the prefab is saved, once every field is as
+    /// wanted; a file that already breaks it may be saved on the way to a repair.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_save_keeps_the_rules_between_fields() {
+        use crate::registry::{FieldDetail, ResolvedRefusal};
+        const RANGE: &str = "game.range";
+        const NUMBER: crate::FieldKind = crate::FieldKind::Float {
+            min: None,
+            max: None,
+        };
+        static FIELDS: &[crate::FieldSpec] = &[
+            crate::FieldSpec {
+                name: "min",
+                kind: NUMBER,
+                ..crate::FieldSpec::BASE
+            },
+            crate::FieldSpec {
+                name: "max",
+                kind: NUMBER,
+                ..crate::FieldSpec::BASE
+            },
+        ];
+        let mut registry = registry();
+        registry.register(crate::ComponentDescriptor {
+            stable_id: RANGE,
+            fields: FIELDS,
+            default_json: || json!({"min": 0.0, "max": 10.0}),
+            validate_resolved: Some(|v| {
+                let min = v["min"].as_f64();
+                if min <= v["max"].as_f64() {
+                    return Ok(());
+                }
+                Err(ResolvedRefusal {
+                    field: "max",
+                    index: None,
+                    detail: FieldDetail::OutOfRange { min, max: None },
+                })
+            }),
+            ..crate::ComponentDescriptor::BASE
+        });
+        let set = |field: &str, value: f64| PrefabOp::Field {
+            component: RANGE.into(),
+            field: field.into(),
+            value: json!(value),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for space in [Space::TwoD, Space::ThreeD] {
+            for (stored, accepted) in [(json!({}), false), (json!({"min": 50.0}), true)] {
+                let doc = match space {
+                    Space::TwoD => PrefabDocument::new("prop.crate", "Crate", "Props"),
+                    Space::ThreeD => PrefabDocument::new_3d("prop.crate", "Crate", "Props"),
+                };
+                let mut d = PrefabDrafts::new();
+                d.hold(REL, doc.with_component(RANGE, stored), false);
+                // Broken by this edit alone, or before it.
+                d.apply(REL, None, set("min", 20.0), &registry, None, false)
+                    .unwrap();
+                let saved = d.save(dir.path(), REL, None, &registry, true);
+                match saved {
+                    Ok(outcome) => {
+                        assert!(accepted);
+                        assert!(matches!(outcome, SaveOutcome::Written));
+                    }
+                    Err(e) => {
+                        assert!(!accepted, "{e:?}");
+                        assert_eq!(e.code, "prefab_field_invalid");
+                        let refusal = e.refusal.unwrap();
+                        assert_eq!((&*refusal.component, &*refusal.field), (RANGE, "max"));
+                    }
+                }
+                // The other field brings it back within the rule.
+                d.apply(REL, None, set("max", 30.0), &registry, None, false)
+                    .unwrap();
+                d.save(dir.path(), REL, None, &registry, true).unwrap();
+            }
+        }
     }
 
     /// Each edit is checked against the registry and refused with a stable code, changing
