@@ -213,6 +213,7 @@ pub(crate) fn draw_tab(
             return;
         };
         let value = draft.value().clone();
+        let space = value.space().unwrap_or(Space::TwoD);
         // Each control's change is one edit through the shared edit path, made after the
         // controls are drawn.
         let mut edits: Vec<(PrefabOp, Option<u64>)> = Vec::new();
@@ -250,7 +251,7 @@ pub(crate) fn draw_tab(
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.strong(desc.display_name);
-                        let refused = desc.check_remove(Space::TwoD, obj).err();
+                        let refused = desc.check_remove(space, obj).err();
                         let remove = ui.add_enabled(refused.is_none(), egui::Button::new("Remove"));
                         if remove.clicked() {
                             edits.push((PrefabOp::RemoveComponent(id.clone()), None));
@@ -268,16 +269,16 @@ pub(crate) fn draw_tab(
                             None,
                         )
                     };
-                    // Why a 2D prefab cannot use the component or a field stored in it.
-                    if let Err(e) = desc.check_space(Space::TwoD) {
+                    // Why the prefab cannot use the component or a field stored in it.
+                    if let Err(e) = desc.check_space(space) {
                         ui.colored_label(ui.visuals().warn_fg_color, e.to_string());
                     } else if let Some(fields) = obj.as_object() {
                         for (name, value) in fields
                             .iter()
-                            .filter(|(name, _)| desc.effective_field(Space::TwoD, name).is_none())
+                            .filter(|(name, _)| desc.effective_field(space, name).is_none())
                         {
                             ui.horizontal(|ui| {
-                                let why = match desc.validate_field_in(Space::TwoD, name, value) {
+                                let why = match desc.validate_field_in(space, name, value) {
                                     Err(e) if desc.field(name).is_some() => e.to_string(),
                                     _ => format!("Unknown field {name:?}"),
                                 };
@@ -288,8 +289,12 @@ pub(crate) fn draw_tab(
                             });
                         }
                     }
-                    for field in desc.fields_in(Space::TwoD).filter(|f| !f.hidden) {
-                        let locked = desc.creation_only(Space::TwoD, field.name, Some(obj));
+                    let mut whole = desc.default_for(space);
+                    if let (Some(whole), Some(own)) = (whole.as_object_mut(), obj.as_object()) {
+                        whole.extend(own.clone());
+                    }
+                    for field in desc.fields_in(space).filter(|f| !f.hidden) {
+                        let locked = desc.creation_only(space, field.name, Some(obj));
                         ui.push_id(field.name, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(field.label);
@@ -313,10 +318,12 @@ pub(crate) fn draw_tab(
                                 .unwrap_or_else(field.default_value);
                             let changed = crate::ui::render_component_field(
                                 ui,
+                                space,
                                 SceneEntityId(0),
                                 &desc,
                                 &field,
                                 Some(obj),
+                                &whole,
                                 &current,
                                 ui_state,
                                 // A prefab gesture edits no map: it is not watched there.
@@ -341,7 +348,7 @@ pub(crate) fn draw_tab(
             ui.menu_button("Add component", |ui| {
                 for desc in studio.registry.iter() {
                     if !value.components.contains_key(desc.stable_id)
-                        && desc.check_add(Space::TwoD).is_ok()
+                        && desc.check_add(space).is_ok()
                         && ui.button(desc.display_name).clicked()
                     {
                         edits.push((PrefabOp::AddComponent(desc.stable_id.to_owned()), None));

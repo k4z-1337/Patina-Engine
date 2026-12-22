@@ -447,6 +447,28 @@ pub fn project_pointer_to_2d_plane_in_3d_view(
     out.is_finite().then_some(out)
 }
 
+/// The point of the ground (`y` 0) of a 3D map under `pointer_pts`, as X and Z: where a dropped
+/// prefab goes. `None` outside `rect`, or when the pointer is not over the ground within
+/// ±10,000 m.
+pub fn ground_under_pointer(
+    studio: &StudioState,
+    rect: Rect,
+    pointer_pts: Pos2,
+) -> Option<[f64; 2]> {
+    if document_space(&studio.doc) != Space::ThreeD || !rect.contains(pointer_pts) {
+        return None;
+    }
+    let view = rig_view3d(studio.rig_3d(), rect);
+    let ray = view
+        .displayed()
+        .ok()?
+        .screen_to_ray(to_dvec2(pointer_pts))
+        .ok()??;
+    let hit = ray.plane_hit(DVec3::ZERO, DVec3::Y).ok()??;
+    let near = |v: f64| (-10_000.0..=10_000.0).contains(&v);
+    (near(hit.x) && near(hit.z)).then_some([hit.x, hit.z])
+}
+
 /// Frames the currently selected 3D entity (or all entities / origin if none selected) through
 /// the shared undoable `viewport.set_camera_3d` command bus.
 pub fn frame_selection_3d(studio: &mut StudioState) {

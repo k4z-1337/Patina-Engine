@@ -18,6 +18,7 @@ use engine_scene::first_steps::FirstSteps;
 use engine_scene::starter::maps;
 #[cfg(not(target_family = "wasm"))]
 use engine_scene::starter::maps::{Sample, map_slug, new_scene_target};
+use engine_scene::viewport::gizmo3d::document_space;
 use engine_scene::{
     ComponentRegistry, LdtkEntityMeta, PrefabRegistry, PreviewSession, ProblemSeverity,
     SceneDocument, SceneEntityId, SceneLayerKind, SceneSdkError, SceneValidator, UndoStack,
@@ -3927,6 +3928,7 @@ impl StudioState {
                 self.place_category_filter == "All" || pr.category == self.place_category_filter
             })
             .filter(|pr| self.place_offers_starter || !engine_scene::starter::is_starter_prefab(pr))
+            .filter(|pr| pr.require_space(document_space(&self.doc)).is_ok())
             .map(|pr| {
                 (
                     pr.prefab_id.clone(),
@@ -3937,8 +3939,150 @@ impl StudioState {
             .collect()
     }
 
-    /// Places an instance of `prefab_id` at `world_pos` (grid-snapped if `snap_to_grid`), selects it,
-    /// and records the reversible `PlaceEntityCommand` on `UndoStack`.
+    /// Places `prefab_id` where the view looks: at the cell cursor of a 2D map, or on the ground
+    /// under the 3D view's focus.
+    pub fn place_prefab_in_view(
+        &mut self,
+        prefab_id: &str,
+    ) -> Result<SceneEntityId, SceneSdkError> {
+        if document_space(&self.doc) == Space::ThreeD {
+            return self.place_prefab_on_ground(prefab_id, self.ground_in_view());
+        }
+        self.place_prefab_at(prefab_id, self.cursor_cell_center())
+    }
+
+    /// The point of the ground (`y` 0) under the 3D view's focus, as X and Z.
+    pub(crate) fn ground_in_view(&self) -> [f64; 2] {
+        let [x, _, z] = self.rig_3d().focus_m;
+        [x, z]
+    }
+
+    /// Places `prefab_id` in a 3D map at X and Z on the ground (to the gizmo's step if
+    /// `snap_to_grid`) and selects it.
+    pub fn place_prefab_on_ground(
+        &mut self,
+        prefab_id: &str,
+        ground: [f64; 2],
+    ) -> Result<SceneEntityId, SceneSdkError> {
+        self.spawn_3d(
+            "Place Prefab",
+            [ground[0], 0.0, ground[1]],
+            None,
+            Some(prefab_id.to_owned()),
+            BTreeMap::new(),
+        )
+    }
+
+    /// Adds an object holding `component` and its defaults, called `name`, to a 3D map `height`
+    /// metres above the ground under the view's focus, and selects it. MCP's `entity.spawn` adds the same.
+    pub fn add_object_3d(
+        &mut self,
+        name: &str,
+        component: Option<&str>,
+        height: f64,
+    ) -> Result<SceneEntityId, SceneSdkError> {
+        let components = component
+            .map(|id| (id.to_owned(), json!({})))
+            .into_iter()
+            .collect();
+        let [x, z] = self.ground_in_view();
+        self.spawn_3d(
+            "Add object",
+            [x, height, z],
+            Some(name.to_owned()),
+            None,
+            components,
+        )
+    }
+
+    fn spawn_3d(
+        &mut self,
+        action: &str,
+        [x, y, z]: [f64; 3],
+        name: Option<String>,
+        prefab: Option<String>,
+        components: BTreeMap<String, Value>,
+    ) -> Result<SceneEntityId, SceneSdkError> {
+        self.guard_map_edit(action)?;
+        let step = crate::gizmo3d_ui::DEFAULT_SNAP_TRANSLATE_M;
+        let [x, z] = [x, z].map(|v| {
+            if self.snap_to_grid {
+                (v / step).round() * step
+            } else {
+                v
+            }
+        });
+        // Rounding to f32, which a transform stores; the edit refuses one out of range.
+        #[allow(clippy::cast_possible_truncation)]
+        let position = [x as f32, y as f32, z as f32];
+        let id = self.doc.next_placement_id()?;
+        SceneEdit::SpawnEntity {
+            position: position.into(),
+            name,
+            prefab,
+            components,
+        }
+        .execute(
+            &mut self.undo,
+            &mut self.doc,
+            &self.registry,
+            &self.prefabs,
+            None,
+        )?;
+        self.secondary_selection.clear();
+        self.selected_entity = Some(id);
+        self.last_error_banner = None;
+        self.refresh_validation();
+        self.log(
+            LogLevel::Info,
+            format!("{action}: entity #{} at ({x:.2}, {y:.2}, {z:.2}) m.", id.0),
+        );
+        Ok(id)
+    }
+
+    /// Gives `entity`'s mesh the model file `path`: the file and the shape that uses it, as one
+    /// undoable step.
+    pub fn use_model(&mut self, entity: SceneEntityId, path: &str) -> Result<(), SceneSdkError> {
+        self.guard_map_edit("Choose model")?;
+        let set = |field: &str, value: &str| SceneEdit::Set {
+            entity,
+            component: engine_scene::scene3d::MESH.into(),
+            field: field.into(),
+            value: json!(value),
+        };
+        engine_scene::command_bus::SceneTransaction {
+            expected_revision: self.undo.revision(),
+            label: "Choose model",
+            edits: &[set("glb", path), set("source", "glb")],
+        }
+        .run(
+            &mut self.doc,
+            &mut self.undo,
+            &self.registry,
+            &self.prefabs,
+            false,
+        )
+        .map_err(|error| SceneSdkError::Io(error.to_string()))?;
+        self.last_error_banner = None;
+        self.refresh_validation();
+        Ok(())
+    }
+
+    /// The project's `.glb` models, in path order.
+    pub fn project_models(&self) -> Vec<String> {
+        self.files
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                !entry.is_missing
+                    && entry.kind == engine_scene::project_files::ProjectItemKind::Model3d
+            })
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    /// Places an instance of `prefab_id` at `world_pos` of a 2D map (grid-snapped if
+    /// `snap_to_grid`), selects it, and records the reversible `PlaceEntityCommand` on `UndoStack`.
     pub fn place_prefab_at(
         &mut self,
         prefab_id: &str,
@@ -4020,7 +4164,8 @@ impl StudioState {
             .doc
             .entity(entity_id)
             .ok_or(SceneSdkError::UnknownEntity(entity_id.0))?;
-        let mut resolved = rec.resolve_components(&self.registry, &self.prefabs)?;
+        let space = document_space(&self.doc);
+        let mut resolved = rec.resolve_components_in(space, &self.registry, &self.prefabs)?;
         if let Some(pie) = &self.pie
             && let Some(ent_map) = pie.temp_overrides.get(&entity_id)
         {
@@ -4109,9 +4254,12 @@ impl StudioState {
                     obj.insert(field_name.to_owned(), new_value.clone());
                 }
                 for (cid, patch) in ent_overrides.iter() {
-                    let dst = merged_comps
-                        .entry(cid.clone())
-                        .or_insert_with(|| desc.default_for(Space::TwoD));
+                    let dst = merged_comps.entry(cid.clone()).or_insert_with(|| {
+                        // Each under its own defaults, not the edited component's.
+                        self.registry
+                            .get(cid)
+                            .map_or_else(|| json!({}), |other| other.default_for(Space::TwoD))
+                    });
                     if let (Some(d), Some(p)) = (dst.as_object_mut(), patch.as_object()) {
                         for (k, v) in p {
                             d.insert(k.clone(), v.clone());
