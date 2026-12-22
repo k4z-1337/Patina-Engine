@@ -864,11 +864,6 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                 let show_scene = paint_jobs.iter().any(|job| {
                     matches!(&job.primitive, egui::epaint::Primitive::Mesh(m) if m.texture_id == vp_tex_id)
                 });
-                let show_3d = r3d_tex_id.is_some_and(|id| {
-                    paint_jobs.iter().any(|job| {
-                        matches!(&job.primitive, egui::epaint::Primitive::Mesh(m) if m.texture_id == id)
-                    })
-                });
                 if show_scene {
                     gpu.viewport_target.ensure_size(
                         &gpu.device,
@@ -877,25 +872,15 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                         vp_h,
                     );
                 }
-                let next_r3d_status = if show_3d {
-                    let target_px = self.ui_state.renderer3d_pixel_size;
-                    let glb_ref = self
-                        .ui_state
-                        .renderer3d_glb_target
-                        .as_ref()
-                        .map(|(p, r)| (p.as_str(), *r));
-                    gpu.studio_renderer_3d.render_studio_3d(
-                        Some(&mut gpu.egui_renderer),
-                        &self.studio,
-                        target_px,
-                        glb_ref,
-                    )
-                } else {
-                    gpu.studio_renderer_3d.inactive_status()
-                };
-                if self.studio.renderer_3d_runtime_status.as_ref() != Some(&next_r3d_status) {
-                    self.studio.renderer_3d_runtime_status = Some(next_r3d_status);
-                    gpu.egui_ctx.request_repaint();
+                if sync_studio_renderer_3d_for_paint_jobs(
+                    &mut self.studio,
+                    &self.ui_state,
+                    &gpu.egui_ctx,
+                    Some(&mut gpu.egui_renderer),
+                    &mut gpu.studio_renderer_3d,
+                    r3d_tex_id,
+                    &paint_jobs,
+                ) {
                     self.repaint_at = Some(now);
                 }
 
@@ -1881,6 +1866,44 @@ impl StudioState {
     }
 }
 
+/// Evaluates whether `paint_jobs` samples `r3d_tex_id` this frame, rendering Studio's 3D Viewport
+/// Stage or `.glb` Inspector when visible or resetting `studio.renderer_3d_runtime_status` to
+/// [`crate::renderer3d_gpu::StudioRenderer3d::inactive_status`] when leaving 3D view / starting
+/// Play / closing the `.glb` tab. Requests an immediate repaint and returns `true` whenever the
+/// published runtime status changed.
+pub fn sync_studio_renderer_3d_for_paint_jobs(
+    studio: &mut StudioState,
+    ui_state: &StudioUiInteraction,
+    egui_ctx: &egui::Context,
+    egui_renderer: Option<&mut egui_wgpu::Renderer>,
+    studio_renderer_3d: &mut crate::renderer3d_gpu::StudioRenderer3d,
+    r3d_tex_id: Option<egui::TextureId>,
+    paint_jobs: &[egui::ClippedPrimitive],
+) -> bool {
+    let show_3d = r3d_tex_id.is_some_and(|id| {
+        paint_jobs.iter().any(
+            |job| matches!(&job.primitive, egui::epaint::Primitive::Mesh(m) if m.texture_id == id),
+        )
+    });
+    let next_status = if show_3d {
+        let target_px = ui_state.renderer3d_pixel_size;
+        let glb_ref = ui_state
+            .renderer3d_glb_target
+            .as_ref()
+            .map(|(p, r)| (p.as_str(), *r));
+        studio_renderer_3d.render_studio_3d(egui_renderer, studio, target_px, glb_ref)
+    } else {
+        studio_renderer_3d.inactive_status()
+    };
+    if studio.renderer_3d_runtime_status.as_ref() != Some(&next_status) {
+        studio.renderer_3d_runtime_status = Some(next_status);
+        egui_ctx.request_repaint();
+        true
+    } else {
+        false
+    }
+}
+
 fn capture_studio_3d_for_mcp(
     studio: &StudioState,
     renderer_3d: &mut crate::renderer3d_gpu::StudioRenderer3d,
@@ -2366,30 +2389,15 @@ fn run_headless_patina_studio(
         let paint_jobs = egui_ctx.tessellate(full_output.shapes, ppp);
         let [vp_w, vp_h] = ui_state.viewport_pixel_size;
         viewport_target.ensure_size(&device, &mut egui_renderer, vp_w, vp_h);
-        let show_3d = r3d_tex_id.is_some_and(|id| {
-            paint_jobs.iter().any(|job| {
-                matches!(&job.primitive, egui::epaint::Primitive::Mesh(m) if m.texture_id == id)
-            })
-        });
-        let next_r3d_status = if show_3d {
-            let target_px = ui_state.renderer3d_pixel_size;
-            let glb_ref = ui_state
-                .renderer3d_glb_target
-                .as_ref()
-                .map(|(p, r)| (p.as_str(), *r));
-            studio_renderer_3d.render_studio_3d(
-                Some(&mut egui_renderer),
-                &studio,
-                target_px,
-                glb_ref,
-            )
-        } else {
-            studio_renderer_3d.inactive_status()
-        };
-        if studio.renderer_3d_runtime_status.as_ref() != Some(&next_r3d_status) {
-            studio.renderer_3d_runtime_status = Some(next_r3d_status);
-            egui_ctx.request_repaint();
-        }
+        let _ = sync_studio_renderer_3d_for_paint_jobs(
+            &mut studio,
+            &ui_state,
+            &egui_ctx,
+            Some(&mut egui_renderer),
+            &mut studio_renderer_3d,
+            r3d_tex_id,
+            &paint_jobs,
+        );
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("patina_studio_headless_frame_encoder"),

@@ -1071,7 +1071,9 @@ fn slider_f64(
                     }
                     d
                 });
-                ui.label(label);
+                let label_resp = ui.label(label);
+                let rail = rail.labelled_by(label_resp.id);
+                let number = number.labelled_by(label_resp.id);
                 (rail, number)
             })
             .inner
@@ -1113,7 +1115,9 @@ fn slider_u32(
                     drag = drag.suffix(suffix);
                 }
                 let number = ui.add(drag);
-                ui.label(label);
+                let label_resp = ui.label(label);
+                let rail = rail.labelled_by(label_resp.id);
+                let number = number.labelled_by(label_resp.id);
                 (rail, number)
             })
             .inner

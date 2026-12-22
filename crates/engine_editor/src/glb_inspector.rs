@@ -544,8 +544,18 @@ fn draw_preview_canvas_3d(
     let ppp = ui.ctx().pixels_per_point().max(0.5);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     {
-        let px_w = (rect.width() * ppp).round().clamp(64.0, 4096.0) as u32;
-        let px_h = (rect.height() * ppp).round().clamp(64.0, 4096.0) as u32;
+        let raw_w = f64::from(rect.width()) * f64::from(ppp);
+        let raw_h = f64::from(rect.height()) * f64::from(ppp);
+        let px_w = if raw_w.is_finite() {
+            raw_w.round().clamp(1.0, 65_535.0) as u32
+        } else {
+            64
+        };
+        let px_h = if raw_h.is_finite() {
+            raw_h.round().clamp(1.0, 65_535.0) as u32
+        } else {
+            64
+        };
         ui_state.renderer3d_pixel_size = [px_w, px_h];
     }
     ui_state.renderer3d_glb_target = Some((rel_path.to_owned(), rig_snapshot));

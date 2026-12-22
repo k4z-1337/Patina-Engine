@@ -646,6 +646,16 @@ fn build_colored_box_glb(
         [cx + half, cy + half, cz - half],
         [cx - half, cy + half, cz - half],
     ];
+    let uvs: [[f32; 2]; 8] = [
+        [0.0, 0.0],
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [0.0, 1.0],
+        [0.0, 0.0],
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [0.0, 1.0],
+    ];
     let indices: [u16; 36] = [
         0, 1, 2, 0, 2, 3, // +Z
         1, 5, 6, 1, 6, 2, // +X
@@ -654,6 +664,13 @@ fn build_colored_box_glb(
         3, 2, 6, 3, 6, 7, // +Y
         4, 5, 1, 4, 1, 0, // -Y
     ];
+    // Embed a 4x4 white RGBA PNG texture so `.glb` reloads exercise `ImageAsset` + GPU texture
+    // allocation and `AssetServer::unload` eviction!
+    let tex_png = engine_debug::RgbaImage::from_raw(4, 4, vec![255_u8; 4 * 4 * 4])
+        .unwrap()
+        .encode_png()
+        .unwrap();
+
     let mut bin = Vec::new();
     for p in positions {
         for c in p {
@@ -661,11 +678,24 @@ fn build_colored_box_glb(
         }
     }
     let pos_bytes = bin.len();
+    let uv_offset = bin.len();
+    for uv in uvs {
+        for c in uv {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let uv_bytes = bin.len() - uv_offset;
     let idx_offset = bin.len();
     for idx in indices {
         bin.extend_from_slice(&idx.to_le_bytes());
     }
     let idx_bytes = bin.len() - idx_offset;
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let png_offset = bin.len();
+    bin.extend_from_slice(&tex_png);
+    let png_bytes = tex_png.len();
     while !bin.len().is_multiple_of(4) {
         bin.push(0);
     }
@@ -678,15 +708,23 @@ fn build_colored_box_glb(
         "meshes": [{
             "name": "MarkerCubeMesh",
             "primitives": [{
-                "attributes": { "POSITION": 0 },
-                "indices": 1,
+                "attributes": { "POSITION": 0, "TEXCOORD_0": 1 },
+                "indices": 2,
                 "material": 0
             }]
+        }],
+        "images": [{
+            "bufferView": 3,
+            "mimeType": "image/png"
+        }],
+        "textures": [{
+            "source": 0
         }],
         "materials": [{
             "name": "MarkerCyan",
             "pbrMetallicRoughness": {
                 "baseColorFactor": rgba,
+                "baseColorTexture": { "index": 0 },
                 "metallicFactor": 0.0,
                 "roughnessFactor": 0.9
             },
@@ -695,7 +733,9 @@ fn build_colored_box_glb(
         "buffers": [{ "byteLength": bin.len() }],
         "bufferViews": [
             { "buffer": 0, "byteOffset": 0, "byteLength": pos_bytes },
-            { "buffer": 0, "byteOffset": idx_offset, "byteLength": idx_bytes }
+            { "buffer": 0, "byteOffset": uv_offset, "byteLength": uv_bytes },
+            { "buffer": 0, "byteOffset": idx_offset, "byteLength": idx_bytes },
+            { "buffer": 0, "byteOffset": png_offset, "byteLength": png_bytes }
         ],
         "accessors": [
             {
@@ -708,6 +748,12 @@ fn build_colored_box_glb(
             },
             {
                 "bufferView": 1,
+                "componentType": 5126,
+                "count": 8,
+                "type": "VEC2"
+            },
+            {
+                "bufferView": 2,
                 "componentType": 5123,
                 "count": 36,
                 "type": "SCALAR"
@@ -806,18 +852,43 @@ fn studio_ui_m7_sliders_coalesce_move_plus_release_and_typing_and_ignore_unedite
     // (`Scale factor` SpinButton) plus the second slider's number box (`Exposure` SpinButton)
     // directly from the AccessKit tree.
     let tree = run_frame(Vec::new(), &mut studio, &mut r3d_ui).expect("accesskit tree");
+    let node_by_id: std::collections::BTreeMap<_, _> =
+        tree.nodes.iter().map(|(id, n)| (*id, n)).collect();
     let mut sliders = Vec::new();
     let mut spin_buttons = Vec::new();
-    for (_, node) in &tree.nodes {
+    for (node_id, node) in &tree.nodes {
         if let Some(b) = node.bounds() {
             let rect = Rect::from_min_max(
                 Pos2::new(b.x0 as f32, b.y0 as f32),
                 Pos2::new(b.x1 as f32, b.y1 as f32),
             );
-            if node.role() == Role::Slider {
-                sliders.push(rect);
-            } else if matches!(node.role(), Role::SpinButton | Role::NumberInput) {
-                spin_buttons.push(rect);
+            let is_slider = node.role() == Role::Slider;
+            let is_spin = matches!(node.role(), Role::SpinButton | Role::NumberInput);
+            if is_slider || is_spin {
+                // Item 5 (#5543): Every slider rail and number box must carry an accessible name
+                // linked via `labelled_by` to its row label!
+                let label_ids = node.labelled_by();
+                assert!(
+                    !label_ids.is_empty(),
+                    "AccessKit {:?} node {node_id:?} lost its accessible labelled_by name",
+                    node.role()
+                );
+                let has_non_empty_label = label_ids.iter().any(|lid| {
+                    node_by_id
+                        .get(lid)
+                        .and_then(|ln| ln.value().or_else(|| ln.label()))
+                        .is_some_and(|txt| !txt.trim().is_empty())
+                });
+                assert!(
+                    has_non_empty_label,
+                    "AccessKit {:?} node {node_id:?} labelled_by target has empty text",
+                    node.role()
+                );
+                if is_slider {
+                    sliders.push(rect);
+                } else {
+                    spin_buttons.push(rect);
+                }
             }
         }
     }
@@ -1183,6 +1254,41 @@ fn studio_m7_gpu_projection_alignment_light_linearity_glb_eviction_and_status_li
             );
         }
 
+        // Item 3 (#5543): Verify extreme wide (`4520x1200`, > 4096 ceiling) and thin (`600x30`,
+        // < 64 floor) panels preserve aspect ratio and side-edge alignment (previously ~234 px off!).
+        for [panel_w, panel_h] in [[4520_u32, 1200_u32], [600_u32, 30_u32]] {
+            let st = r3d.render_studio_3d(None, &studio, [panel_w, panel_h], None);
+            assert!(st.active, "route={route:?} {panel_w}x{panel_h}: {st:?}");
+            let [tex_w, tex_h] = st.output_size_px;
+            let rgba = r3d.readback_rgba8().unwrap();
+            let (tex_cx, tex_cy, count) = cyan_centroid(&rgba, tex_w, tex_h).unwrap_or_else(|| {
+                panic!("cyan marker missing at {panel_w}x{panel_h} ({tex_w}x{tex_h}) in {route:?}")
+            });
+            assert!(
+                count >= 2,
+                "marker pixel count={count} at {panel_w}x{panel_h}"
+            );
+            let panel_cx = tex_cx / f64::from(tex_w) * f64::from(panel_w);
+            let panel_cy = tex_cy / f64::from(tex_h) * f64::from(panel_h);
+            let view =
+                studio
+                    .rig_3d()
+                    .view3d_bounds(0.0, 0.0, f64::from(panel_w), f64::from(panel_h));
+            let expected = view
+                .world_to_screen(DVec3::from_array(marker_pos))
+                .unwrap()
+                .expect("marker inside wide/thin frustum");
+            let dx = (panel_cx - expected.x).abs();
+            let dy = (panel_cy - expected.y).abs();
+            let tol = if panel_h < 64 { 6.0 } else { max_err_px + 2.0 };
+            assert!(
+                dx <= tol && dy <= tol,
+                "extreme panel {route:?} {panel_w}x{panel_h} (tex {tex_w}x{tex_h}): shaded ({panel_cx:.2}, {panel_cy:.2}) != projected ({:.2}, {:.2}), err=({dx:.2}, {dy:.2}) > {tol}",
+                expected.x,
+                expected.y
+            );
+        }
+
         // Also verify `.glb` Inspector alignment at `600x340` and `600x150`!
         let mut glb_rig = CameraRig3d::default();
         glb_rig.apply_state(engine_scene::viewport::Camera3dState {
@@ -1220,14 +1326,16 @@ fn studio_m7_gpu_projection_alignment_light_linearity_glb_eviction_and_status_li
         }
     }
 
-    // 2. Minor 3: 2D map entity at `y = 0` centers vertically on `world_to_screen` (no +0.5*scale.y jump)!
+    // 2. Minor 3 (#5528) & Minor 6 (#5543): 2D map entity at `y = 0` near the origin (`xy = [-3, 0]`,
+    //    right over the `40x40` reference ground plane!) centers vertically on `world_to_screen`
+    //    without its lower half being hidden by the ground plane (`ground_y = -0.51` on 2D maps)!
     let mut doc_2d = SceneDocument::new_template("Alignment2d", 32);
     let ent_2d = SceneEntityId(5);
     let mut comps_2d = std::collections::BTreeMap::new();
     comps_2d.insert(
         "engine.transform".into(),
         json!({
-            "xy": [-25.0, 0.0],
+            "xy": [-3.0, 0.0],
             "z": 0.0,
             "rotation_deg": 0.0,
             "scale_xy": [1.0, 1.0]
@@ -1249,9 +1357,9 @@ fn studio_m7_gpu_projection_alignment_light_linearity_glb_eviction_and_status_li
         .apply_viewport(
             &[ViewportOp::SetCamera3d {
                 camera: engine_scene::viewport::Camera3dPatch {
-                    focus_m: Some([-25.0, 0.0, 0.0]),
+                    focus_m: Some([-3.0, 0.0, 0.0]),
                     yaw_rad: Some(0.0),
-                    pitch_rad: Some(0.0),
+                    pitch_rad: Some(-0.22),
                     distance_m: Some(5.0),
                     frame_selection: None,
                 },
@@ -1283,12 +1391,12 @@ fn studio_m7_gpu_projection_alignment_light_linearity_glb_eviction_and_status_li
     let exp_2d = studio
         .rig_3d()
         .view3d_bounds(0.0, 0.0, 600.0, 340.0)
-        .world_to_screen(DVec3::new(-25.0, 0.0, 0.0))
+        .world_to_screen(DVec3::new(-3.0, 0.0, 0.0))
         .unwrap()
         .unwrap();
     assert!(
         (cy_2d - exp_2d.y).abs() <= 3.5,
-        "2D entity at y=0 vertical centroid {cy_2d:.2} must align with outline center {:.2} (not shifted half-height above)",
+        "2D entity at y=0 near origin vertical centroid {cy_2d:.2} must align with outline center {:.2} without ground occlusion",
         exp_2d.y
     );
 
@@ -1515,9 +1623,76 @@ fn studio_m7_gpu_projection_alignment_light_linearity_glb_eviction_and_status_li
         world: Default::default(),
         network: Default::default(),
     };
-    let active_st = r3d.render_studio_3d(None, &studio, [600, 340], None);
-    record_studio_renderer_3d_status(&mut studio, active_st);
-    let ui_inter = StudioUiInteraction::default();
+    // Item 4 (#5543): If a panic unwinds while `PreviewRenderer3d` has lent out `self.assets`,
+    // `LentAssetServerGuard` restores `self.assets` so Studio's subsequent 3D frames still draw
+    // loaded `.glb` meshes, built-in primitives, and 3D-LUT colour grading!
+    set(
+        &mut studio,
+        Renderer3dPatch {
+            quality: Some(Renderer3dQuality::High),
+            grade: Some(true),
+            grade_strength: Some(1.0),
+            ..Default::default()
+        },
+    );
+    let caught_oom = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        r3d.inner_preview_mut()
+            .run_with_lent_assets_for_test(|_| panic!("simulated capture_3d GPU OOM"));
+    }));
+    assert!(caught_oom.is_err());
+    let st_recovered = r3d.render_studio_3d(
+        None,
+        &studio,
+        [320, 180],
+        Some(("models/marker.glb", glb_rig)),
+    );
+    assert!(st_recovered.active);
+    assert!(
+        st_recovered.drawn_submeshes >= 2,
+        "3D renderer lost meshes/materials after caught panic: {st_recovered:?}"
+    );
+    assert!(
+        st_recovered.grade_active,
+        "3D renderer lost 3D-LUT grade handle after caught panic: {st_recovered:?}"
+    );
+
+    // Minor 5a (#5543): Exercise `runner::sync_studio_renderer_3d_for_paint_jobs` directly across
+    // a tessellated 3D Studio frame (`show_3d == true`) and a subsequent 2D Studio frame
+    // (`show_3d == false`), proving the runner clears `renderer_3d_runtime_status` on 3D exit!
+    let egui_ctx = egui::Context::default();
+    let mut ui_inter = StudioUiInteraction::default();
+    let r3d_tex = egui::TextureId::Managed(42);
+    ui_inter.renderer3d_tex_id = Some(r3d_tex);
+    let raw_in = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 680.0))),
+        ..Default::default()
+    };
+    let mut out_3d = egui_ctx.run_ui(raw_in.clone(), |root_ui| {
+        draw_studio_ui(
+            root_ui,
+            &mut studio,
+            &mut ui_inter,
+            egui::TextureId::Managed(0),
+            r3d_tex,
+            1.0 / 60.0,
+        );
+    });
+    out_3d.textures_delta.clear();
+    let jobs_3d = egui_ctx.tessellate(out_3d.shapes, 1.0);
+    let changed_to_3d = engine_editor::runner::sync_studio_renderer_3d_for_paint_jobs(
+        &mut studio,
+        &ui_inter,
+        &egui_ctx,
+        None,
+        &mut r3d,
+        Some(r3d_tex),
+        &jobs_3d,
+    );
+    assert!(changed_to_3d);
+    assert_eq!(
+        studio.renderer_3d_status().map(|s| (s.active, s.surface)),
+        Some((true, Some("viewport_3d")))
+    );
     studio.publish_display(snapshot_for(&studio, 1), &ui_inter);
 
     studio
@@ -1533,13 +1708,35 @@ fn studio_m7_gpu_projection_alignment_light_linearity_glb_eviction_and_status_li
         v_live["display"]["studio"]["viewport"]["renderer_3d_status"]["surface"],
         "viewport_3d"
     );
-    assert_eq!(
-        v_live["display"]["studio"]["viewport"]["renderer_3d_status"]["output_size_px"],
-        json!([600, 340])
-    );
 
-    // Leave 3D (`!show_3d` -> `inactive_status()`): active, surface, sizes, and errors clear!
-    record_studio_renderer_3d_status(&mut studio, r3d.inactive_status());
+    // Toggle out of 3D view (`show_3d == false` in `paint_jobs`) and verify runner sync clears
+    // `active`, `surface`, sizes, and errors!
+    studio.execute_command_action(CommandAction::ToggleView3d);
+    let mut out_2d = egui_ctx.run_ui(raw_in, |root_ui| {
+        draw_studio_ui(
+            root_ui,
+            &mut studio,
+            &mut ui_inter,
+            egui::TextureId::Managed(0),
+            r3d_tex,
+            1.0 / 60.0,
+        );
+    });
+    out_2d.textures_delta.clear();
+    let jobs_2d = egui_ctx.tessellate(out_2d.shapes, 1.0);
+    let changed_to_2d = engine_editor::runner::sync_studio_renderer_3d_for_paint_jobs(
+        &mut studio,
+        &ui_inter,
+        &egui_ctx,
+        None,
+        &mut r3d,
+        Some(r3d_tex),
+        &jobs_2d,
+    );
+    assert!(
+        changed_to_2d,
+        "runner sync must detect 3D -> 2D deactivation"
+    );
     studio.publish_display(snapshot_for(&studio, 2), &ui_inter);
     let v_inactive = agent.call(&mut studio, "viewport", json!({}), true);
     let st_wire = &v_inactive["display"]["studio"]["viewport"]["renderer_3d_status"];
@@ -1805,12 +2002,74 @@ fn hosted_mcp_capture_3d_uses_studio_renderer_supports_parked_maps_and_refuses_n
         "parked shared map capture produces byte-identical PNG to active shared map capture"
     );
     assert_eq!(
-        studio.scene_path,
-        second_path.canonicalize().unwrap_or(second_path),
+        studio.scene_path, second_path,
         "Studio's active tab remained on second.scene.json"
     );
     assert_eq!(studio.view_revision(), second_after_cam_rev);
     assert!((studio.rig_3d().yaw_rad - 2.8).abs() < 1e-6);
+
+    // 4. Minor 1 (#5544): Off-size high-res `Native` (`scale_factor: 2.0`, `4x` MSAA, `bloom`,
+    //    `grade`, `shadows`) capture releases its transient GPU targets (`NativeState.targets`,
+    //    `GradePass`, `PostStack` / bloom mip chain, and shadow atlas) immediately afterwards
+    //    when `requested_size_px != r3d.target_size()`!
+    let sec_rev = studio.view_revision();
+    studio
+        .apply_viewport(
+            &[ViewportOp::SetRenderer3d {
+                renderer: Renderer3dPatch {
+                    resolution: Some(Renderer3dResolution::Native),
+                    scale_factor: Some(2.0),
+                    msaa_samples: Some(4),
+                    bloom: Some(true),
+                    grade: Some(true),
+                    shadows: Some(true),
+                    ..Default::default()
+                },
+            }],
+            sec_rev,
+            false,
+        )
+        .unwrap();
+    // Warm steady-state pipeline/LUT/shrink allocations at Studio's 320x180 view size + one small
+    // off-size capture first, then assert a large 1024x1024 (2048x2048 native 4x MSAA) capture
+    // retains zero extra `wgpu` user textures after returning!
+    let _ = r3d.render_studio_3d(None, &studio, [320, 180], None);
+    let _ = r3d
+        .capture_studio_3d_png(&studio, [256, 256], Some([0, 0, 64, 64]), None, None)
+        .unwrap();
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+    let tex_before = r3d
+        .inner_renderer()
+        .gpu()
+        .instance
+        .generate_report()
+        .map(|r| r.hub.textures.num_kept_from_user);
+
+    let big_cap = r3d
+        .capture_studio_3d_png(&studio, [1024, 1024], Some([0, 0, 128, 128]), None, None)
+        .unwrap();
+    assert_eq!(big_cap.status.native_size_px, [2048, 2048]);
+    assert_eq!(r3d.target_size(), [320, 180]);
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+    if let (Some(before), Some(after)) = (
+        tex_before,
+        r3d.inner_renderer()
+            .gpu()
+            .instance
+            .generate_report()
+            .map(|r| r.hub.textures.num_kept_from_user),
+    ) {
+        assert!(
+            after <= before,
+            "transient large-capture GPU textures must be released after off-size capture: before={before}, after={after}"
+        );
+    }
 
     reader.close(&mut studio);
 }

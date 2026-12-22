@@ -215,6 +215,13 @@ impl StudioRenderer3d {
     pub const fn inner_preview(&self) -> &PreviewRenderer3d {
         &self.inner
     }
+
+    /// Mutable reference to the shared [`PreviewRenderer3d`] for fault-injection / panic-recovery tests.
+    #[doc(hidden)]
+    #[inline]
+    pub fn inner_preview_mut(&mut self) -> &mut PreviewRenderer3d {
+        &mut self.inner
+    }
 }
 
 /// Records `status` onto `studio`'s runtime status slot (used by headless/offscreen Studio harnesses).

@@ -319,6 +319,35 @@ fn png_ihdr_dimensions(png_bytes: &[u8]) -> [u32; 2] {
     [w, h]
 }
 
+fn assert_decoded_png_non_blank(png_bytes: &[u8], expected_size: [u32; 2], label: &str) {
+    let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    let mut reader = decoder.read_info().expect("valid PNG stream");
+    let buf_len = reader.output_buffer_size().expect("bounded PNG buffer");
+    let mut buf = vec![0_u8; buf_len];
+    let info = reader.next_frame(&mut buf).expect("decoded PNG frame");
+    assert_eq!(
+        [info.width, info.height],
+        expected_size,
+        "{label}: decoded PNG size mismatch"
+    );
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    let pixels = &buf[..info.buffer_size()];
+    let mut distinct = std::collections::BTreeSet::new();
+    let mut min_luma = u16::MAX;
+    let mut max_luma = 0_u16;
+    for &[r, g, b, _] in pixels.as_chunks::<4>().0 {
+        distinct.insert([r, g, b]);
+        let luma = u16::from(r) + u16::from(g) + u16::from(b);
+        min_luma = min_luma.min(luma);
+        max_luma = max_luma.max(luma);
+    }
+    assert!(
+        distinct.len() >= 12 && max_luma.saturating_sub(min_luma) >= 40,
+        "{label}: expected shaded non-blank image, got {} distinct RGB colours (luma range {min_luma}..={max_luma})",
+        distinct.len()
+    );
+}
+
 #[test]
 fn m7_capture_3d_validates_bounds_survives_headless_without_gpu_and_captures_png_over_mcp() {
     use base64::Engine as _;
@@ -424,6 +453,26 @@ fn m7_capture_3d_validates_bounds_survives_headless_without_gpu_and_captures_png
         assert!(!err["hint"].as_str().unwrap_or("").is_empty());
     }
 
+    // `docs_search` for `capture_3d` and its refusal codes requires no GPU, so verify it
+    // unconditionally before any adapter check.
+    for query in [
+        "capture_3d",
+        "capture_3d_failed",
+        "capture_3d_size_exceeds_device",
+        "glb_unreadable",
+        "wireframe_overlay",
+    ] {
+        let hit = no_gpu.call("docs_search", json!({"query": query}), true);
+        assert!(
+            hit["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["tool"] == "viewport"),
+            "docs_search({query}) matches viewport: {hit}"
+        );
+    }
+
     // Valid `capture_3d` on the adapter-less session returns structured `capture_3d_unavailable`,
     // and the server continues answering normal calls afterwards!
     let unavail = no_gpu.call("viewport", json!({"capture_3d": {}}), false);
@@ -434,15 +483,17 @@ fn m7_capture_3d_validates_bounds_survives_headless_without_gpu_and_captures_png
     assert_eq!(still_alive["view_revision"], edited["view_revision"]);
     drop(no_gpu);
 
-    // 2. Real standalone headless GPU `capture_3d` (fails closed when `ENGINE_GPU_TESTS=1` or
-    //    `PATINA_EXPECT_GPU_BACKEND` is set and no adapter can open):
+    // 2. Real standalone headless GPU `capture_3d` (serialized under `super::hold_headless_gpu()`
+    //    so two software Vulkan devices never coexist in the `stdio` test binary; fails closed when
+    //    `ENGINE_GPU_TESTS=1` or `PATINA_EXPECT_GPU_BACKEND` is set and no adapter can open):
+    let _gpu_guard = super::hold_headless_gpu();
     let expected_backend = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
     let gpu_required = expected_backend.is_some()
         || std::env::var("ENGINE_GPU_TESTS")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     match engine_mcp::renderer3d::open_offscreen_gpu() {
-        Ok((_, adapter, _, _)) => {
+        Ok((instance, adapter, device, queue)) => {
             if let Some(exp) = &expected_backend {
                 let info = adapter.get_info();
                 assert!(
@@ -452,12 +503,16 @@ fn m7_capture_3d_validates_bounds_survives_headless_without_gpu_and_captures_png
                     info.name
                 );
             }
+            // Drop probe handles before spawning the child `patina-mcp` GPU capture process so
+            // only one headless Vulkan/GL device is live at a time.
+            drop((queue, device, adapter, instance));
         }
         Err(err) => {
             assert!(
                 !gpu_required,
                 "GPU required for standalone M7 capture_3d test: {err}"
             );
+            eprintln!("skipped: no GPU adapter ({err})");
             return;
         }
     }
@@ -465,16 +520,6 @@ fn m7_capture_3d_validates_bounds_survives_headless_without_gpu_and_captures_png
         command(root, "map.scene.json", false),
         "ro-cap3d",
         json!({}),
-    );
-
-    let hit = ro.call("docs_search", json!({"query": "capture_3d"}), true);
-    assert!(
-        hit["matches"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|m| m["tool"] == "viewport"),
-        "docs_search(capture_3d) matches viewport: {hit}"
     );
 
     let raw_env = ro.rpc(
@@ -514,13 +559,33 @@ fn m7_capture_3d_validates_bounds_survives_headless_without_gpu_and_captures_png
         .decode(content[1]["data"].as_str().unwrap())
         .unwrap();
     assert_eq!(png_ihdr_dimensions(&png1), [160, 90]);
+    assert_decoded_png_non_blank(&png1, [160, 90], "cropped viewport_3d capture");
 
     // Ephemeral `camera_3d` in `capture_3d` must NOT mutate stored `camera_3d` or `view_revision`!
     let after_ro = ro.call("viewport", json!({}), true);
     assert_eq!(after_ro["view_revision"], "0");
     assert!((after_ro["camera_3d"]["yaw_rad"].as_f64().unwrap() - 0.65).abs() < 1e-6);
 
-    // `.glb` Inspector capture over standalone MCP!
+    // Same-size `[240, 160]` `viewport_3d` vs `.glb` Inspector captures produce non-blank PNGs
+    // with distinct SHA-256 digests!
+    let stage_240_env = ro.rpc(
+        "tools/call",
+        json!({
+            "name": "viewport",
+            "arguments": {
+                "capture_3d": {
+                    "size": [240, 160]
+                }
+            }
+        }),
+    );
+    let stage_240_reply = &stage_240_env["result"];
+    assert_eq!(stage_240_reply["isError"], false, "{stage_240_env}");
+    let png_stage_240 = base64::engine::general_purpose::STANDARD
+        .decode(stage_240_reply["content"][1]["data"].as_str().unwrap())
+        .unwrap();
+    assert_decoded_png_non_blank(&png_stage_240, [240, 160], "240x160 viewport_3d capture");
+
     let glb_env = ro.rpc(
         "tools/call",
         json!({
@@ -541,8 +606,10 @@ fn m7_capture_3d_validates_bounds_survives_headless_without_gpu_and_captures_png
         .decode(glb_reply["content"][1]["data"].as_str().unwrap())
         .unwrap();
     assert_eq!(png_ihdr_dimensions(&png_glb), [240, 160]);
+    assert_decoded_png_non_blank(&png_glb, [240, 160], "240x160 glb_inspector capture");
     assert_ne!(
-        glb_reply["structuredContent"]["sha256"], sc["sha256"],
-        "glb_inspector capture produces distinct PNG from cropped viewport_3d capture"
+        glb_reply["structuredContent"]["sha256"], stage_240_reply["structuredContent"]["sha256"],
+        "same-size [240, 160] glb_inspector and viewport_3d captures produce distinct PNGs"
     );
+    drop(ro);
 }

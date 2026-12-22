@@ -39,7 +39,9 @@ All notable changes to the engine repository are documented in this file.
     `active_fog_density`, `bloom_active`, `grade_active`, `vignette_active`;
     deactivating cleanly when leaving 3D view, starting Play or closing the
     `.glb` tab), and `viewport {"capture_3d": {"size"?, "crop"?, "glb"?,
-    "camera_3d"?}}` captures read-only M7 3D PNG screenshots (`image/png`
+    "camera_3d"?}}` captures read-only PNG screenshots of the shaded 3D GPU
+    picture — without Studio's wireframe outlines, ground grid, object names or
+    3D gizmo handles, even when `wireframe_overlay` is `true` — (`image/png`
     content block plus `sha256`, `pose_3d` and `renderer_3d_status`, `+0 B` on
     `Surface::Legacy` and `Surface::Workflow` `tools/list`) in both
     Studio-hosted (active and parked shared maps) and standalone headless

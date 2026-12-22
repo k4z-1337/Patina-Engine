@@ -214,6 +214,35 @@ struct MaterialCacheKey {
     emissive: bool,
 }
 
+/// RAII guard that lends [`PreviewRenderer3d`]'s [`AssetServer`] into `sim_resources` for extraction
+/// and GPU rendering and unconditionally restores it (plus drains queued asset events) on drop —
+/// including when `catch_unwind` catches an out-of-memory or validation panic during `capture_3d`.
+struct LentAssetServerGuard<'a> {
+    slot: &'a mut AssetServer,
+    sim_resources: &'a mut Resources,
+}
+
+impl<'a> LentAssetServerGuard<'a> {
+    fn lend(slot: &'a mut AssetServer, sim_resources: &'a mut Resources) -> Self {
+        slot.pump(sim_resources);
+        let lent = std::mem::replace(slot, AssetServer::new(""));
+        sim_resources.insert(lent);
+        Self {
+            slot,
+            sim_resources,
+        }
+    }
+}
+
+impl Drop for LentAssetServerGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(returned) = self.sim_resources.remove::<AssetServer>() {
+            *self.slot = returned;
+        }
+        drain_asset_event_buffers(self.sim_resources);
+    }
+}
+
 /// Shared `egui`-free M7 3D preview & screenshot GPU renderer.
 pub struct PreviewRenderer3d {
     renderer: Renderer,
@@ -380,6 +409,13 @@ impl PreviewRenderer3d {
         self.glb_override_cache.len()
     }
 
+    /// Test hook exercising [`LentAssetServerGuard`] across simulated panics (`catch_unwind`).
+    #[doc(hidden)]
+    pub fn run_with_lent_assets_for_test<R>(&mut self, f: impl FnOnce(&Resources) -> R) -> R {
+        let guard = LentAssetServerGuard::lend(&mut self.assets, &mut self.sim_resources);
+        f(guard.sim_resources)
+    }
+
     /// Deterministic inactive status reported when no 3D surface is actively displayed (e.g. Studio
     /// is in 2D view, Play mode, or another non-3D tab), preserving known device capabilities
     /// while clearing active sizes, pass counters, and errors.
@@ -452,6 +488,19 @@ impl PreviewRenderer3d {
         crop: Option<[u32; 4]>,
     ) -> Result<Capture3dRaw, Capture3dFailure> {
         let [w, h] = requested_size_px;
+        if w == 0 || h == 0 {
+            return Err(Capture3dFailure {
+                code: "invalid_arguments",
+                path: "capture_3d.size",
+                message: format!("Requested 3D capture size {w}x{h} must be non-zero."),
+                expected: format!(
+                    "width and height in {MIN_CAPTURE_3D_DIM}..={}",
+                    self.max_texture_dimension_2d.min(MAX_CAPTURE_3D_DIM)
+                ),
+                got: format!("[{w}, {h}]"),
+                hint: "Pass positive pixel dimensions within 64..=2048.",
+            });
+        }
         if w > self.max_texture_dimension_2d || h > self.max_texture_dimension_2d {
             return Err(Capture3dFailure {
                 code: "capture_3d_size_exceeds_device",
@@ -468,6 +517,7 @@ impl PreviewRenderer3d {
                 hint: "Request a smaller capture_3d.size within the device's max_texture_dimension_2d.",
             });
         }
+        let needs_shrink = requested_size_px != self.target_size;
         let crop_rect = crop.unwrap_or([0, 0, w, h]);
         let capture_tex = create_target_texture(
             &self.renderer.gpu().device,
@@ -483,6 +533,11 @@ impl PreviewRenderer3d {
         };
         let status = self.render_into_target(inputs, &external, inputs.target.surface_label());
         if let Some(err_code) = status.native_target_error {
+            drop(external);
+            drop(capture_tex);
+            if needs_shrink {
+                self.release_transient_capture_targets();
+            }
             return Err(Capture3dFailure {
                 code: err_code,
                 path: "capture_3d.size",
@@ -503,15 +558,36 @@ impl PreviewRenderer3d {
                 hint: "Reduce renderer_3d.scale_factor or capture_3d.size, or switch renderer_3d.resolution to pixel_art.",
             });
         }
-        let rgba8 = read_texture_rgba8(self.renderer.gpu(), &capture_tex).map_err(|e| {
-            Capture3dFailure {
+        if !status.active {
+            drop(external);
+            drop(capture_tex);
+            if needs_shrink {
+                self.release_transient_capture_targets();
+            }
+            return Err(Capture3dFailure {
                 code: "capture_3d_failed",
                 path: "capture_3d",
-                message: format!("Could not read back 3D capture pixels from GPU: {e}"),
-                expected: format!("a {w}x{h} Rgba8Unorm readback"),
-                got: e.to_string(),
-                hint: "Check GPU availability and retry viewport capture_3d.",
-            }
+                message: format!(
+                    "3D renderer did not produce an active frame for {w}x{h} capture."
+                ),
+                expected: "an active 3D render pass (renderer_3d_status.active == true)".into(),
+                got: "renderer_3d_status.active == false".into(),
+                hint: "Verify capture_3d.size and 3D renderer settings and retry.",
+            });
+        }
+        let rgba8_res = read_texture_rgba8(self.renderer.gpu(), &capture_tex);
+        drop(external);
+        drop(capture_tex);
+        if needs_shrink {
+            self.release_transient_capture_targets();
+        }
+        let rgba8 = rgba8_res.map_err(|e| Capture3dFailure {
+            code: "capture_3d_failed",
+            path: "capture_3d",
+            message: format!("Could not read back 3D capture pixels from GPU: {e}"),
+            expected: format!("a {w}x{h} Rgba8Unorm readback"),
+            got: e.to_string(),
+            hint: "Check GPU availability and retry viewport capture_3d.",
         })?;
         let png =
             crop_and_encode_png(&rgba8, [w, h], crop_rect).map_err(|reason| Capture3dFailure {
@@ -532,6 +608,107 @@ impl PreviewRenderer3d {
             adapter: self.adapter_name.clone(),
             status,
         })
+    }
+
+    /// Shrinks and releases oversized transient GPU render targets (`NativeState.targets`,
+    /// `GradePass`, `PostStack` / bloom mip chain, and directional shadow atlas) after an off-size
+    /// `capture_scene_png` call without disturbing `self.target_tex`.
+    fn release_transient_capture_targets(&mut self) {
+        const SHRINK_DIM: u32 = 64;
+        let tiny_tex = create_target_texture(
+            &self.renderer.gpu().device,
+            SHRINK_DIM,
+            SHRINK_DIM,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+        let tiny_external = ExternalTarget {
+            view: tiny_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+            size: UVec2::splat(SHRINK_DIM),
+            format: Self::TARGET_FORMAT,
+        };
+        let clear = Color::from_rgba8(
+            DARK_CLEAR_RGBA8[0],
+            DARK_CLEAR_RGBA8[1],
+            DARK_CLEAR_RGBA8[2],
+            DARK_CLEAR_RGBA8[3],
+        );
+        self.sim_resources
+            .insert(viewport_config_for_target(tiny_external.size, clear));
+        self.sim_resources.insert(Tonemap3d::None);
+        self.sim_resources
+            .insert(DirectionalShadowSettings3d::disabled());
+        let _ = self.sim_resources.remove::<SkyDomeSettings3d>();
+        let _ = self.sim_resources.remove::<HeightFogSettings3d>();
+        self.sim_resources.insert(LookSettings {
+            quality: LookQuality::High,
+            gl_quality_cap: LookQuality::High,
+            lights: LightSettings {
+                enabled: false,
+                intensity: 0.0,
+            },
+            bloom: BloomSettings {
+                enabled: true,
+                ..BloomSettings::default()
+            },
+            grade: GradeSettings {
+                enabled: true,
+                lut: Some(self.lut_handle.clone()),
+                ..GradeSettings::default()
+            },
+            vignette: VignetteSettings {
+                enabled: false,
+                ..VignetteSettings::default()
+            },
+            ..LookSettings::default()
+        });
+
+        // Pass 1: 64x64 Native (0.25x, 1x MSAA) with bloom + grade shrinks GradePass and PostStack
+        // from up to 2048x2048 (64 MiB) down to 64x64 (< 64 KiB) and frees any shadow atlas.
+        let mut shrink_world = World::new();
+        shrink_world.spawn((
+            Camera3d {
+                resolution: RenderResolution3d::Native {
+                    scale_factor: 0.25,
+                    msaa_samples: 1,
+                },
+                ..Camera3d::default()
+            },
+            Transform::from_xyz(0.0, 1.0, 4.0),
+        ));
+        {
+            let guard = LentAssetServerGuard::lend(&mut self.assets, &mut self.sim_resources);
+            extract_look(&shrink_world, guard.sim_resources, &mut self.render_world);
+            extract_lighting(&shrink_world, guard.sim_resources, &mut self.render_world);
+            extract_sprites(&shrink_world, guard.sim_resources, &mut self.render_world);
+            extract_view_zoom(&shrink_world, guard.sim_resources, &mut self.render_world);
+            extract_mesh3d(&shrink_world, guard.sim_resources, &mut self.render_world);
+            let _ = self.renderer.render_to_external(
+                &self.render_world,
+                guard.sim_resources,
+                &tiny_external,
+            );
+        }
+
+        // Pass 2: Empty world with no Camera3d triggers Mesh3dState::reset_inactive_frame,
+        // releasing NativeState.targets completely (`None`).
+        let _ = self.sim_resources.remove::<LookSettings>();
+        let empty_world = World::new();
+        {
+            let guard = LentAssetServerGuard::lend(&mut self.assets, &mut self.sim_resources);
+            extract_look(&empty_world, guard.sim_resources, &mut self.render_world);
+            extract_lighting(&empty_world, guard.sim_resources, &mut self.render_world);
+            extract_sprites(&empty_world, guard.sim_resources, &mut self.render_world);
+            extract_view_zoom(&empty_world, guard.sim_resources, &mut self.render_world);
+            extract_mesh3d(&empty_world, guard.sim_resources, &mut self.render_world);
+            let _ = self.renderer.render_to_external(
+                &self.render_world,
+                guard.sim_resources,
+                &tiny_external,
+            );
+        }
+        drop(tiny_external);
+        drop(tiny_tex);
+        let _ = self.renderer.gpu().device.poll(wgpu::PollType::Poll);
     }
 
     /// Evaluates [`RenderResolution3d::Native`] directly against an explicit `ExternalTarget`
@@ -575,24 +752,16 @@ impl PreviewRenderer3d {
         let _ = self.sim_resources.remove::<DirectionalShadowSettings3d>();
         let _ = self.sim_resources.remove::<LookSettings>();
 
-        self.assets.pump(&mut self.sim_resources);
-        let assets = std::mem::replace(&mut self.assets, AssetServer::new(""));
-        self.sim_resources.insert(assets);
-
-        extract_look(&world, &self.sim_resources, &mut self.render_world);
-        extract_lighting(&world, &self.sim_resources, &mut self.render_world);
-        extract_sprites(&world, &self.sim_resources, &mut self.render_world);
-        extract_view_zoom(&world, &self.sim_resources, &mut self.render_world);
-        extract_mesh3d(&world, &self.sim_resources, &mut self.render_world);
-
-        let frame_stats =
+        let frame_stats = {
+            let guard = LentAssetServerGuard::lend(&mut self.assets, &mut self.sim_resources);
+            extract_look(&world, guard.sim_resources, &mut self.render_world);
+            extract_lighting(&world, guard.sim_resources, &mut self.render_world);
+            extract_sprites(&world, guard.sim_resources, &mut self.render_world);
+            extract_view_zoom(&world, guard.sim_resources, &mut self.render_world);
+            extract_mesh3d(&world, guard.sim_resources, &mut self.render_world);
             self.renderer
-                .render_to_external(&self.render_world, &self.sim_resources, external);
-        self.assets = self
-            .sim_resources
-            .remove::<AssetServer>()
-            .unwrap_or_else(|| AssetServer::new(""));
-        drain_asset_event_buffers(&mut self.sim_resources);
+                .render_to_external(&self.render_world, guard.sim_resources, external)
+        };
 
         let mesh_stats = self.renderer.mesh3d_stats();
         let msaa4 = self.renderer.msaa4_support();
@@ -861,27 +1030,18 @@ impl PreviewRenderer3d {
         };
         self.sim_resources.insert(look);
 
-        // Flush any `AssetEvent::Loaded` / `AssetEvent::Unloaded` queued on `self.assets` into
-        // `self.sim_resources` before lending `self.assets` for extraction and GPU render.
-        self.assets.pump(&mut self.sim_resources);
-        let assets = std::mem::replace(&mut self.assets, AssetServer::new(""));
-        self.sim_resources.insert(assets);
-
-        extract_look(&world, &self.sim_resources, &mut self.render_world);
-        extract_lighting(&world, &self.sim_resources, &mut self.render_world);
-        extract_sprites(&world, &self.sim_resources, &mut self.render_world);
-        extract_view_zoom(&world, &self.sim_resources, &mut self.render_world);
-        extract_mesh3d(&world, &self.sim_resources, &mut self.render_world);
-
-        let frame_stats =
+        // Lend `self.assets` via an RAII Drop guard so even an unwinding GPU panic restores the
+        // live `AssetServer` and drains queued asset event buffers cleanly.
+        let frame_stats = {
+            let guard = LentAssetServerGuard::lend(&mut self.assets, &mut self.sim_resources);
+            extract_look(&world, guard.sim_resources, &mut self.render_world);
+            extract_lighting(&world, guard.sim_resources, &mut self.render_world);
+            extract_sprites(&world, guard.sim_resources, &mut self.render_world);
+            extract_view_zoom(&world, guard.sim_resources, &mut self.render_world);
+            extract_mesh3d(&world, guard.sim_resources, &mut self.render_world);
             self.renderer
-                .render_to_external(&self.render_world, &self.sim_resources, external);
-
-        self.assets = self
-            .sim_resources
-            .remove::<AssetServer>()
-            .unwrap_or_else(|| AssetServer::new(""));
-        drain_asset_event_buffers(&mut self.sim_resources);
+                .render_to_external(&self.render_world, guard.sim_resources, external)
+        };
 
         let mesh_stats = self.renderer.mesh3d_stats();
         let look_stats = self.renderer.look_stats();
@@ -1016,6 +1176,14 @@ impl PreviewRenderer3d {
         local_lights_active: bool,
     ) -> (bool, bool) {
         let space = document_space(doc);
+        // On 2D maps, centered proxy boxes at `y = 0` extend down to `-0.5 * scale.y` (default
+        // `-0.5`), so place the reference ground plane at `y = -0.51` to avoid bisecting `y = 0`
+        // objects near the origin. On 3D maps, objects stand on `y = 0`, so keep `y = -0.01`.
+        let ground_y = if space == engine_scene::document::Space::TwoD {
+            -0.51
+        } else {
+            -0.01
+        };
 
         // Shadow-receiving ground plane so directional shadows, local lights, and height fog
         // have an immediate, tangible reference surface in Studio's 3D Viewport Stage.
@@ -1025,7 +1193,7 @@ impl PreviewRenderer3d {
         ground.receive_shadows = true;
         world.spawn((
             Transform {
-                position: Vec3::new(0.0, -0.01, 0.0),
+                position: Vec3::new(0.0, ground_y, 0.0),
                 rotation: Quat::IDENTITY,
                 scale: Vec3::new(40.0, 1.0, 40.0),
             },
@@ -1362,7 +1530,7 @@ pub fn validate_project_glb_for_capture(
             }
         } else {
             GlbInspectFailure {
-                code: "glb_io_error",
+                code: "glb_unreadable",
                 message: format!("Could not read metadata for `{rel_path}`: {e}.").into_boxed_str(),
                 path: rel_path.into(),
                 expected: "a readable regular `.glb` file".into(),
@@ -1396,10 +1564,10 @@ pub fn validate_project_glb_for_capture(
         path: rel_path.into(),
         expected: format!("at most {MAX_GLB_FILE_BYTES} bytes").into_boxed_str(),
         got: meta.len().to_string().into_boxed_str(),
-        hint: "Reduce texture or mesh payload size so the `.glb` fits within 64 MiB.",
+        hint: "Reduce texture or mesh payload size so the `.glb` fits within 160 MiB.",
     })?;
     let file = fs::File::open(&full_path).map_err(|e| GlbInspectFailure {
-        code: "glb_io_error",
+        code: "glb_unreadable",
         message: format!("Could not open `{rel_path}`: {e}.").into_boxed_str(),
         path: rel_path.into(),
         expected: "a readable regular `.glb` file".into(),
@@ -1407,7 +1575,7 @@ pub fn validate_project_glb_for_capture(
         hint: "Verify file permissions and retry.",
     })?;
     let open_meta = file.metadata().map_err(|e| GlbInspectFailure {
-        code: "glb_io_error",
+        code: "glb_unreadable",
         message: format!("Could not stat opened `{rel_path}`: {e}.").into_boxed_str(),
         path: rel_path.into(),
         expected: "a readable regular `.glb` file".into(),
@@ -1434,7 +1602,7 @@ pub fn validate_project_glb_for_capture(
         path: rel_path.into(),
         expected: format!("at most {MAX_GLB_FILE_BYTES} bytes").into_boxed_str(),
         got: open_meta.len().to_string().into_boxed_str(),
-        hint: "Reduce texture or mesh payload size so the `.glb` fits within 64 MiB.",
+        hint: "Reduce texture or mesh payload size so the `.glb` fits within 160 MiB.",
     })?;
     let cap_plus_one = MAX_GLB_FILE_BYTES.saturating_add(1);
     let initial_cap = usize::try_from(open_meta.len().min(MAX_GLB_FILE_BYTES)).unwrap_or(0);
@@ -1442,7 +1610,7 @@ pub fn validate_project_glb_for_capture(
     file.take(cap_plus_one)
         .read_to_end(&mut bytes)
         .map_err(|e| GlbInspectFailure {
-            code: "glb_io_error",
+            code: "glb_unreadable",
             message: format!("Could not read `{rel_path}`: {e}.").into_boxed_str(),
             path: rel_path.into(),
             expected: "readable `.glb` bytes".into(),
@@ -1457,7 +1625,7 @@ pub fn validate_project_glb_for_capture(
         path: rel_path.into(),
         expected: format!("at most {MAX_GLB_FILE_BYTES} bytes").into_boxed_str(),
         got: actual_len.to_string().into_boxed_str(),
-        hint: "Wait for external writes to finish or shrink the `.glb` below 64 MiB.",
+        hint: "Wait for external writes to finish or shrink the `.glb` below 160 MiB.",
     })?;
     let (_, report) = inspect_authored_glb_with_document(&bytes)?;
     Ok(report)
@@ -1596,28 +1764,28 @@ pub fn apply_ephemeral_camera_3d_patch(
     Ok(next)
 }
 
-/// Proportionally clamps `[width, height]` into `[64, min(max_dim, 4096)]` without distorting
-/// aspect ratio when an unusually large panel exceeds device limits.
+/// Proportionally scales `[width, height]` so its shortest edge is at least `64` and its longest
+/// edge does not exceed `min(max_dim, 4096)`, preserving aspect ratio on very wide, tall, or thin
+/// Studio panels so 3D gizmos, outlines, and shaded pixels remain aligned.
 #[must_use]
 pub fn clamp_external_size(max_dim: u32, width: u32, height: u32) -> [u32; 2] {
     let cap = max_dim.clamp(64, 4096);
-    let w = width.max(64);
-    let h = height.max(64);
-    let longest = w.max(h);
-    if longest <= cap {
-        return [w, h];
+    let mut w = u64::from(width.max(1));
+    let mut h = u64::from(height.max(1));
+    let shortest = w.min(h);
+    if shortest < 64 {
+        w = (w * 64 + shortest / 2) / shortest;
+        h = (h * 64 + shortest / 2) / shortest;
     }
-    let scaled_w = u32::try_from(
-        (u64::from(w) * u64::from(cap) + u64::from(longest) / 2) / u64::from(longest),
-    )
-    .unwrap_or(cap)
-    .clamp(64, cap);
-    let scaled_h = u32::try_from(
-        (u64::from(h) * u64::from(cap) + u64::from(longest) / 2) / u64::from(longest),
-    )
-    .unwrap_or(cap)
-    .clamp(64, cap);
-    [scaled_w, scaled_h]
+    let longest = w.max(h);
+    if longest > u64::from(cap) {
+        w = (w * u64::from(cap) + longest / 2) / longest;
+        h = (h * u64::from(cap) + longest / 2) / longest;
+    }
+    [
+        u32::try_from(w).unwrap_or(cap).clamp(1, cap),
+        u32::try_from(h).unwrap_or(cap).clamp(1, cap),
+    ]
 }
 
 /// Opens an offscreen `wgpu` `(instance, adapter, device, queue)` honoring `WGPU_BACKEND` strictly
@@ -2030,4 +2198,42 @@ fn spawn_diurnal_lights(
     }
 
     sky_light
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_external_size_preserves_aspect_ratio_across_wide_thin_and_small_panels() {
+        assert_eq!(clamp_external_size(8192, 0, 0), [64, 64]);
+        assert_eq!(clamp_external_size(8192, 1280, 720), [1280, 720]);
+        assert_eq!(clamp_external_size(8192, 4520, 1200), [4096, 1087]);
+        assert_eq!(clamp_external_size(8192, 1200, 4520), [1087, 4096]);
+        assert_eq!(clamp_external_size(8192, 600, 30), [1280, 64]);
+        assert_eq!(clamp_external_size(8192, 30, 600), [64, 1280]);
+        assert_eq!(clamp_external_size(8192, 5000, 10), [4096, 8]);
+    }
+
+    #[test]
+    fn lent_asset_server_guard_restores_assets_when_unwinding_on_panic() {
+        let mut assets = AssetServer::new("");
+        let box_h = assets.insert(box_mesh(Vec3::ONE));
+        let mut sim_resources = Resources::new();
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let guard = LentAssetServerGuard::lend(&mut assets, &mut sim_resources);
+            assert!(guard.sim_resources.get::<AssetServer>().is_some());
+            panic!("simulated GPU out-of-memory panic");
+        }));
+        assert!(caught.is_err());
+        assert!(
+            sim_resources.get::<AssetServer>().is_none(),
+            "Drop guard must remove lent AssetServer from sim_resources"
+        );
+        assert!(
+            assets.get(&box_h).is_some(),
+            "Drop guard must restore original AssetServer contents across panic unwind"
+        );
+    }
 }
