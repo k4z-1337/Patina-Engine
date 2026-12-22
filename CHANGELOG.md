@@ -31,7 +31,7 @@ All notable changes to the engine repository are documented in this file.
   further until you scrub or start a new one. A
   `step_until` condition is checked before the first tick, so a wrong one no
   longer runs any. If the replay journal cannot be written, the tick stands,
-  recording ends and the reply says so.
+  recording ends and the reply says so (`replay_unavailable` from `step_until`).
 - 3D renderer controls exposed in Patina Studio and over MCP on the shared
   undoable viewport command bus:
   - Studio adds the **3D Renderer** controls window (**View → 3D Renderer…**,
@@ -228,8 +228,9 @@ All notable changes to the engine repository are documented in this file.
   - Replay pins recorded on a 2D map before this change still verify.
   - **Rust API compatibility.** `SceneSdkError` has a new `Space` variant, so an
     exhaustive match needs an arm for it. `SceneDocument::instantiate` refuses a 3D
-    scene. `PrefabDraftError::field` is now a `Cow<'static, str>` and `actual` a boxed
-    `str`. Rebuild a player you set with `PATINA_WEB_PLAYER` or `PATINA_NATIVE_PLAYER`.
+    scene unless `engine_scene` has its `mesh3d` feature. `PrefabDraftError::field`
+    is now a `Cow<'static, str>` and `actual` a boxed `str`. Rebuild a player
+    you set with `PATINA_WEB_PLAYER` or `PATINA_NATIVE_PLAYER`.
 - Studio's **MCP** menu explains itself when no project is open. Agents join through
   a project folder, so a sample offers **Save and share…**, which saves it, with
   your edits and undo history, into a folder you choose and then shares it. Play

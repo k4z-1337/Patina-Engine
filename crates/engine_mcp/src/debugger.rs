@@ -1201,6 +1201,11 @@ impl ActiveDebugSession {
         Ok(digest)
     }
 
+    /// Why this session's ticks cannot be replayed from its journal, if they cannot.
+    fn replay_unavailable(&self) -> Option<&String> {
+        self.stranded.as_ref().or(self.writer.as_ref().err())
+    }
+
     /// [`progress`] of a call whose tick after `ran` others failed.
     fn progress(&self, error: Value, ran: u64) -> Value {
         let mut error = progress(error, self.sim.tick, ran);
@@ -1786,6 +1791,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 "state_digest": digest,
                 "entities": active.sim.entity_summary(),
                 "dynamics": active.sim.dynamics_summary(),
+                "replay_unavailable": active.replay_unavailable(),
             }))
         }
         "scrub" => {
@@ -2398,7 +2404,7 @@ pub(crate) fn call_pins(
                             .and_then(|id| active.sim.entity_position(id))
                     })
                     .unwrap_or(Vec2::ZERO);
-                let ended = active.writer.as_ref().err();
+                let ended = active.replay_unavailable();
                 let replay_err = ended.map(|why| format!("{why}; pin contains screenshot only."));
                 (
                     active.session_dir.clone(),
@@ -3064,10 +3070,12 @@ mod tests {
         assert_eq!(active.sim.events.back(), Some(&event));
         assert_eq!(active.sim.tick, 3);
         assert_eq!(active.step_one(walk(1)).unwrap_err(), error);
+        assert_eq!(active.replay_unavailable(), Some(&error));
         active.recorded[0].digest = first;
         active.scrub_to(3).unwrap();
         active.step_one(walk(1)).unwrap();
         assert_eq!(active.sim.tick, 4);
+        assert!(active.replay_unavailable().is_none());
     }
 
     /// A journal that cannot be written ends there and says so. The tick it was of stands.
@@ -3087,6 +3095,7 @@ mod tests {
         let second = active.step_one(walk(1)).unwrap();
         let ended = active.writer.as_ref().err().unwrap();
         assert!(ended.contains("could not be written"), "{ended}");
+        assert_eq!(active.replay_unavailable(), Some(ended));
         let stopped = active.sim.events.back().unwrap();
         assert_eq!(stopped["kind"], "journal_stopped");
         assert!(!awaited(stopped, None) && awaited(stopped, Some("journal_stopped")));
