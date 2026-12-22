@@ -4,26 +4,26 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
-- M7 3D renderer controls exposed in Patina Studio and over MCP on the shared
+- 3D renderer controls exposed in Patina Studio and over MCP on the shared
   undoable viewport command bus:
-  - Studio adds the **3D Renderer (M7)** controls window (**View → 3D Renderer
-    (M7)…**, the 3D viewport toolbar **Render** toggle, the **.glb Inspector**
-    header toggle, and Command Palette actions to switch Pixel Art ↔ Native
+  - Studio adds the **3D Renderer** controls window (**View → 3D Renderer…**,
+    the 3D viewport toolbar **Render** toggle, the **.glb Inspector** header
+    toggle, and Command Palette actions to switch Pixel Art ↔ Native
     resolution or reset defaults), driving an embedded desktop `engine_render`
-    M7 preview (`StudioRenderer3d`) behind both Studio's 3D Viewport Stage and
+    3D preview (`StudioRenderer3d`) behind both Studio's 3D Viewport Stage and
     the `.glb` 3D Model Inspector without affecting 2D Edit, Play or
     `game_frame`.
-  - All 34 M7 controls — `resolution` (`pixel_art` | `native`), `scale_factor`
+  - All 34 controls — `resolution` (`pixel_art` | `native`), `scale_factor`
     (`0.25..=2.0`), `msaa_samples` (`1` | `4`), `quality` and `gl_quality_cap`
     (`high` | `medium` | `low` | `off`), `tonemap` (`pbr_neutral` |
     `aces_fitted` | `none`), `shading` (`authored` | `pbr` |
     `stylized_banded`), `wireframe_overlay`, `exposure`, `time_of_day_hours`,
-    `local_lights` and `local_light_intensity`, M4 directional `shadows`
+    `local_lights` and `local_light_intensity`, directional `shadows`
     (`shadow_cascades` `1` | `2`, `shadow_resolution` `256..=2048`,
-    `shadow_max_distance_m`, `shadow_pcf_3x3`), M6 `sky_dome`
+    `shadow_max_distance_m`, `shadow_pcf_3x3`), `sky_dome`
     (`sky_sun_disc_intensity`, `sky_star_intensity`, `cloud_cover`) and
     `height_fog` (`fog_density`, `fog_max_extinction`,
-    `fog_height_falloff_per_m`, `fog_start_distance_m`, `fog_max_opacity`), M7
+    `fog_height_falloff_per_m`, `fog_start_distance_m`, `fog_max_opacity`),
     output-aperture `bloom` (`bloom_threshold`, `bloom_intensity`), 3D-LUT
     `grade` (`grade_strength`) and `vignette` (`vignette_opacity`), plus
     `reset_defaults: true` — share identical names, bounds, `dry_run` preview,

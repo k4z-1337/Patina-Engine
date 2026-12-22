@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 use egui::{Id, Pos2, Rect, vec2};
 use engine_editor::renderer3d_gpu::{StudioRenderer3d, record_studio_renderer_3d_status};
 use engine_editor::renderer3d_ui::{
-    Renderer3dUiState, apply_renderer3d_patch, draw_renderer3d_controls_contents,
+    Renderer3dUiState, apply_renderer3d_patch, draw_inspector_header_button,
+    draw_renderer3d_controls_contents,
 };
 use engine_editor::runner::offscreen_device_with_instance;
+use engine_editor::state::STUDIO_COMMANDS;
 use engine_editor::ui::{StudioUiInteraction, draw_studio_ui};
 use engine_editor::{CameraRig3d, CommandAction, StudioState};
 use engine_render::{ExternalTarget, wgpu};
@@ -2488,5 +2490,69 @@ fn each_renderer_slider_is_named_for_the_setting_it_changes() {
             .map(|(key, _)| key.as_str())
             .collect();
         assert_eq!(changed, [field], "{label}");
+    }
+}
+
+/// Studio's labels say what a control does. A milestone such as M7 means nothing to a person
+/// using Studio.
+#[test]
+fn studio_labels_name_no_milestone() {
+    fn names_a_milestone(text: &str) -> bool {
+        text.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter_map(|word| word.strip_prefix('M'))
+            .any(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    }
+    /// The labels of what `draw` draws. A window only measures itself in its first frame.
+    fn labels(mut draw: impl FnMut(&mut egui::Ui)) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1100.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, &mut draw);
+            out.textures_delta.clear();
+            let tree = out.platform_output.accesskit_update.expect("a label tree");
+            texts = tree
+                .nodes
+                .iter()
+                .flat_map(|(_, node)| [node.label(), node.value()])
+                .flatten()
+                .map(str::to_owned)
+                .collect();
+        }
+        texts
+    }
+
+    let mut studio = StudioState::new_with_sample();
+    studio.execute_command_action(CommandAction::ToggleView3d);
+    let mut ui_state = StudioUiInteraction::default();
+    ui_state.renderer3d_ui.open = true;
+    let window = labels(|ui| {
+        draw_studio_ui(
+            ui,
+            &mut studio,
+            &mut ui_state,
+            egui::TextureId::Managed(0),
+            egui::TextureId::Managed(1),
+            1.0 / 60.0,
+        );
+    });
+    let inspector = labels(|ui| {
+        draw_inspector_header_button(ui, &studio, &mut ui_state.renderer3d_ui);
+    });
+    // The window's title, the button above the map and the one above a model.
+    assert!(window.iter().any(|text| text == "3D Renderer"));
+    assert!(
+        window
+            .iter()
+            .any(|text| text.starts_with("3D Renderer controls"))
+    );
+    assert!(inspector.iter().any(|text| text.starts_with("3D Renderer")));
+    let commands = STUDIO_COMMANDS.iter().map(|command| command.label);
+    for text in commands.chain(window.iter().chain(&inspector).map(String::as_str)) {
+        assert!(!names_a_milestone(text), "{text}");
     }
 }

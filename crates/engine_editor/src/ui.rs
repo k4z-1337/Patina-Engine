@@ -128,7 +128,7 @@ pub struct StudioUiInteraction {
     pub gizmo3d: crate::gizmo3d_ui::GizmoUiState3d,
     /// Cached `.glb` 3D model inspector preview state (`E4`).
     pub glb_inspector: crate::glb_inspector::GlbInspectorState,
-    /// Studio **3D Renderer (M7)** floating controls panel & slider gesture coalescer (`#5507`).
+    /// Studio **3D Renderer** floating controls panel & slider gesture coalescer (`#5507`).
     pub renderer3d_ui: crate::renderer3d_ui::Renderer3dUiState,
     /// Registered `egui::TextureId` for the embedded M7 3D preview renderer (`None` in CPU-only tests).
     pub renderer3d_tex_id: Option<egui::TextureId>,
@@ -1243,7 +1243,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 }
             }
             if ui
-                .add_enabled(!cold_welcome, egui::Button::new("3D Renderer (M7)…"))
+                .add_enabled(!cold_welcome, egui::Button::new("3D Renderer…"))
                 .clicked()
             {
                 ui_state.renderer3d_ui.open = !ui_state.renderer3d_ui.open;

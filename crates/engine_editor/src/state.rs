@@ -1091,13 +1091,13 @@ pub static STUDIO_COMMANDS: &[CommandPaletteEntry] = &[
     },
     CommandPaletteEntry {
         action: CommandAction::ToggleRenderer3dResolution,
-        label: "3D Renderer: Switch Pixel Art ↔ Native Resolution (M7)",
+        label: "3D Renderer: Switch Pixel Art ↔ Native Resolution",
         category: "View",
         shortcut: "",
     },
     CommandPaletteEntry {
         action: CommandAction::ResetRenderer3d,
-        label: "3D Renderer: Reset M7 Controls to Defaults",
+        label: "3D Renderer: Reset Controls to Defaults",
         category: "View",
         shortcut: "",
     },

@@ -136,7 +136,7 @@ pub(super) fn map_tools(
             &s.renderer_3d(),
             s.renderer_3d_status(),
         );
-        let m7_tip = format!("3D Renderer (M7) controls — {m7_summary}");
+        let m7_tip = format!("3D Renderer controls — {m7_summary}");
         if button(
             ui,
             s.theme,

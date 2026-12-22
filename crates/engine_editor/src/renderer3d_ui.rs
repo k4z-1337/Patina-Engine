@@ -1,4 +1,4 @@
-//! Patina Studio **3D Renderer (M7)** controls UI (`#5507`).
+//! Patina Studio **3D Renderer** controls UI (`#5507`).
 //!
 //! Exposes every control in [`Renderer3dState`] (resolution `pixel_art` vs `native`, `scale_factor`,
 //! `msaa_samples`, `quality`, `gl_quality_cap`, `tonemap`, `shading`, `wireframe_overlay`,
@@ -33,11 +33,11 @@ use engine_scene::viewport::{
 use crate::state::StudioState;
 use crate::theme::{paint_focus_ring, palette_for, semibold};
 
-/// Transient UI state for the Studio **3D Renderer (M7)** panel and continuous slider gesture
+/// Transient UI state for the Studio **3D Renderer** panel and continuous slider gesture
 /// coalescing (`merge_with` on `Viewport`).
 #[derive(Debug, Default, Clone)]
 pub struct Renderer3dUiState {
-    /// Whether the floating **3D Renderer (M7)** controls window is open.
+    /// Whether the floating **3D Renderer** controls window is open.
     pub open: bool,
     next_gesture: u64,
     active_slider: Option<(Id, u64)>,
@@ -237,15 +237,15 @@ pub fn draw_inspector_header_button(
 ) {
     let summary = renderer3d_summary_badge(&studio.renderer_3d(), studio.renderer_3d_status());
     let label = if ui_state.open {
-        "3D Renderer (M7) ▾"
+        "3D Renderer ▾"
     } else {
-        "3D Renderer (M7)"
+        "3D Renderer"
     };
     let btn = ui.selectable_label(ui_state.open, label);
     paint_focus_ring(ui, &btn, studio.theme);
     if btn
         .on_hover_text(format!(
-            "Open M7 3D Renderer Controls ({summary}) — shared with MCP viewport.set_renderer_3d"
+            "Open 3D Renderer Controls ({summary}) — shared with MCP viewport.set_renderer_3d"
         ))
         .clicked()
     {
@@ -253,7 +253,7 @@ pub fn draw_inspector_header_button(
     }
 }
 
-/// Draws the floating **3D Renderer (M7)** controls window when `ui_state.open` is `true`.
+/// Draws the floating **3D Renderer** controls window when `ui_state.open` is `true`.
 pub fn draw_renderer3d_window(
     ctx: &Context,
     studio: &mut StudioState,
@@ -267,7 +267,7 @@ pub fn draw_renderer3d_window(
     }
     visible_panels.push("renderer_3d");
     let mut keep_open = ui_state.open;
-    Window::new("3D Renderer (M7)")
+    Window::new("3D Renderer")
         .id(Id::unique("patina_m7_renderer3d_window"))
         .open(&mut keep_open)
         .resizable(true)
@@ -335,7 +335,7 @@ pub fn draw_renderer3d_controls_contents(
         paint_focus_ring(ui, &reset_btn, studio.theme);
         if reset_btn
             .on_hover_text(
-                "Reset all M7 3D renderer controls to factory defaults (reset_defaults: true)",
+                "Reset all 3D renderer controls to factory defaults (reset_defaults: true)",
             )
             .clicked()
         {
@@ -358,7 +358,7 @@ pub fn draw_renderer3d_controls_contents(
         ui.label("Route:");
         for (mode, label) in [
             (Renderer3dResolution::PixelArt, "Pixel Art (320×180)"),
-            (Renderer3dResolution::Native, "Native (M7)"),
+            (Renderer3dResolution::Native, "Native"),
         ] {
             let btn = ui.selectable_label(cur.resolution == mode, label);
             paint_focus_ring(ui, &btn, studio.theme);
@@ -547,8 +547,8 @@ pub fn draw_renderer3d_controls_contents(
 
     ui.separator();
 
-    // Section 3: Diurnal Lighting & Directional Shadows (M4)
-    ui.label(semibold("Lighting & Directional Shadows (M4)", 13.0).color(p.text_primary));
+    // Section 3: Diurnal Lighting & Directional Shadows
+    ui.label(semibold("Lighting & Directional Shadows", 13.0).color(p.text_primary));
     slider_f64(
         ui,
         studio,
@@ -567,7 +567,7 @@ pub fn draw_renderer3d_controls_contents(
     let cur = studio.renderer_3d();
     let mut local_lights = cur.local_lights;
     if ui
-        .checkbox(&mut local_lights, "Local point / spot lights (M5)")
+        .checkbox(&mut local_lights, "Local point / spot lights")
         .changed()
     {
         apply_renderer3d_patch(
@@ -673,8 +673,8 @@ pub fn draw_renderer3d_controls_contents(
 
     ui.separator();
 
-    // Section 4: Procedural Sky Dome & Analytical Height Fog (M6)
-    ui.label(semibold("Sky Dome & Height Fog (M6)", 13.0).color(p.text_primary));
+    // Section 4: Procedural Sky Dome & Analytical Height Fog
+    ui.label(semibold("Sky Dome & Height Fog", 13.0).color(p.text_primary));
     let mut sky_dome = studio.renderer_3d().sky_dome;
     if ui
         .checkbox(&mut sky_dome, "Procedural Rayleigh/Mie sky dome")
@@ -823,8 +823,8 @@ pub fn draw_renderer3d_controls_contents(
 
     ui.separator();
 
-    // Section 5: Output-Aperture Post-FX (M7 Bloom, 3D-LUT Grade, Vignette)
-    ui.label(semibold("Output Post-FX (M7 Bloom, Grade & Vignette)", 13.0).color(p.text_primary));
+    // Section 5: Output-Aperture Post-FX (Bloom, 3D-LUT Grade, Vignette)
+    ui.label(semibold("Output Post-FX (Bloom, Grade & Vignette)", 13.0).color(p.text_primary));
     let mut bloom = studio.renderer_3d().bloom;
     if ui.checkbox(&mut bloom, "Dual-filter HDR bloom").changed() {
         apply_renderer3d_patch(
