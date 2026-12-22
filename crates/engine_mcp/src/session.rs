@@ -483,16 +483,21 @@ const FOR_2D_MAPS: &[&str] = &[
     "ui_accessibility",
 ];
 
+/// `refused` as every door replies with it, with the detail of the field it is about.
+pub(crate) fn play_3d_reply(refused: &engine_scene::Play3dRefusal) -> Value {
+    let mut error = refused.wire();
+    if let Some(cause) = &refused.cause {
+        field_invalid(&mut error, cause, refused.path.clone(), cause.got.clone());
+    }
+    error
+}
+
 pub(crate) fn scene_error(e: SceneSdkError) -> Value {
     if let SceneSdkError::Space(refused) = &e {
         return space_refused(refused);
     }
     if let SceneSdkError::Play3d(refused) = &e {
-        let mut error = refused.wire();
-        if let Some(cause) = &refused.cause {
-            field_invalid(&mut error, cause, refused.path.clone(), cause.got.clone());
-        }
-        return error;
+        return play_3d_reply(refused);
     }
     if let SceneSdkError::FieldInvalid(refused) = &e {
         let mut error = failure("scene_field_invalid", refused, "", refused.detail.hint());

@@ -72,7 +72,7 @@ impl Play3dWarning {
 }
 
 /// Why a 3D map does not play, as every door gives it: Problems, Studio Play, `game_frame`,
-/// `debug_session` and export. Agents read [`Self::wire`].
+/// `debug_session` and export. Agents read it through `engine_mcp::embed::play_3d_reply`.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[error("{code} at {path}: {message}{}", self.advice())]
 pub struct Play3dRefusal {
@@ -142,9 +142,24 @@ impl Play3dRefusal {
 
     /// `error`, met while loading entity `id`, as a refusal that names it.
     pub(crate) fn loading(id: SceneEntityId, error: SceneSdkError) -> SceneSdkError {
-        let message = error.to_string();
+        let mut message = error.to_string();
         let mut cause = None;
+        let endpoint = format!("entities[{}].endpoint_m", id.0);
         let (code, place, expected, got, hint) = match error {
+            // Where a motion ends is no field of its own: the move it is made of is.
+            SceneSdkError::FieldInvalid(refused)
+                if refused.component == MOTION && refused.field == endpoint =>
+            {
+                let axis = refused.index.map(|k| format!("[{k}]")).unwrap_or_default();
+                "This motion ends outside the map's range.".clone_into(&mut message);
+                (
+                    "motion_out_of_range",
+                    format!("/components/{MOTION}/delta_m{axis}"),
+                    format!("each axis to end at {}", accepted(&refused)),
+                    refused.got.to_string(),
+                    "Shorten delta_m, or start the entity closer to the middle of the map.",
+                )
+            }
             SceneSdkError::FieldInvalid(mut refused) => {
                 // A motion's own checks already say whose they are.
                 let own = format!("entities[{}].", id.0);
@@ -172,13 +187,17 @@ impl Play3dRefusal {
                 "Remove the field, or open the map in the Patina that wrote it.",
             ),
             // The entity's prefab is one for 2D maps.
-            SceneSdkError::Space(refused) => (
-                refused.code,
-                "/prefab".to_owned(),
-                refused.expected.to_owned(),
-                refused.got.to_string(),
-                refused.hint,
-            ),
+            SceneSdkError::Space(refused) => {
+                "This entity's prefab is made for maps of another space.".clone_into(&mut message);
+                let got = refused.got.as_str().map(str::to_owned);
+                (
+                    refused.code,
+                    "/prefab".to_owned(),
+                    refused.expected.to_owned(),
+                    got.unwrap_or_else(|| refused.got.to_string()),
+                    refused.hint,
+                )
+            }
             // The mesh component refuses a path outside the project itself.
             SceneSdkError::ValidationFailed {
                 component,
@@ -302,7 +321,8 @@ impl Play3dRefusal {
         })
     }
 
-    /// The refusal as an agent reads it. Nothing was changed.
+    /// The refusal as an agent reads it, without the detail of [`Self::cause`], which
+    /// `engine_mcp` adds. Nothing was changed.
     #[must_use]
     pub fn wire(&self) -> Value {
         json!({
@@ -537,7 +557,7 @@ impl Play3dRun {
         desc.validate_resolved_object_in(Space::ThreeD, value)?;
         let moves = matches!(component, "engine.transform" | MOTION);
         let motion = if moves {
-            authored_motion_3d(id, components)?
+            playable_motion(id, components)?
         } else {
             None
         };
@@ -660,6 +680,17 @@ pub fn camera_and_light_problems_3d(
     }
 }
 
+/// The motion entity `id` starts with, or why Play, Problems and an edit made in Play refuse it.
+pub(crate) fn playable_motion(
+    id: SceneEntityId,
+    components: &BTreeMap<String, Value>,
+) -> Result<Option<LinearMotion3d>, SceneSdkError> {
+    if components.contains_key(MOTION) && !components.contains_key("engine.transform") {
+        return Err(Play3dRefusal::missing_transform(id));
+    }
+    authored_motion_3d(id, components).map_err(|error| Play3dRefusal::loading(id, error))
+}
+
 /// The world of the entities of `doc` that Play could start, each other one left out. Reports
 /// the motions that cannot run; what else is wrong is the built-in validator's to report.
 fn playable_part(
@@ -695,15 +726,13 @@ fn playable_part(
                 })
             {
                 record.components.insert(MOTION.to_owned(), motion);
-                if let Err(err) = authored_motion_3d(id, &record.components) {
-                    let code = err
-                        .field_refusal()
-                        .map_or("missing_transform", |r| r.detail.code());
+                if let Err(SceneSdkError::Play3d(refused)) = playable_motion(id, &record.components)
+                {
                     out.push(problem(
                         ProblemSeverity::Error,
                         Some(id),
-                        Some(code),
-                        err.to_string(),
+                        Some(refused.code),
+                        format!("{} {}", refused.message, refused.hint),
                     ));
                 }
                 record.components.remove(MOTION);

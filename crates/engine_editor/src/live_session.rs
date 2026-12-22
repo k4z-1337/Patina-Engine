@@ -1169,7 +1169,7 @@ impl LentFiles for SharedMap<'_, '_> {
         let started = self.studio.play_start_3d.take()?;
         Some(match started {
             Ok(warnings) => Ok(warnings.iter().map(|w| json!(w)).collect()),
-            Err(refused) => Err(refused.wire()),
+            Err(refused) => Err(engine_mcp::embed::play_3d_reply(&refused)),
         })
     }
 

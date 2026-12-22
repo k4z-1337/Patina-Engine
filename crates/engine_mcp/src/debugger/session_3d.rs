@@ -2,7 +2,7 @@
 //! read and drawn on its own. It keeps no journal, because debug pins are for 2D maps.
 use super::{DebugContext, SessionArgs, StepCondition, debug_err, progress, session_id};
 use crate::{
-    embed::{MAX_GAME_FRAME_PNG_BYTES, capture_3d_unavailable, play_3d_refused},
+    embed::{MAX_GAME_FRAME_PNG_BYTES, capture_3d_unavailable, play_3d_refused, play_3d_reply},
     renderer3d::{GameScene3d, PreviewRenderer3d},
     schema,
     session::{ToolResult, decimal},
@@ -456,7 +456,7 @@ impl Session3d {
                 .ok_or_else(|| capture_3d_unavailable("no renderer"))?;
             renderer
                 .capture_game_png(scene, CAPTURE_PX, aim)
-                .map_err(|refused| refused.wire())
+                .map_err(|refused| play_3d_reply(&refused))
         }));
         let raw = drawn.unwrap_or_else(|_| {
             // A renderer that stopped is not used again.

@@ -1603,6 +1603,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 "entities": active.sim.entity_summary(),
                 "events": new_events,
                 "dynamics": active.sim.dynamics_summary(),
+                "replay_unavailable": active.replay_unavailable(),
             }))
         }
         "hit" => {
@@ -1675,6 +1676,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 "state_digest": digest,
                 "events": new_events,
                 "dynamics": active.sim.dynamics_summary(),
+                "replay_unavailable": active.replay_unavailable(),
                 "destruction": active.sim.destruction_summary(),
             }))
         }

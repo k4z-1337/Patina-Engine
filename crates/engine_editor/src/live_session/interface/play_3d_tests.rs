@@ -167,6 +167,37 @@ fn a_dark_map_plays_with_a_warning_and_one_without_a_camera_does_not() {
     });
 }
 
+/// A stored value Play refuses has one reply, detail included, at every door.
+#[test]
+fn a_refused_field_reads_the_same_at_every_door() {
+    let mut doc = yard(true);
+    let camera = doc
+        .entities
+        .values_mut()
+        .find_map(|record| record.components.get_mut("engine.camera3d"))
+        .unwrap();
+    camera["msaa_samples"] = json!(3);
+    sharing(&doc, |studio, agent| {
+        let frame = crate::observation::still(studio, &mut |_| panic!("nothing to draw"));
+        let expected = frame.unwrap_err();
+        assert_eq!(expected["detail"]["code"], "not_one_of", "{expected}");
+        assert_eq!(expected["got"], 3, "{expected}");
+        let call = json!({"name":"debug_session","arguments":{"op":"start"}});
+        let debug = agent.rpc(studio, "tools/call", call)["structuredContent"].clone();
+        let replies = [
+            play(agent, studio, true, true, false),
+            play(agent, studio, true, false, false),
+            debug,
+        ];
+        for reply in replies {
+            for (key, value) in expected.as_object().unwrap() {
+                assert_eq!(reply[key], *value, "{key}: {reply}");
+            }
+        }
+        assert!(studio.pie.is_none());
+    });
+}
+
 /// The game canvas and an agent's read say the same about a frame the game refused.
 #[test]
 fn a_frame_the_game_refused_is_readable_until_stop() {

@@ -131,7 +131,7 @@ impl Presented {
             viewport["game_frame_refused"] = json!(
                 s.game_frame_refused_3d
                     .as_ref()
-                    .map(|refused| refused.wire())
+                    .map(|refused| engine_mcp::embed::play_3d_reply(refused))
             );
         }
         let mut mcp = activity.wire();

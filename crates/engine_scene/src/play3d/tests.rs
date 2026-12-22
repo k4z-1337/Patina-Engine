@@ -288,8 +288,9 @@ fn a_broken_component_names_its_entity() {
     mover.components.insert(MOTION.into(), far);
     mover.components.insert("engine.transform".into(), from);
     let refused = refusal(&doc);
-    assert_eq!(refused.code, "scene_field_invalid");
-    assert_eq!(refused.path, at("engine.linear_motion3d/endpoint_m[0]"));
+    assert_eq!(refused.code, "motion_out_of_range");
+    assert_eq!(refused.path, at("engine.linear_motion3d/delta_m[0]"));
+    assert_eq!((refused.got.as_str(), &refused.cause), ("10004.0", &None));
     let mover = doc.entities.get_mut(&MOVER).unwrap();
     mover.prefab = Some("gone".into());
     let refused = refusal(&doc);
@@ -307,6 +308,9 @@ fn a_broken_component_names_its_entity() {
         ("prefab_space_mismatch", Some(MOVER))
     );
     assert_eq!(refused.path, format!("scene/entities/{}/prefab", MOVER.0));
+    assert_eq!(refused.got, "2d");
+    let shown = refused.to_string();
+    assert_eq!(shown.matches(refused.hint).count(), 1, "{shown}");
 }
 
 /// Frames that come once a tick, each a little early or late, show one tick each.
@@ -454,9 +458,12 @@ fn an_edit_in_play_keeps_a_motion_on_its_path() {
         "delta_m",
         json!([15000.0, 0.0, 0.0]),
     );
-    assert!(
-        matches!(far, Err(SceneSdkError::FieldInvalid(_))),
-        "{far:?}"
+    let Err(SceneSdkError::Play3d(refused)) = far else {
+        panic!("{far:?}")
+    };
+    assert_eq!(
+        (refused.code, refused.entity),
+        ("motion_out_of_range", Some(MOVER))
     );
     components.get_mut("engine.mesh3d").unwrap()["source"] = json!("glb");
     components.get_mut("engine.mesh3d").unwrap()["glb"] = json!("models/other.glb");
@@ -575,9 +582,9 @@ fn problems_name_every_motion_play_refuses() {
         &[("engine.transform", at(0.1, 0., 0.)), motion(9999.9)],
     );
     let motions = [
-        (Some(1), Some("out_of_range")),
+        (Some(1), Some("motion_out_of_range")),
         (Some(2), Some("missing_transform")),
-        (Some(3), Some("out_of_range")),
+        (Some(3), Some("motion_out_of_range")),
     ];
     let camera = (None, Some(NO_ACTIVE_CAMERA_3D));
     let light = (None, Some(NO_ACTIVE_LIGHT_3D));

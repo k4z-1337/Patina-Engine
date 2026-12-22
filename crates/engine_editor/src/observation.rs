@@ -94,7 +94,7 @@ impl From<String> for FrameError {
 impl FrameError {
     fn wire(self) -> Value {
         match self {
-            Self::Game(refused) => refused.wire(),
+            Self::Game(refused) => engine_mcp::embed::play_3d_reply(&refused),
             Self::Host(reason) => failed(reason),
         }
     }

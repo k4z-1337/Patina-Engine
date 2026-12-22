@@ -157,6 +157,12 @@ pub fn game_frame_unavailable(got: &str) -> Value {
     })
 }
 
+/// The reply that carries `refused`, the same at every door.
+#[must_use]
+pub fn play_3d_reply(refused: &engine_scene::Play3dRefusal) -> Value {
+    crate::session::play_3d_reply(refused)
+}
+
 /// Why a 3D map does not play, the same at every door that would play it: Studio Play,
 /// `game_frame` and `debug_session`.
 #[must_use]

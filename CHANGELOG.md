@@ -31,7 +31,7 @@ All notable changes to the engine repository are documented in this file.
   further until you scrub or start a new one. A
   `step_until` condition is checked before the first tick, so a wrong one no
   longer runs any. If the replay journal cannot be written, the tick stands,
-  recording ends and the reply says so (`replay_unavailable` from `step_until`).
+  recording ends and the reply says so (`replay_unavailable`).
 - 3D renderer controls exposed in Patina Studio and over MCP on the shared
   undoable viewport command bus:
   - Studio adds the **3D Renderer** controls window (**View → 3D Renderer…**,

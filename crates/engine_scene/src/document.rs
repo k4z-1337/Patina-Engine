@@ -878,15 +878,7 @@ impl SceneDocument {
                             })?;
                             desc.attach(world, ecs_entity, comp_json).map_err(named)?;
                         }
-                        if resolved.contains_key(crate::clock3d::MOTION)
-                            && !resolved.contains_key("engine.transform")
-                        {
-                            return Err(crate::Play3dRefusal::missing_transform(scene_id));
-                        }
-                        if let Some(motion) =
-                            crate::clock3d::authored_motion_3d(scene_id, &resolved)
-                                .map_err(named)?
-                        {
+                        if let Some(motion) = crate::play3d::playable_motion(scene_id, &resolved)? {
                             let _ = world.insert_one(ecs_entity, motion);
                         }
                     }

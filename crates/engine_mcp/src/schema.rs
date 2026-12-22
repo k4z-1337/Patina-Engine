@@ -312,7 +312,7 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     (
         "viewport",
         "warnings",
-        "On a 3D map, when viewport.studio playing is previewed or committed: what the map lacks but plays without, each with code, path, message and hint. no_active_light means the scene is drawn without direct light. An empty array means nothing is missing. What Play cannot do without is refused with its own code instead, the same from viewport, game_frame and debug_session: no_active_camera, a .glb code naming entity and asset, a limit, or a component that cannot start, with entity and a path scene/entities/<id>/components/<component>/<field>: scene_field_invalid (with component, field, axis and detail as transaction_apply gives them), missing_transform (engine.linear_motion3d without engine.transform), scene_component_invalid, unknown_component, unknown_field, unknown_prefab or prefab_space_mismatch.",
+        "On a 3D map, when viewport.studio playing is previewed or committed: what the map lacks but plays without, each with code, path, message and hint. no_active_light means the scene is drawn without direct light. An empty array means nothing is missing. What Play cannot do without is refused with its own code instead, the same from viewport, game_frame and debug_session: no_active_camera, a .glb code naming entity and asset, a limit, or a component that cannot start, with entity and a path under scene/entities/<id>. At components/<component>/<field> these are scene_field_invalid (with component, field, axis and detail as transaction_apply gives them; no field when detail space_unsupported refuses the whole component), motion_out_of_range (at delta_m), scene_component_invalid and unknown_field; at components/<component>, missing_transform (engine.linear_motion3d without engine.transform) and unknown_component; at prefab, unknown_prefab and prefab_space_mismatch.",
     ),
     (
         "viewport",
@@ -422,7 +422,7 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     (
         "debug_session",
         "replay_unavailable",
-        "From step_until on a 2D map: null while the session's ticks are kept in its replay journal, else why they no longer are (the session was scrubbed before it stepped, or the journal could not be written). A pin then holds a screenshot only. step and hit give a journal_stopped event at the tick the journal could not be written.",
+        "From step, step_until and hit on a 2D map: null while the session's ticks are kept in its replay journal, else why they no longer are (the session was scrubbed before it stepped, or the journal could not be written). A pin then holds a screenshot only.",
     ),
     (
         "debug_session",
