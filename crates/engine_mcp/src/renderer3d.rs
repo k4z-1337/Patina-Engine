@@ -56,7 +56,9 @@ use engine_render::{
     extract_view_zoom, grade_lut_from_fn, meadow_day_rgb, read_texture_rgba8,
 };
 use engine_scene::project_path::confined_join;
-use engine_scene::viewport::gizmo3d::{document_space, transform_target_3d};
+use engine_scene::viewport::gizmo3d::{
+    GROUND_3D_HALF_M, document_space, reference_ground_m, resolved_objects_3d,
+};
 use engine_scene::viewport::{
     CAMERA_3D_DEFAULT_FOV_Y_RAD, CAMERA_3D_FOCUS_LIMIT_M, CAMERA_3D_MAX_DISTANCE_M,
     CAMERA_3D_MIN_DISTANCE_M, CAMERA_3D_PITCH_LIMIT_RAD, Camera3dFrameTarget, Camera3dPatch,
@@ -1200,14 +1202,13 @@ impl PreviewRenderer3d {
         local_lights_active: bool,
     ) -> (bool, bool) {
         let space = document_space(doc);
-        // On 2D maps, centered proxy boxes at `y = 0` extend down to `-0.5 * scale.y` (default
-        // `-0.5`), so place the reference ground plane at `y = -0.51` to avoid bisecting `y = 0`
-        // objects near the origin. On 3D maps, objects stand on `y = 0`, so keep `y = -0.01`.
-        let ground_y = if space == engine_scene::document::Space::TwoD {
-            -0.51
-        } else {
-            -0.01
-        };
+        // What an object's prefab holds counts too: a placed object stores only its changes.
+        let objects = resolved_objects_3d(doc, registry, prefabs);
+        // Studio draws its grid at `ground_m`. The ground lies just under it, so a flat face that
+        // stands on it does not flicker.
+        let ground_m = reference_ground_m(space, &objects);
+        let ground_y = bounded_f32(ground_m - 0.01, -101_000.0, 0.0, -0.01);
+        let ground_side = bounded_f32(GROUND_3D_HALF_M * 2.0, 1.0, 1_000.0, 40.0);
 
         // Shadow-receiving ground plane so directional shadows, local lights, and height fog
         // have an immediate, tangible reference surface in Studio's 3D Viewport Stage.
@@ -1219,7 +1220,7 @@ impl PreviewRenderer3d {
             Transform {
                 position: Vec3::new(0.0, ground_y, 0.0),
                 rotation: Quat::IDENTITY,
-                scale: Vec3::new(40.0, 1.0, 40.0),
+                scale: Vec3::new(ground_side, 1.0, ground_side),
             },
             ground,
         ));
@@ -1235,7 +1236,7 @@ impl PreviewRenderer3d {
                 self.cached_material([245, 210, 145, 255], 20, 35, shading_override, true);
             world.spawn((
                 Transform {
-                    position: Vec3::new(0.0, 0.14, 0.0),
+                    position: Vec3::new(0.0, ground_y + 0.15, 0.0),
                     rotation: Quat::IDENTITY,
                     scale: Vec3::splat(0.28),
                 },
@@ -1247,14 +1248,8 @@ impl PreviewRenderer3d {
         let mut saw_local_light = authored_3d;
         let ppm = PixelsPerMeter::DEFAULT;
 
-        for (&id, rec) in &doc.entities {
-            // What the entity's prefab holds counts too: a placed entity stores only its changes.
-            let Ok(components) = rec.resolve_components_in(space, registry, prefabs) else {
-                continue;
-            };
-            let Some(t) = transform_target_3d(&components, registry, space, id) else {
-                continue;
-            };
+        for (components, t) in &objects {
+            let id = t.entity;
             // Centered directly on `t.position_m` in both 2D and 3D documents so shaded proxy boxes
             // and authored meshes match Studio's wireframe outlines, gizmo pivots, and ray picking 1:1.
             let pos = Vec3::new(

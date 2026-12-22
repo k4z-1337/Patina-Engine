@@ -1328,7 +1328,7 @@ fn studio_m7_gpu_projection_alignment_light_linearity_glb_eviction_and_status_li
 
     // 2. Minor 3 (#5528) & Minor 6 (#5543): 2D map entity at `y = 0` near the origin (`xy = [-3, 0]`,
     //    right over the `40x40` reference ground plane!) centers vertically on `world_to_screen`
-    //    without its lower half being hidden by the ground plane (`ground_y = -0.51` on 2D maps)!
+    //    without its lower half being hidden by the ground plane (which lies under the object)!
     let mut doc_2d = SceneDocument::new_template("Alignment2d", 32);
     let ent_2d = SceneEntityId(5);
     let mut comps_2d = std::collections::BTreeMap::new();
@@ -1399,6 +1399,39 @@ fn studio_m7_gpu_projection_alignment_light_linearity_glb_eviction_and_status_li
         "2D entity at y=0 near origin vertical centroid {cy_2d:.2} must align with outline center {:.2} without ground occlusion",
         exp_2d.y
     );
+
+    // A taller or turned object in the same place shows down to its lowest point.
+    for (scale_y, deg, reach) in [(4.0, 0.0, 2.0), (1.0, 45.0, 0.5_f64.sqrt())] {
+        let own = &mut studio.doc.entities.get_mut(&ent_2d).unwrap().components;
+        own.insert(
+            "engine.transform".into(),
+            json!({"xy": [-3.0, 0.0], "z": 0.0, "rotation_deg": deg, "scale_xy": [1.0, scale_y]}),
+        );
+        let _ = r3d.render_studio_3d(None, &studio, [600, 340], None);
+        let rgba = r3d.readback_rgba8().unwrap();
+        let teal = |px: &[u8; 4]| {
+            let [r, g, b] = [px[0], px[1], px[2]].map(i32::from);
+            g - r > 35 && b - r > 25
+        };
+        let (rows, _) = rgba.as_chunks::<{ 600 * 4 }>();
+        let last = rows
+            .iter()
+            .rposition(|row| row.as_chunks::<4>().0.iter().any(teal))
+            .expect("the object is drawn");
+        let low = f64::from(u32::try_from(last).unwrap()) + 1.0;
+        // Its front face is nearest, so that face's lowest point is the lowest on screen.
+        let want = studio
+            .rig_3d()
+            .view3d_bounds(0.0, 0.0, 600.0, 340.0)
+            .world_to_screen(DVec3::new(-3.0, -reach, 0.5))
+            .unwrap()
+            .unwrap();
+        assert!(
+            (low - want.y).abs() <= 3.0,
+            "scale {scale_y}, {deg} degrees: drawn down to {low}, not {}",
+            want.y
+        );
+    }
 
     // 3. Should-fix 4: `local_light_intensity` scales linearly (`2.0 -> ~2x`, `0.5 -> ~0.5x`), NOT quadratically!
     studio.doc.entities.clear();

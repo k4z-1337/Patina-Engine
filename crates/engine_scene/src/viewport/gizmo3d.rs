@@ -785,6 +785,66 @@ pub fn document_space(doc: &SceneDocument) -> Space {
     doc.space().unwrap_or(Space::TwoD)
 }
 
+/// An object's resolved components and its place in 3D.
+pub type ResolvedObject3d = (BTreeMap<String, Value>, TransformTarget3d);
+
+/// Every object of `doc` that has a place in 3D, in ID order, for a frame that goes through them
+/// more than once.
+#[must_use]
+pub fn resolved_objects_3d(
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> Vec<ResolvedObject3d> {
+    let space = document_space(doc);
+    doc.entities
+        .iter()
+        .filter_map(|(&id, rec)| {
+            let components = rec.resolve_components_in(space, registry, prefabs).ok()?;
+            let target = transform_target_3d(&components, registry, space, id)?;
+            Some((components, target))
+        })
+        .collect()
+}
+
+/// Half the side of the square of ground the 3D view draws around the origin, in metres.
+pub const GROUND_3D_HALF_M: f64 = 20.0;
+
+/// Height of the ground the 3D view draws, and of the grid on it: `y` 0 in a 3D map. A 2D map
+/// centres its objects at any height, so there the ground drops below each object over it and
+/// cuts none. One further below it than [`GROUND_3D_HALF_M`] belongs to another part of the map
+/// and leaves it where it is.
+#[must_use]
+pub fn reference_ground_m(space: Space, objects: &[ResolvedObject3d]) -> f64 {
+    let mut ground_m: f64 = 0.0;
+    if space == Space::ThreeD {
+        return ground_m;
+    }
+    // The lowest and highest point of each object over the ground.
+    let mut spans: Vec<[f64; 2]> = Vec::new();
+    for (_, t) in objects {
+        let Ok(basis) = rigid_basis(t.rotation_xyzw) else {
+            continue;
+        };
+        // The box each object is drawn as.
+        let half = t.scale.abs().clamp(DVec3::splat(0.15), DVec3::splat(500.0)) * 0.5;
+        let reach = basis.abs() * half;
+        let near = t.position_m.abs() - reach;
+        if near.x < GROUND_3D_HALF_M && near.z < GROUND_3D_HALF_M {
+            spans.push([t.position_m.y - reach.y, t.position_m.y + reach.y]);
+        }
+    }
+    // From the highest top down: lowering the ground for one object can bring the next in reach.
+    spans.sort_by(|a, b| b[1].total_cmp(&a[1]));
+    for [low, high] in spans {
+        if high < ground_m - GROUND_3D_HALF_M {
+            break;
+        }
+        ground_m = ground_m.min(low);
+    }
+    ground_m
+}
+
 /// Computes the deterministic [`super::Camera3dFrameTarget`] framed around `selected` entities
 /// (or all 3D-resolvable entities in `doc`, or [`super::Camera3dFrameTarget::DefaultPose`] when
 /// empty), shared by Studio's `Home` / `ResetCameraView` and MCP `viewport.set_camera_3d`

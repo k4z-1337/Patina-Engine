@@ -20,8 +20,9 @@ use engine_scene::document::Space;
 use engine_scene::viewport::geometry3d::{DisplayedView3d, EditorPose3d, PickBox3d, View3d};
 use engine_scene::viewport::gizmo3d::{
     GizmoAxis3d, GizmoDrag3d, GizmoHandle3d, GizmoMode3d, GizmoPlane3d, GizmoReadout3d,
-    GizmoSnap3d, GizmoVisual3d, TransformTarget3d, document_space, project_gizmo3d_filtered,
-    resolve_entity_transform_3d, transform_target_3d, writable_handles_for_targets,
+    GizmoSnap3d, GizmoVisual3d, ResolvedObject3d, TransformTarget3d, document_space,
+    project_gizmo3d_filtered, reference_ground_m, resolve_entity_transform_3d, resolved_objects_3d,
+    writable_handles_for_targets,
 };
 use engine_scene::viewport::studio::GizmoSpace;
 use engine_scene::viewport::{Camera3dPatch, ViewportOp};
@@ -682,13 +683,29 @@ pub fn draw_viewport_stage_3d(
     let show_wireframe =
         studio.renderer_3d().wireframe_overlay || ui_state.renderer3d_tex_id.is_none();
 
+    let objects = resolved_objects_3d(&studio.doc, &studio.registry, &studio.prefabs);
+    let ground_m = reference_ground_m(document_space(&studio.doc), &objects);
+
     // 3. Ground XZ 1 m grid + world X / Z axes
     if studio.camera().show_grid && show_wireframe {
-        draw_ground_grid_3d(&painter, &displayed, p.border_subtle, p.border_default);
+        draw_ground_grid_3d(
+            &painter,
+            &displayed,
+            ground_m,
+            p.border_subtle,
+            p.border_default,
+        );
     }
 
     // 4. Scene entity 3D oriented boxes + selection highlights
-    draw_scene_entities_3d(&painter, &displayed, studio, show_wireframe);
+    draw_scene_entities_3d(
+        &painter,
+        &displayed,
+        studio,
+        &objects,
+        ground_m,
+        show_wireframe,
+    );
 
     // 5. Active 3D gizmo overlay (Translate / Rotate / Scale)
     if let Some(visual) = current_gizmo_visual_3d(studio, rect) {
@@ -733,6 +750,7 @@ pub(crate) fn draw_segment_3d(
 fn draw_ground_grid_3d(
     painter: &egui::Painter,
     displayed: &DisplayedView3d,
+    ground_m: f64,
     minor_col: Color32,
     major_col: Color32,
 ) {
@@ -760,15 +778,15 @@ fn draw_ground_grid_3d(
             draw_segment_3d(
                 painter,
                 displayed,
-                DVec3::new(x0, 0.0, c),
-                DVec3::new(x1, 0.0, c),
+                DVec3::new(x0, ground_m, c),
+                DVec3::new(x1, ground_m, c),
                 stroke_x,
             );
             draw_segment_3d(
                 painter,
                 displayed,
-                DVec3::new(c, 0.0, x0),
-                DVec3::new(c, 0.0, x1),
+                DVec3::new(c, ground_m, x0),
+                DVec3::new(c, ground_m, x1),
                 stroke_z,
             );
         }
@@ -779,6 +797,8 @@ fn draw_scene_entities_3d(
     painter: &egui::Painter,
     displayed: &DisplayedView3d,
     studio: &StudioState,
+    objects: &[ResolvedObject3d],
+    ground_m: f64,
     show_unselected_wireframe: bool,
 ) {
     let p = palette_for(studio.theme);
@@ -807,15 +827,8 @@ fn draw_scene_entities_3d(
         (3, 7),
     ];
 
-    let space = document_space(&studio.doc);
-    for (&id, rec) in &studio.doc.entities {
-        let Ok(components) = rec.resolve_components_in(space, &studio.registry, &studio.prefabs)
-        else {
-            continue;
-        };
-        let Some(t) = transform_target_3d(&components, &studio.registry, space, id) else {
-            continue;
-        };
+    for (components, t) in objects {
+        let id = t.entity;
         let is_primary = studio.selected_entity == Some(id);
         let is_secondary = studio.secondary_selection.contains(&id);
         // A camera and a light draw as the same box as anything else, so each is named, also when
@@ -844,13 +857,13 @@ fn draw_scene_entities_3d(
             Stroke::new(1.25, p.border_control)
         };
 
-        // Drop line to XZ ground plane (y = 0) so elevation is immediately legible
-        if outlined && t.position_m.y.abs() > 1e-3 {
+        // Drop line to the ground, so the height is legible at once.
+        if outlined && (t.position_m.y - ground_m).abs() > 1e-3 {
             draw_segment_3d(
                 painter,
                 displayed,
                 t.position_m,
-                DVec3::new(t.position_m.x, 0.0, t.position_m.z),
+                DVec3::new(t.position_m.x, ground_m, t.position_m.z),
                 Stroke::new(1.0, p.border_default),
             );
         }
@@ -881,7 +894,12 @@ fn draw_scene_entities_3d(
                     .get("engine.name")
                     .and_then(|name| name["value"].as_str())
                     .filter(|name| !name.is_empty());
-                let label = name.or(rec.prefab.as_deref()).map_or_else(
+                let prefab = studio
+                    .doc
+                    .entities
+                    .get(&id)
+                    .and_then(|rec| rec.prefab.as_deref());
+                let label = name.or(prefab).map_or_else(
                     || format!("Entity #{}", id.0),
                     |name| format!("{name} · #{}", id.0),
                 );

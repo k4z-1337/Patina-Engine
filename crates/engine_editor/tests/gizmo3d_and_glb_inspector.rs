@@ -724,3 +724,63 @@ fn studio_files_and_glb_inspector_tab_render_valid_and_refused_glb_models() {
         "unsupported_gltf_feature"
     );
 }
+
+#[test]
+fn the_grid_of_a_2d_map_lies_on_its_ground() {
+    use glam::DVec3;
+
+    let mut studio = StudioState::new_with_sample();
+    studio.doc.entities.clear();
+    let id = SceneEntityId(5);
+    studio.doc.entities.insert(
+        id,
+        engine_scene::EntityRecord {
+            id,
+            extra: Default::default(),
+            prefab: None,
+            components: [(
+                "engine.transform".to_owned(),
+                json!({"xy": [0.0, 0.0], "z": 0.0, "rotation_deg": 0.0, "scale_xy": [1.0, 4.0]}),
+            )]
+            .into(),
+        },
+    );
+    studio.select_entity(None, false);
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+    let ctx = egui::Context::default();
+    engine_editor::theme::install_studio_fonts(&ctx);
+    let mut ui_state = StudioUiInteraction::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(rect),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        let ui_ctx = ui.ctx().clone();
+        engine_editor::gizmo3d_ui::draw_viewport_stage_3d(
+            ui,
+            &ui_ctx,
+            rect,
+            &response,
+            &mut studio,
+            &mut ui_state,
+        );
+    });
+    out.textures_delta.clear();
+    let view = engine_editor::gizmo3d_ui::rig_view3d(studio.rig_3d(), rect);
+    // Whether the grid's line along X between 1 m and 2 m is drawn at height `y`.
+    let has_line = |y: f64| {
+        let [a, b] = [1.0, 2.0].map(|x| {
+            view.world_to_screen(DVec3::new(x, y, 0.0))
+                .unwrap()
+                .unwrap()
+        });
+        let near = |p: Pos2, q: DVec2| (DVec2::new(p.x.into(), p.y.into()) - q).length() < 0.1;
+        out.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::LineSegment { points, .. }
+                if near(points[0], a) && near(points[1], b))
+        })
+    };
+    assert!(has_line(-2.0), "the grid is under the 4 m tall object");
+    assert!(!has_line(0.0));
+}

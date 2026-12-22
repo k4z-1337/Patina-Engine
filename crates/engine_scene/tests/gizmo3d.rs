@@ -885,3 +885,47 @@ fn gizmo3d_scale_preserves_exact_1x_value_and_respects_bound_field_limits() {
     )
     .unwrap();
 }
+
+#[test]
+fn the_ground_of_a_2d_map_is_under_the_objects_over_it() {
+    use engine_scene::viewport::gizmo3d::{reference_ground_m, resolved_objects_3d};
+
+    let registry = ComponentRegistry::with_engine_defaults();
+    let prefabs = PrefabRegistry::new();
+    let mut doc = SceneDocument::new_template("Flat", 32);
+    let mut ground_with = |id: u64, transform: serde_json::Value| {
+        let id = SceneEntityId(id);
+        doc.entities.insert(
+            id,
+            engine_scene::EntityRecord {
+                id,
+                prefab: None,
+                components: [("engine.transform".to_owned(), transform)].into(),
+                extra: Default::default(),
+            },
+        );
+        reference_ground_m(Space::TwoD, &resolved_objects_3d(&doc, &registry, &prefabs))
+    };
+    let at = |x: f64, y: f64, scale_y: f64, deg: f64| json!({"xy": [x, y], "z": 0.0, "rotation_deg": deg, "scale_xy": [1.0, scale_y]});
+    // Raised objects, objects beside the ground and objects far below it leave it at 0.
+    assert_eq!(ground_with(1, at(0.0, 3.0, 1.0, 0.0)), 0.0);
+    assert_eq!(ground_with(2, at(-256.0, -8.0, 1.0, 0.0)), 0.0);
+    assert_eq!(ground_with(3, at(5.0, -180.0, 1.0, 0.0)), 0.0);
+    // It drops under a centred, a turned, a tall and a low one.
+    assert_eq!(ground_with(4, at(-3.0, 0.0, 1.0, 0.0)), -0.5);
+    let turned = ground_with(4, at(-3.0, 0.0, 1.0, 45.0));
+    assert!((turned + 0.5_f64.sqrt()).abs() < 1e-9, "{turned}");
+    assert_eq!(ground_with(4, at(-3.0, 0.0, 4.0, 0.0)), -2.0);
+    assert_eq!(ground_with(5, at(20.4, -7.0, 1.0, 0.0)), -7.5);
+    // The lowered ground reaches this one, whatever the order of their numbers.
+    assert_eq!(ground_with(0, at(0.0, -24.0, 1.0, 0.0)), -24.5);
+    // One that starts far below but reaches up through the ground is not cut either.
+    assert_eq!(ground_with(3, at(5.0, -180.0, 400.0, 0.0)), -380.0);
+
+    // The ground of a 3D map stays at 0, wherever its objects are.
+    let mut deep = SceneDocument::new_3d("Yard");
+    deep.entities = doc.entities.clone();
+    let objects = resolved_objects_3d(&deep, &registry, &prefabs);
+    assert!(!objects.is_empty());
+    assert_eq!(reference_ground_m(Space::ThreeD, &objects), 0.0);
+}
