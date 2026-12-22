@@ -576,21 +576,32 @@ impl StudioState {
             }),
             gesture,
         };
+        let three_d = document_space(&self.doc) == engine_scene::document::Space::ThreeD;
         // Preflight the complete batch, including the next inverse. A rejected
         // Play request must not consume a revision or change the live session.
-        let proposed = self.view.history.execute_hosted_with_camera(
-            ViewRequest {
-                dry_run: true,
-                ..request
-            },
-            &self.registry,
-            &self.prefabs,
-            current,
-            allow_execution,
-            camera_ctx,
-        )?;
+        let proposed = self
+            .view
+            .history
+            .execute_hosted_with_camera(
+                ViewRequest {
+                    dry_run: true,
+                    ..request
+                },
+                &self.registry,
+                &self.prefabs,
+                current,
+                allow_execution,
+                camera_ctx,
+            )
+            .map_err(|refused| {
+                if three_d {
+                    contradiction_in_3d(refused)
+                } else {
+                    refused
+                }
+            })?;
         let next = proposed.studio_controls.unwrap_or(current);
-        if document_space(&self.doc) == engine_scene::document::Space::ThreeD {
+        if three_d {
             if matches!(
                 next.tool,
                 engine_scene::viewport::studio::Tool::Brush
@@ -603,13 +614,7 @@ impl StudioState {
                     engine_scene::viewport::studio::Tool::Fill => "fill",
                     _ => "2d_tool",
                 };
-                return Err(ViewError {
-                    code: "space_unsupported",
-                    path: "ops[0].controls.tool",
-                    expected: "select, move, rotate or scale in a 3D scene".into(),
-                    got: got.into(),
-                    hint: "2D tile tools are unavailable in a 3D scene.",
-                });
+                return Err(tile_tool_in_3d(got.into()));
             }
             use engine_scene::viewport::studio::{Context, Drawer};
             for (path, chosen, got, expected) in [
@@ -641,13 +646,7 @@ impl StudioState {
                 engine_scene::document::Space::ThreeD,
             )?;
             if !next.view_3d {
-                return Err(ViewError {
-                    code: "space_unsupported",
-                    path: "ops[0].controls.view_3d",
-                    expected: "true for a 3D scene".into(),
-                    got: "false".into(),
-                    hint: "3D scenes always edit in the 3D viewport.",
-                });
+                return Err(flat_view_in_3d());
             }
         }
         // Eyes and locks index this map's tile layers, for every door and stored inverse.
@@ -954,6 +953,39 @@ impl StudioState {
     }
 }
 
+/// A 2D tile tool, `got`, asked for on a 3D map.
+fn tile_tool_in_3d(got: String) -> ViewError {
+    ViewError {
+        code: "space_unsupported",
+        path: "ops[0].controls.tool",
+        expected: "select, move, rotate or scale in a 3D scene".into(),
+        got,
+        hint: "2D tile tools are unavailable in a 3D scene.",
+    }
+}
+
+/// `view_3d` false asked for on a 3D map.
+fn flat_view_in_3d() -> ViewError {
+    ViewError {
+        code: "space_unsupported",
+        path: "ops[0].controls.view_3d",
+        expected: "true for a 3D scene".into(),
+        got: "false".into(),
+        hint: "3D scenes always edit in the 3D viewport.",
+    }
+}
+
+/// The view history refuses a tool and a `view_3d` that contradict each other without knowing
+/// the map's space, and suggests the 2D way out. A 3D map refuses the 2D half of the pair, as it
+/// does when that is sent alone.
+fn contradiction_in_3d(refused: ViewError) -> ViewError {
+    match (refused.code, refused.path) {
+        ("invalid_view_batch", "ops[0].controls.tool") => tile_tool_in_3d(refused.got),
+        ("invalid_view_batch", "ops[0].controls.view_3d") => flat_view_in_3d(),
+        _ => refused,
+    }
+}
+
 fn tab_switch_busy_error() -> ViewError {
     ViewError {
         code: "document_busy",
@@ -1044,7 +1076,14 @@ impl StudioState {
             if self.studio_busy_for_tab_switch() {
                 return Err(tab_switch_busy_error());
             }
-            let mut base_controls = self.controls();
+            // Read before the tab is borrowed: panels show what the target map's space has.
+            let space = self
+                .parked_maps
+                .values()
+                .find(|tab| tab.undo.origin() == origin)
+                .map(|tab| document_space(&tab.doc))
+                .ok_or_else(missing_origin)?;
+            let mut base_controls = self.controls_in(space);
             let (target_rel, current, projection, proposed) = {
                 let (rel_key, tab) = self
                     .parked_maps

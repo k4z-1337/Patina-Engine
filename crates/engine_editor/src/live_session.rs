@@ -1150,8 +1150,9 @@ impl LentFiles for SharedMap<'_, '_> {
 
     fn step_play(&mut self, call: engine_mcp::embed::LivePlayStep<'_>) -> Result<Value, Value> {
         if self.studio.undo.origin() != self.origin {
-            return Err(engine_mcp::embed::studio_play_step_unavailable(
-                "shared map is parked",
+            return Err(self.studio.no_parked_game(self.origin, "play").map_or_else(
+                || engine_mcp::embed::studio_play_step_unavailable("shared map is parked"),
+                |refused| refused.wire(),
             ));
         }
         self.studio.step_live_play(call)
@@ -1279,7 +1280,10 @@ impl Lender for SharedMap<'_, '_> {
         let studio = &mut *self.studio;
         // Play runs on the active tab: a parked shared map is never swapped in for a pin.
         if studio.undo.origin() != self.origin {
-            return Err(studio_play_unavailable("shared map is parked"));
+            return Err(studio.no_parked_game(self.origin, "source").map_or_else(
+                || studio_play_unavailable("shared map is parked"),
+                |refused| refused.wire(),
+            ));
         }
         let request = LivePinRequest {
             target: call

@@ -637,6 +637,14 @@ impl Session {
             }
             _ => return Err(unavailable()),
         }
+        // A lent map's space is judged here as `call_with` judges a standalone one's: before the
+        // point is read, so both doors refuse a pick on a 3D map alike.
+        if args.get("pick").is_some()
+            && let Some(host) = files.as_mut()
+        {
+            let view = host.viewport(None).map_err(refusal)?;
+            view.document.require_2d().map_err(super::scene_error)?;
+        }
         let (parsed, pick) = if play.is_some() {
             (None, None)
         } else if args.get("pick").is_some() {

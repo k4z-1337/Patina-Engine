@@ -2332,3 +2332,52 @@ fn live_studio_play_steps_interacts_journals_and_rolls_back_over_mcp_with_full_g
         runner.close(studio);
     });
 }
+
+/// Previewing a switch to the shared map's parked tab gives the controls the switch gives, when
+/// one of the two maps is 3D and has no tiles to show a panel for.
+#[test]
+fn a_tab_switch_between_spaces_previews_the_controls_it_gives() {
+    use crate::state::{BottomTab, SimpleTab, UiMode};
+    const SKY: &str = "scenes/sky.scene.json";
+    for (shared, shown, context, drawer) in [
+        (SKY, MAIN, "inspector", "problems"),
+        (MAIN, SKY, "tiles", "tile_palette"),
+    ] {
+        hosted(false, |studio, sessions| {
+            let root = studio.files.project_root.clone().unwrap();
+            let map = engine_scene::SceneDocument::new_3d("Sky");
+            std::fs::write(root.join(SKY), map.to_json_pretty().unwrap()).unwrap();
+            studio.files.register_map_entry(SKY);
+            // Sharing keeps to the map it began with.
+            studio.stop_sharing();
+            studio.open_project_file(shared);
+            assert_eq!(studio.current_map_path(), shared);
+            studio
+                .start_sharing(Some(sessions), std::sync::Arc::new(|| {}))
+                .unwrap();
+            studio.open_project_file(shown);
+            assert_eq!(studio.current_map_path(), shown);
+            studio.simple_tab = SimpleTab::Tiles;
+            studio.ui_mode = UiMode::Advanced;
+            studio.bottom_tab = BottomTab::TilePalette;
+
+            let mut writer = Client::connect(studio, sessions, "artist", true);
+            let parked = writer.read(studio);
+            assert_eq!(parked["studio_controls"], Value::Null, "{parked}");
+            let focus =
+                |dry_run: bool| request(&parked, controls(json!({"active_tab": true})), dry_run);
+            let preview = writer.viewport(studio, focus(true), true);
+            assert_eq!(studio.current_map_path(), shown);
+            assert_eq!(preview["studio_controls"]["context"], context, "{shared}");
+            assert_eq!(preview["studio_controls"]["drawer"], drawer, "{shared}");
+            let done = writer.viewport(studio, focus(false), true);
+            assert_eq!(studio.current_map_path(), shared);
+            // Every control, so one added later cannot differ either.
+            assert_eq!(
+                preview["studio_controls"], done["studio_controls"],
+                "{shared}"
+            );
+            writer.close(studio);
+        });
+    }
+}

@@ -102,7 +102,11 @@ impl StudioState {
     /// The side panel's tab. A 3D map has no tiles, so its Tiles tab reads as the Inspector,
     /// and a 2D map opened after it has its own tab back.
     pub(crate) fn shown_context(&self) -> SimpleTab {
-        if self.simple_tab == SimpleTab::Tiles && document_space(&self.doc) == Space::ThreeD {
+        self.context_in(document_space(&self.doc))
+    }
+
+    fn context_in(&self, space: Space) -> SimpleTab {
+        if self.simple_tab == SimpleTab::Tiles && space == Space::ThreeD {
             SimpleTab::Inspector
         } else {
             self.simple_tab
@@ -111,7 +115,11 @@ impl StudioState {
 
     /// The bottom panel's tab, with Problems in place of a 3D map's tile palette.
     pub(crate) fn shown_drawer(&self) -> BottomTab {
-        if self.bottom_tab == BottomTab::TilePalette && document_space(&self.doc) == Space::ThreeD {
+        self.drawer_in(document_space(&self.doc))
+    }
+
+    fn drawer_in(&self, space: Space) -> BottomTab {
+        if self.bottom_tab == BottomTab::TilePalette && space == Space::ThreeD {
             BottomTab::Problems
         } else {
             self.bottom_tab
@@ -119,6 +127,12 @@ impl StudioState {
     }
 
     pub(crate) fn controls(&self) -> StudioControls {
+        self.controls_in(document_space(&self.doc))
+    }
+
+    /// The controls as they read over a map of `space`. A preview of switching tabs needs them
+    /// before that map is the active one.
+    pub(super) fn controls_in(&self, space: Space) -> StudioControls {
         let w = &self.workspace;
         let camera = self.camera();
         StudioControls {
@@ -126,9 +140,9 @@ impl StudioState {
             tool: self.active_tool.into(),
             gizmo_space: self.gizmo_space,
             view_3d: self.view.view_3d,
-            context: self.shown_context().into(),
+            context: self.context_in(space).into(),
             drawer: if self.ui_mode == UiMode::Advanced {
-                self.shown_drawer().into()
+                self.drawer_in(space).into()
             } else {
                 Drawer::Closed
             },

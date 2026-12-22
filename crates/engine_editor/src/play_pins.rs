@@ -1015,6 +1015,19 @@ impl StudioState {
         self.no_game()
             .map_or_else(not_playing, |refused| no_play_in_3d(&refused, "source"))
     }
+
+    /// Why the map of `origin`, parked behind another tab, cannot be played there either: it is
+    /// 3D, so making it the active tab would not help.
+    pub(crate) fn no_parked_game(&self, origin: u64, path: &'static str) -> Option<PinError> {
+        let tab = self
+            .parked_maps
+            .values()
+            .find(|tab| tab.undo.origin() == origin)?;
+        match tab.doc.require_2d() {
+            Err(engine_scene::SceneSdkError::Space(refused)) => Some(no_play_in_3d(&refused, path)),
+            _ => None,
+        }
+    }
 }
 
 fn not_playing() -> PinError {

@@ -224,26 +224,13 @@ impl StudioState {
         self.pick_displayed(self.camera().projection.to_view(world_pos))
     }
 
+    /// The session refuses a 3D map before it asks: this pick would read metres as pixels.
     pub(crate) fn pick_lent_entity(
         &self,
         origin: u64,
         view_px: Vec2,
     ) -> Result<Option<SceneEntityId>, engine_scene::viewport::ViewError> {
-        // The 2D pick reads metres as pixels and skips 3D prefabs.
-        let flat = |doc: &engine_scene::SceneDocument| match doc.require_2d() {
-            Err(engine_scene::SceneSdkError::Space(refused)) => {
-                Err(engine_scene::viewport::ViewError {
-                    code: refused.code,
-                    path: "pick",
-                    expected: "a 2D map".into(),
-                    got: "a 3D map".into(),
-                    hint: "Read the map's entities with scene_summary and entity_get. pick does not reach a 3D map yet.",
-                })
-            }
-            _ => Ok(()),
-        };
         if self.undo.origin() == origin {
-            flat(&self.doc)?;
             return Ok(self.pick_displayed(view_px));
         }
         let tab = self
@@ -257,7 +244,6 @@ impl StudioState {
                 got: origin.to_string(),
                 hint: "Reconnect to the map Studio is sharing.",
             })?;
-        flat(&tab.doc)?;
         Ok(engine_sprite::project::pick_entity_at(
             &tab.doc,
             &self.registry,

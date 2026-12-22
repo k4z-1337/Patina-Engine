@@ -967,8 +967,16 @@ fn a_shared_3d_map_refuses_what_needs_a_2d_one() {
             assert_eq!(error["code"], "scene_space_unsupported", "{error}");
             assert_eq!(error["hint"], hint, "{error}");
         }
-        let error = agent.viewport(studio, json!({"pick":[16.0,16.0]}), false);
-        assert_eq!(error["code"], "scene_space_unsupported", "{error}");
+        // As a standalone session refuses it, whether or not the point could be a 2D one.
+        let flat = engine_mcp::embed::require_2d(&map).unwrap_err();
+        assert_eq!(flat["path"], "/properties/space", "{flat}");
+        let picks = [json!([16.0, 16.0]), json!([1e38, 0.0]), json!([0])];
+        for at in &picks {
+            let error = agent.viewport(studio, json!({"pick":at}), false);
+            for key in ["code", "path", "expected", "got", "hint"] {
+                assert_eq!(error[key], flat[key], "{at}: {error}");
+            }
+        }
         for (op, path) in [
             (
                 json!({"op":"viewport.studio","controls":{"context":"tiles"}}),
@@ -990,6 +998,26 @@ fn a_shared_3d_map_refuses_what_needs_a_2d_one() {
                 assert_eq!(error["path"], path, "{error}");
             }
         }
+        // A tool and `view_3d` that contradict each other are refused as the 2D half is alone,
+        // never with advice a 3D map would refuse too.
+        let studio_op = |controls: Value| json!({"op":"viewport.studio","controls":controls});
+        for (tool, view_3d, alone) in [
+            ("brush", true, json!({"tool":"brush"})),
+            ("eraser", true, json!({"tool":"eraser"})),
+            ("fill", true, json!({"tool":"fill"})),
+            ("rotate", false, json!({"view_3d":false})),
+            ("scale", false, json!({"view_3d":false})),
+        ] {
+            for dry_run in [true, false] {
+                let single = super::request(&view, studio_op(alone.clone()), dry_run);
+                let single = agent.viewport(studio, single, false);
+                assert_eq!(single["code"], "space_unsupported", "{single}");
+                let both = studio_op(json!({"tool":tool,"view_3d":view_3d}));
+                let both = super::request(&view, both, dry_run);
+                assert_eq!(agent.viewport(studio, both, false), single, "{tool}");
+            }
+        }
+        assert_eq!(agent.read(studio)["view_revision"], view["view_revision"]);
         for source in ["studio_play", "debug_session"] {
             let args = json!({"op":"create","source":source,"note":"x","dry_run":false});
             let (error, failed) = pins(&mut agent, studio, args, None);
@@ -1006,12 +1034,33 @@ fn a_shared_3d_map_refuses_what_needs_a_2d_one() {
         assert_ne!(studio.doc, map);
         let parked = agent.read(studio);
         assert_eq!(parked["studio_controls"], Value::Null, "{parked}");
+        for at in &picks {
+            let error = agent.viewport(studio, json!({"pick":at}), false);
+            for key in ["code", "path", "expected", "got", "hint"] {
+                assert_eq!(error[key], flat[key], "{at}: {error}");
+            }
+        }
         let op = json!({"op":"viewport.set_projection","projection":"isometric_2_to_1"});
         for dry_run in [true, false] {
             let error = agent.viewport(studio, super::request(&parked, op.clone(), dry_run), false);
             assert_eq!(error["code"], "space_unsupported", "{error}");
             assert_eq!(error["path"], "ops[0].projection", "{error}");
         }
+        // Nor is it told to wait for a Play it can never have.
+        for dry_run in [true, false] {
+            let step = json!({"play":{"ticks":1,"dry_run":dry_run}});
+            let error = agent.viewport(studio, step, false);
+            assert_eq!(error["code"], "scene_space_unsupported", "{error}");
+            assert_eq!(error["path"], "play", "{error}");
+            assert_eq!(error["hint"], hint, "{error}");
+            let args = json!({"op":"create","source":"studio_play","note":"x","dry_run":dry_run});
+            let (error, failed) = pins(&mut agent, studio, args, None);
+            assert!(failed, "{error}");
+            assert_eq!(error["code"], "scene_space_unsupported", "{error}");
+            assert_eq!(error["path"], "source", "{error}");
+            assert_eq!(error["hint"], hint, "{error}");
+        }
+        assert!(listing(data.path()).is_empty());
         assert_eq!(agent.read(studio), parked);
         agent.close(studio);
     });
