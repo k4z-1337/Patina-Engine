@@ -483,7 +483,29 @@ impl PreviewRenderer3d {
     /// Renders `inputs` into a dedicated offscreen capture texture (never disturbing Studio's
     /// primary `egui` `target_tex` or `renderer_3d_runtime_status`), reads back RGBA8 pixels,
     /// crops to `crop` (or the full `[width, height]`), and encodes a bounded PNG + SHA-256 digest.
+    ///
+    /// A panic is passed on to the caller, after the renderer's large GPU targets are dropped.
     pub fn capture_scene_png(
+        &mut self,
+        inputs: &PreviewSceneInputs3d<'_>,
+        requested_size_px: [u32; 2],
+        crop: Option<[u32; 4]>,
+    ) -> Result<Capture3dRaw, Capture3dFailure> {
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.capture_scene_png_inner(inputs, requested_size_px, crop)
+        }));
+        match caught {
+            Ok(result) => result,
+            Err(panic) => {
+                // The usual release draws two frames, which could panic again on a half-updated
+                // renderer. Dropping its passes draws nothing.
+                self.renderer.drop_frame_passes();
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    fn capture_scene_png_inner(
         &mut self,
         inputs: &PreviewSceneInputs3d<'_>,
         requested_size_px: [u32; 2],

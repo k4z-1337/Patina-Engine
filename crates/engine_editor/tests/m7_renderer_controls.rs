@@ -2086,6 +2086,38 @@ fn hosted_mcp_capture_3d_uses_studio_renderer_supports_parked_maps_and_refuses_n
         );
     }
 
+    // 5. A capture that panics gives its large GPU targets back, and the next one works.
+    let args = json!({"capture_3d": {"size": [512, 512], "crop": [0, 0, 128, 128]}});
+    let good = rpc_gpu(&mut reader, &mut studio, &mut r3d, args.clone());
+    assert_eq!(good["isError"], false, "{good}");
+    // Draw at the capture's own size, so the capture reuses these targets. Then destroy one of
+    // them: wgpu refuses the frame, and its default error handler panics.
+    let _ = r3d.render_studio_3d(None, &studio, [512, 512], None);
+    assert!(r3d.inner_renderer().frame_target_bytes_3d() >= 512 * 512 * 4);
+    r3d.inner_renderer()
+        .post_target()
+        .expect("a native 3D frame has a post target")
+        .texture()
+        .destroy();
+    let broken = rpc_gpu(&mut reader, &mut studio, &mut r3d, args.clone());
+    assert_eq!(broken["isError"], true, "{broken}");
+    assert_eq!(broken["structuredContent"]["code"], "capture_3d_failed");
+    assert_eq!(
+        broken["structuredContent"]["got"], "renderer panic during capture_3d",
+        "the capture must fail by a caught panic"
+    );
+    assert_eq!(
+        r3d.inner_renderer().frame_target_bytes_3d(),
+        0,
+        "a capture that panicked must not keep its GPU targets"
+    );
+    let again = rpc_gpu(&mut reader, &mut studio, &mut r3d, args);
+    assert_eq!(again["isError"], false, "{again}");
+    assert_eq!(
+        again["structuredContent"]["sha256"], good["structuredContent"]["sha256"],
+        "the renderer draws the same picture after it recovers"
+    );
+
     reader.close(&mut studio);
 }
 

@@ -1590,6 +1590,14 @@ impl Renderer {
             + self.look.target_bytes()
     }
 
+    /// Drops the 3D pass and the look stack with every texture they hold, for a 3D preview whose
+    /// frame panicked half way. Nothing is drawn or created here. The next frame builds both again.
+    #[doc(hidden)]
+    pub fn drop_frame_passes(&mut self) {
+        self.mesh3d = None;
+        self.look = LookPasses::default();
+    }
+
     #[doc(hidden)]
     pub fn has_resident_shadow_atlas_3d(&self) -> bool {
         self.mesh3d
