@@ -5,7 +5,7 @@
 **Patina Engine** (`engine`) is a modular, game-agnostic Rust game engine (Rust 2024 edition, `#![forbid(unsafe_code)]`) targeting **WebAssembly (`wasm32-unknown-unknown`, WebGPU + mandatory WebGL2 fallback)** in desktop and mobile browsers alongside **native desktop** (Windows, Linux, macOS, and Steam Deck).
 
 - **Phase 1 (2D & Top-Down 2.5D):** Delivers pixel-perfect low-resolution `SceneTarget` rendering with `(W+2)×(H+2)` sub-pixel scrolling margins, whole-number integer scaling (`Letterbox`, `Expand`, `IntegerCrop`) + integer zoom-step scene caching (`ADR-0009`), retained pixel-art UI (`ADR-0004`), chunked LDtk tilemaps, Aseprite sprite animations, `R8` indexed palette remapping, AngelCode BMFont text, 4-bus OGG/WAV audio (`ADR-0003`), action-mapped cross-device input, async asset loading with streaming bundle manifests, the native-resolution overworld look/post stack (`ADR-0006`), binary WebSocket networking, Patina Studio (`ADR-0005`) + Patina Script (`.pscript`), and the `F9` in-context world-comment debugger (`ADR-0011`).
-- **Phase 2 (WebGL2-Safe 3D & Hybrid 2D/3D, `--features mesh3d`, `ADR-0010`):** Adds `engine_mesh` and `engine_render::mesh3d` (`M1`–`M6` shipped on `main`; `M7`–`M9` tracked in [`TODO.md`](TODO.md)) without altering default 2D `.wasm` output by a single byte (`+0 B`, section-for-section identical when `mesh3d` is disabled).
+- **Phase 2 (WebGL2-Safe 3D & Hybrid 2D/3D, `--features mesh3d`, `ADR-0010`):** Adds `engine_mesh` and `engine_render::mesh3d` (`M1`–`M7` shipped on `main`; `M8` and `M9` tracked in [`TODO.md`](TODO.md)) without altering default 2D `.wasm` output by a single byte (`+0 B`, section-for-section identical when `mesh3d` is disabled).
 
 ---
 

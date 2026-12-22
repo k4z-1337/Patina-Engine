@@ -1,6 +1,6 @@
 # Engine editor and SDK: first-time creator workflow (E1)
 
-The desktop editor implements E1–E3, including sprite and prefab authoring, triggers, dialogue, animation and loop previews. E4 is deferred with the 3D roadmap. [Roadmap](../../TODO.md)
+The desktop editor implements E1–E4: sprite and prefab authoring, triggers, dialogue, animation and loop previews, and 3D map editing with gizmos, a `.glb` inspector and renderer controls. Playing and exporting 3D maps is still open. [Roadmap](../../TODO.md)
 
 **Owner's request (hub #68):** a good SDK and toolkit "similar to Unreal", so things can be edited graphically, but simpler and easy for a first-timer.
 

@@ -2,7 +2,7 @@
 
 The original 2D batch is on public `main`. Checked entries record tested runtime or desktop paths. Shared command and MCP coverage for existing Studio paths is tracked separately below.
 
-Automated 2D work is complete. Human review, physical testing and further network soak testing remain deferred. The storage plan, `docs/storage-plan.md`, tracks project storage and cooked exports. The M7 Rust renderer is on main. The next 3D goal is to build, edit, export and play the same scene through Studio and MCP. M8, M9 and 3D debugger pins remain pending.
+Automated 2D work is complete. Human review, physical testing and further network soak testing remain deferred. The storage plan, `docs/storage-plan.md`, tracks project storage and cooked exports. The M7 Rust renderer is on main, and Studio and MCP can create and edit the same 3D map. The next 3D goal is to play and export it from both. M8, M9 and 3D debugger pins remain pending.
 
 ---
 
@@ -82,7 +82,7 @@ Keep tooling dependencies outside the game and Wasm facade. Use generic reflecte
 | MCP-4 | **Partly implemented (ADR-0014 Phases 1–2, plus Phase 3's map lease).** Built: a shared live session, hosted by `patina-mcp --host` for several agents or by Studio for its open map (`--share`). It has one document and one undo history, an actor on every entry, and undo by entry ID across actors (an undo is a change in the log, not a new entry). Revision conflicts name who changed what and where (`conflict_path`). The person's drag, stroke or typing stops at an agent's change. Studio lends material, sprite, script, prefab and loop-point drafts to agents. `session_info.session` gives output-only presence. Scenario A passes headless in Linux, Windows and macOS CI (`crates/engine_mcp/tests/cases/studio_session.rs`). A writer can hold one optional, heartbeat-renewed lease on the shared saved map. Release, an audited destructive break, disconnect or 30 seconds without renewal frees it, and Scenario B, including killing the holder, passes headless in Linux, Windows and macOS CI (`crates/engine_mcp/tests/cases/shared_session.rs`). Not built: scoped access, approvals, and selection or activity presence (Phase 3). Acceptance demo: two editors resolve a deliberate conflict and undo the accepted edit. |
 | MCP-5 | Build, export, test, profile and control the debugger. Freeze/resume, step exact ticks or until an event, field value or region condition, scrub the rolling replay, inspect ECS/logs and capture annotated frames at a tick. List/read/create/edit world pins, load or export a bundle by copied bug ID, and verify a fix by first divergent tick, state digest and screenshot diff. Debug/play state is isolated from authored documents. |
 | MCP-6 | **Verified.** From an empty project directory an agent creates, imports (sprites + hitboxes + tilemaps), spawns/edits/deletes entities (`entity.spawn`, `entity.delete`, `component.remove`), attaches GPU particles, spatial audio and accessible menus, plays/steps/captures/verifies replays (`debug_session` + `debug_pins`), and exports playable Web + desktop bundles headlessly over stdio (`crates/engine_mcp/tests/cases/mcp6_e2e.rs`). External binary media files (`.png`, `.aseprite`, `.wav`) are supplied as project files on disk before staging/reference; zero manual Studio or scene-JSON intervention is required. |
-| MCP-7 (later) | Add 3D tools only after 2D. Build and capture a scene across rendering tiers. |
+| MCP-7 (in progress) | Agents create, edit and capture 3D maps with the same tools as 2D ones. Playing and exporting them, and captures across rendering tiers, remain. |
 | MCP-8 (later) | Versioned extensions, documentation, migration and compatibility tests for third-party toolsets. |
 
 **Distribution.** Ship one versioned Studio + SDK archive per Windows, macOS and Linux platform. Include starters, examples, tools, build/export instructions, licenses and checksums. Extract, launch, build and export before publishing a versioned release.
@@ -110,10 +110,10 @@ Keep tooling dependencies outside the game and Wasm facade. Use generic reflecte
 
 ### 1. Phase 2 3D Pipeline Completion (`ADR-0010` Milestones `M7`–`M9`)
 
-- [ ] **`M7` — Native-resolution 3D (`RenderResolution3d::Native`, Route B)**
+- [x] **`M7` — Native-resolution 3D (`RenderResolution3d::Native`, Route B)**
   - On main since M7, a Rust game can switch each `Camera3d` between pixel art and native 3D. The renderer accepts 25%–200% scale and 1× or 4× sampling. It reports a fallback to 1× when the device lacks 4× support.
   - `LightingAndGrade` composites sprites and grades the combined image. `Transition` runs inside the output aperture. Native bloom uses the output grid. See [ADR-0010](docs/adr/0010-phase2-3d-pipeline.md#native-3d-checks).
-  - Finish review and integration. Expose the same controls in Studio and through MCP with shared validation, undo and capture tests. Preview 2 does not include this work.
+  - Studio's 3D renderer panel and MCP `viewport.set_renderer_3d` share these controls for the editor's 3D view and `.glb` Inspector, with the same validation, dry run and undo. MCP `viewport` `capture_3d` returns a PNG of either. Preview 2 does not include this work.
 - [ ] **`M8` — Weather Surface Coupling & 3D Precipitation (`crates/engine_render/src/shaders/mesh3d.wgsl`):**
   - Couple `Environment::weather().surface_wetness` (porosity albedo darkening + specular roughness floor) and `snow_cover` (world-up `+Y` normal accumulation with normal-map detail preservation) across both `Pbr` and `StylizedBanded` materials using the shared `WeatherState` v2 forecast.
   - Extend the existing GPU emitter with 3D billboards for rain, snow, sleet and hail. Use `WeatherState::wind` for drift.
@@ -202,10 +202,10 @@ Record the QUIC/WebTransport local loopback, certificate, datagram-size and thro
 - [ ] **Rolling Debugger `S4` — Studio `20 Hz` Comments Dock and 3D Pins:**
   - [x] Studio's Comments dock freezes its 20 Hz play session, captures and reopens 2D pins, selects a stable scene entity and exports the local bundle. Pins retain replayable gameplay prefixes when available.
   - 3D raycast pins are deferred with track 1. Standalone bundles use local export and import.
-- [ ] **Patina Studio `E2`–`E4` Authoring Upgrades (`crates/engine_editor`):**
+- [x] **Patina Studio `E2`–`E4` Authoring Upgrades (`crates/engine_editor`):**
   - [x] **`E2`:** Drag-and-drop PNG + Aseprite JSON import wizard with live clip preview, dedicated prefab editor tab, multi-select, and copy/paste tile stamp brush.
   - [x] **`E3`:** Visual trigger/dialogue/animation-state and audio loop-point preview panels.
-  - **`E4`:** 3D viewport gizmos (translate/rotate/scale), `.glb` mesh/material inspector preview, and interactive sky/fog/light rig tuning panel.
+  - [x] **`E4`:** 3D viewport gizmos (translate/rotate/scale), `.glb` mesh/material inspector preview, and a sky, fog and light panel for the 3D view. The panel's settings are not saved with the map.
 
 ---
 

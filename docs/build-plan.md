@@ -11,7 +11,7 @@ approval, physical checks and the network soak. Keep these results open
 until tested. Implement storage in the order in `docs/storage-plan.md`.
 Begin with the current formats and release fixtures, then prove migration,
 authoring, spatial storage, cooking, loading and export in sequence.
-Storage integration and separate direction are prerequisites for 3D.
+3D map editing is on main. Playing and exporting 3D maps is next.
 
 ## What closes the 2D gate
 
@@ -152,8 +152,9 @@ These items remain after acceptance. Take them in order when assigned.
 
 ## Conditional 3D sequence
 
-Keep M7 parked until directed. Reuse the 2D authoring and evidence loop.
-See [the milestone details](../TODO.md) for M7 through M9.
+M7 and 3D map editing are on main. What remains of step 1 is playing and exporting
+a 3D map, with its image and frame-cost comparison. Reuse the 2D authoring and
+evidence loop. See [the milestone details](../TODO.md) for M8 and M9.
 
 1. **Author first.** Report the preserved state. Combine M7 native resolution,
    MSAA, 2D overlay, LUT and bloom with viewport orbit, pan, zoom, gizmos,

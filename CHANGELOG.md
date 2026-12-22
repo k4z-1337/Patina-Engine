@@ -68,8 +68,10 @@ All notable changes to the engine repository are documented in this file.
   - Open, edit, validate, dry run, undo, save and crash recovery work as they do in 2D.
     `entity.spawn` and `entities.move` take three numbers in a 3D map.
     `entity_get` and `prefab_read` give a 3D rotation's yaw, pitch and roll in degrees.
-  - Nothing draws a 3D map as a game yet. Studio shows every object, models included, as
-    a box. Play, debug sessions and export are refused with `scene_space_unsupported`,
+  - Nothing plays a 3D map yet. Studio's 3D view previews its boxes, planes, spheres,
+    `.glb` models and lights, prefabs included. Other objects show as boxes, and so does
+    a model whose file is missing or cannot be read. Play, debug sessions and export are
+    refused with `scene_space_unsupported` (`debug_session` gives it in `detail.code`),
     and Studio turns their buttons off and says why.
   - On a 3D map Studio leaves out tiles, layers, the projection choice and the 2D
     overlays. Its zoom buttons move the 3D camera and show the distance in metres.
@@ -189,9 +191,9 @@ All notable changes to the engine repository are documented in this file.
   - Extra data that used a name now reserved for 3D (such as a `space` property) blocks
     opening with `legacy_space_conflict` and the key to rename. A JSON object with the
     same key twice is refused instead of losing one value.
-  - 3D maps and prefabs cannot be played or exported yet. Studio, MCP and exported
-    games refuse them with `scene_space_unsupported` or `prefab_space_unsupported` and
-    leave the file alone.
+  - 3D maps and prefabs cannot be played or exported yet. Play, debug sessions, export
+    and exported games refuse them with `scene_space_unsupported` or
+    `prefab_space_unsupported` and leave the file alone.
   - Replay pins recorded on a 2D map before this change still verify.
   - **Rust API compatibility.** `SceneSdkError` has a new `Space` variant, so an
     exhaustive match needs an arm for it. `SceneDocument::instantiate` refuses a 3D

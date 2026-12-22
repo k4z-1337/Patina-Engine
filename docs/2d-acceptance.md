@@ -7,7 +7,7 @@ loop pass. Matthew deferred human playthroughs, visual approval, device
 measurements and the network soak. The five unchecked items below remain
 unverified. [Storage work](storage-plan.md) can proceed. The remaining
 [2D acceptance criteria](build-plan.md#what-closes-the-2d-gate) still
-describe the evidence to collect. Keep 3D parked pending separate direction.
+describe the evidence to collect. 3D has its own list in the [build plan](build-plan.md#conditional-3d-sequence).
 
 ## Checks on the same commit
 
