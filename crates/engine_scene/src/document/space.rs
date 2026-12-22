@@ -539,6 +539,28 @@ impl PrefabDocument {
         Owner::Prefab.require_2d(self.space()?)
     }
 
+    /// Refuses a prefab that a document in `space` cannot use: a prefab works only in documents
+    /// of its own space. A 3D one in a 2D document is refused as [`Self::require_2d`] refuses
+    /// it, and a 2D one in a 3D document with `prefab_space_mismatch`.
+    ///
+    /// # Errors
+    /// For a prefab of the other space, or as [`Self::space`].
+    pub fn require_space(&self, space: Space) -> Result<(), SceneSdkError> {
+        if space == Space::TwoD {
+            return self.require_2d();
+        }
+        if self.space()? == space {
+            return Ok(());
+        }
+        Err(SceneSdkError::Space(Box::new(SpaceRefusal {
+            code: "prefab_space_mismatch",
+            path: Owner::Prefab.path().into(),
+            expected: "\"3d\"",
+            got: Value::from("2d"),
+            hint: "A 3D scene takes only prefabs made for 3D, and a prefab's space is chosen when it is created. Use a 3D prefab here.",
+        })))
+    }
+
     /// As [`SceneDocument::fingerprint_version`], for the prefab version that added the space.
     #[must_use]
     pub fn fingerprint_version(&self) -> u32 {

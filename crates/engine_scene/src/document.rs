@@ -426,8 +426,26 @@ impl EntityRecord {
     /// `prefabs.get(prefab_id)` (when `prefab` is set). A creation-only field neither stores
     /// reads as its default. Defaults are those of a 2D document, so a 3D prefab is refused
     /// ([`PrefabDocument::require_2d`]).
+    ///
+    /// # Errors
+    /// As [`Self::resolve_components_in`].
     pub fn resolve_components(
         &self,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Result<BTreeMap<String, Value>, SceneSdkError> {
+        self.resolve_components_in(Space::TwoD, registry, prefabs)
+    }
+
+    /// [`Self::resolve_components`] for an entity of a document in `space`, with the defaults
+    /// components have there.
+    ///
+    /// # Errors
+    /// If the prefab is not registered or is not made for `space`
+    /// ([`PrefabDocument::require_space`]).
+    pub fn resolve_components_in(
+        &self,
+        space: Space,
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
     ) -> Result<BTreeMap<String, Value>, SceneSdkError> {
@@ -436,7 +454,7 @@ impl EntityRecord {
                 let p = prefabs
                     .get(pid)
                     .ok_or_else(|| SceneSdkError::UnknownPrefab(pid.clone()))?;
-                p.require_2d()?;
+                p.require_space(space)?;
                 p.components.clone()
             }
             None => BTreeMap::new(),
@@ -446,7 +464,7 @@ impl EntityRecord {
             let base = resolved.entry(comp_id.clone()).or_insert_with(|| {
                 registry
                     .get(comp_id)
-                    .map(|d| d.default_for(Space::TwoD))
+                    .map(|d| d.default_for(space))
                     .unwrap_or_else(|| Value::Object(Map::new()))
             });
             merge_json_objects(base, override_val);
@@ -456,7 +474,7 @@ impl EntityRecord {
         if self.prefab.is_some() {
             for (comp_id, object) in &mut resolved {
                 if let Some(desc) = registry.get(comp_id) {
-                    desc.fill_creation_only(Space::TwoD, object);
+                    desc.fill_creation_only(space, object);
                 }
             }
         }
@@ -655,7 +673,7 @@ impl SceneDocument {
             .entities
             .get(&entity_id)
             .ok_or(SceneSdkError::UnknownEntity(entity_id.0))?;
-        let resolved = rec.resolve_components(registry, prefabs)?;
+        let resolved = rec.resolve_components_in(self.space()?, registry, prefabs)?;
         Ok(resolved
             .get(component_id)
             .and_then(|obj| obj.get(field_name))

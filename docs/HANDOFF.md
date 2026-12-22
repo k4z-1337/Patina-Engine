@@ -36,12 +36,16 @@ undo. Completion requires editing one scene through both clients, playing
 and exporting it on desktop and web, comparing fixed-tick state, and
 reviewing images and frame budgets. Weather and the showcase wait.
 
+**3D scenes, part B (#5463, #5509), on branch `claude-3d-scenes`; in progress, not merged.** The goal is one landing in which Studio and MCP both create, open, edit, validate, undo, save and recover 3D maps and prefabs through the shared commands. Play, debug sessions and export of 3D scenes stay refused in both until something draws a scene's meshes and lights. No host opens a 3D document yet.
+- **Done.** `EntityRecord::resolve_components_in(space, ..)` and `PrefabDocument::require_space(space)`. `resolve_components` is the 2D form. A 2D prefab in a 3D scene is refused with `prefab_space_mismatch`.
+- **Next.** Commands that take the scene's space, rules between fields at commit, prefab drafts and validation, then opening, creating and Studio.
+
 **3D components, part A (#5463, #5480), from branch `claude-3d-components`.** The camera, mesh, light and motion components and the 3D transform, with their schemas and refusals. The authored camera and light types are ported from Codex's draft (`codex-3d1-integration`, kept on `codex-3d1-integration-preserve-20261221`).
 - **Two parts on purpose.** Part A adds what discovery and validation need. No host opens a 3D scene after it, so no capability exists in Studio alone or MCP alone. Part B is one landing: resolving and spawning 3D documents, and creating, opening and editing them in Studio and over MCP. The proof scene follows it.
 - **What is used where.** `component_policy.rs` has one line per built-in (`built_in_spaces`); a new built-in fails that test until it has one. 3D uses `engine.name`, `engine.visibility`, `engine.transform`, the four components and the `scene_id` property.
 - **The transform.** 3D stores `xy`, `z`, `rotation_xyzw`, `scale_xy`, `scale_z`. The quaternion keeps its bits and is never normalized. Positions are within 10,000 m and scales from 0.001 to 10,000. The 2D fields, defaults and stored form are unchanged.
 - **The marker.** `spawn::spawn_marked(world, space)` marks a 3D entity; `space_of` reads it, and an unmarked entity is 2D. `ComponentDescriptor::attach` and the transform's capture use it. Every spawn in the engine is still unmarked, so 2D.
-- **Rules between fields** run in `validate_resolved` (`scene3d.rs`), and again when a component is attached. No command, Play or export calls `validate_resolved_object` yet: part B must add it to all of them together.
+- **Rules between fields** run in `validate_resolved` (`scene3d.rs`). `ComponentDescriptor::attach` runs them, so Play, validation and export check them for every component they load. No edit runs them yet: part B adds that.
 - **Departures from the #4845 contract.** `scene_id` is used in both spaces, where the contract says 2D unless listed. Defaults the contract leaves open come from Codex's draft. The starter pack's `sample.*` components are 2D.
 - **Left for part B.** Studio cannot show the new fields until it opens a 3D map, so their widgets (a list for `IntOneOf`; for `UnitVec3`, three numbers where the edited one is kept and the others scaled to length 1, with a button that puts the default back when the stored value is no direction) are tested with a registered test component. `space` stays reserved in `metadata`. Meshes are not loaded, motion does not move anything, and 3D saves are not covered.
 
