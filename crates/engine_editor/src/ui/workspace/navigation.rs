@@ -145,7 +145,7 @@ pub(super) fn drawer_buttons(ui: &mut Ui, s: &mut StudioState, drawer: bool, wid
             (Glyph::Console, "Console", BottomTab::Console),
             (Glyph::History, "History", BottomTab::UndoHistory),
         ] {
-            let show = s.ui_mode == UiMode::Advanced && s.bottom_tab == tab;
+            let show = s.ui_mode == UiMode::Advanced && s.shown_drawer() == tab;
             let caption = if tab == BottomTab::Problems {
                 format!("Problems  {}", s.problems.len())
             } else if wide {
@@ -253,6 +253,7 @@ impl StatusBar {
             && !s.focus_map_view
             && s.pie.is_none()
             && s.scripts.surface == WorkspaceSurface::Map
+            && document_space(&s.doc) == Space::TwoD
         {
             let cell = match state.hovered_world_pos {
                 Some(pos) => s.world_to_tile(pos),

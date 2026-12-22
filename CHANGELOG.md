@@ -70,6 +70,9 @@ All notable changes to the engine repository are documented in this file.
   - Nothing draws a 3D map as a game yet. Studio shows every object, models included, as
     a box. Play, debug sessions and export are refused with `scene_space_unsupported`,
     and Studio turns their buttons off and says why.
+  - On a 3D map Studio leaves out tiles, layers, the projection choice and the 2D
+    overlays. Its zoom buttons move the 3D camera and show the distance in metres.
+    Over MCP `viewport` refuses the same controls with `space_unsupported`.
   - `session_info`, `scene_summary` and `prefab_read` give the `space`, and
     `project_files` marks 3D prefabs. In a 3D map `session_info.unavailable` gives the
     reason and lists the `tools` that need a 2D map, and the `calls` of other tools that

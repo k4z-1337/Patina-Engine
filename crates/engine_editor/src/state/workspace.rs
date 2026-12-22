@@ -2,6 +2,8 @@
 //! shared viewport command. A popup can show connection instructions. Nothing
 //! here grants access to a project or adds an agent to a session.
 use super::{BottomTab, SimpleTab, StudioState, StudioTheme, StudioTool, UiMode};
+use engine_scene::document::Space;
+use engine_scene::viewport::gizmo3d::document_space;
 use engine_scene::viewport::{ViewError, ViewportOp, studio::*};
 
 #[derive(Default)]
@@ -97,6 +99,25 @@ impl StudioState {
                 .any(|tab| tab.play_pair.running() || tab.undo.has_live_gesture())
     }
 
+    /// The side panel's tab. A 3D map has no tiles, so its Tiles tab reads as the Inspector,
+    /// and a 2D map opened after it has its own tab back.
+    pub(crate) fn shown_context(&self) -> SimpleTab {
+        if self.simple_tab == SimpleTab::Tiles && document_space(&self.doc) == Space::ThreeD {
+            SimpleTab::Inspector
+        } else {
+            self.simple_tab
+        }
+    }
+
+    /// The bottom panel's tab, with Problems in place of a 3D map's tile palette.
+    pub(crate) fn shown_drawer(&self) -> BottomTab {
+        if self.bottom_tab == BottomTab::TilePalette && document_space(&self.doc) == Space::ThreeD {
+            BottomTab::Problems
+        } else {
+            self.bottom_tab
+        }
+    }
+
     pub(crate) fn controls(&self) -> StudioControls {
         let w = &self.workspace;
         let camera = self.camera();
@@ -105,9 +126,9 @@ impl StudioState {
             tool: self.active_tool.into(),
             gizmo_space: self.gizmo_space,
             view_3d: self.view.view_3d,
-            context: self.simple_tab.into(),
+            context: self.shown_context().into(),
             drawer: if self.ui_mode == UiMode::Advanced {
-                self.bottom_tab.into()
+                self.shown_drawer().into()
             } else {
                 Drawer::Closed
             },
@@ -217,7 +238,9 @@ impl StudioState {
         self.active_tool = next.tool.into();
         self.gizmo_space = next.gizmo_space;
         self.view.view_3d = next.view_3d;
-        self.simple_tab = next.context.into();
+        if old.context != next.context {
+            self.simple_tab = next.context.into();
+        }
         // Stop restores the authoring controls. Keep explicit changes and
         // their inverses, leaving temporary navigation (e.g. focus_problem)
         // out of the saved state when an unrelated control changes.

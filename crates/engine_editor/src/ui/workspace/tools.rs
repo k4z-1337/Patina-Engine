@@ -514,7 +514,11 @@ pub(in crate::ui) fn view_controls(
                         s.theme,
                         Glyph::Grid,
                         if width >= 630. { "Grid" } else { "" },
-                        "Tile grid (H)",
+                        if s.view_3d_active() {
+                            "Ground grid (H)"
+                        } else {
+                            "Tile grid (H)"
+                        },
                         s.camera().show_grid,
                     )
                     .clicked()
@@ -528,7 +532,9 @@ pub(in crate::ui) fn view_controls(
                         }
                     }
                 }
+                let space = document_space(&s.doc);
                 let projection = match s.camera().projection {
+                    _ if space == Space::ThreeD => "3D view",
                     GridProjection::Orthogonal => "Top down",
                     GridProjection::Isometric2to1 => "Isometric",
                 };
@@ -546,21 +552,26 @@ pub(in crate::ui) fn view_controls(
                         ui.set_min_width(220.);
                         draw_projection_menu(ui, s);
                         ui.separator();
-                        if ui
-                            .add_enabled_ui(
-                                engine_scene::viewport::gizmo3d::document_space(&s.doc)
-                                    != engine_scene::document::Space::ThreeD,
-                                |ui| ui.selectable_label(s.view_3d_active(), "3D gizmo viewport"),
-                            )
-                            .inner
-                            .clicked()
-                        {
-                            s.execute_command_action(CommandAction::ToggleView3d);
-                            ui.close();
+                        if space == Space::TwoD {
+                            if ui
+                                .selectable_label(s.view_3d_active(), "3D gizmo viewport")
+                                .clicked()
+                            {
+                                s.execute_command_action(CommandAction::ToggleView3d);
+                                ui.close();
+                            }
+                            ui.separator();
                         }
-                        ui.separator();
                         for (label, active, action) in [
-                            ("Tile grid", s.camera().show_grid, CommandAction::ToggleGrid),
+                            (
+                                if space == Space::ThreeD {
+                                    "Ground grid"
+                                } else {
+                                    "Tile grid"
+                                },
+                                s.camera().show_grid,
+                                CommandAction::ToggleGrid,
+                            ),
                             (
                                 "Snap to grid",
                                 s.snap_to_grid,
@@ -582,6 +593,9 @@ pub(in crate::ui) fn view_controls(
                                 CommandAction::ToggleCameraFrame,
                             ),
                         ] {
+                            if action.needs_2d_map() && space == Space::ThreeD {
+                                continue;
+                            }
                             if ui.selectable_label(active, label).clicked() {
                                 s.execute_command_action(action);
                             }
@@ -638,10 +652,14 @@ pub(in crate::ui) fn view_controls(
                             s.step_zoom(1);
                         }
                         ui.label(
-                            RichText::new(format!("{:.0}%", s.camera().scale() * 100.))
-                                .monospace()
-                                .size(12.5)
-                                .color(p.text_secondary),
+                            RichText::new(if s.view_3d_active() {
+                                format!("{:.1} m", s.rig_3d().distance_m)
+                            } else {
+                                format!("{:.0}%", s.camera().scale() * 100.)
+                            })
+                            .monospace()
+                            .size(12.5)
+                            .color(p.text_secondary),
                         );
                         if button(ui, s.theme, Glyph::ZoomOut, "", "Zoom out", false).clicked() {
                             s.step_zoom(-1);

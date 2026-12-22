@@ -14,6 +14,10 @@ use engine_scene::viewport::{
 };
 use glam::{DQuat, DVec2, DVec3, Vec2};
 
+/// What one wheel or toolbar step multiplies the 3D camera's distance by.
+pub(crate) const CAMERA_3D_CLOSER: f64 = 0.88;
+pub(crate) const CAMERA_3D_FARTHER: f64 = 1.14;
+
 /// Per-map orbit/pan/dolly 3D editor camera rig backed by `engine_scene::viewport::geometry3d`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraRig3d {
@@ -601,6 +605,44 @@ impl StudioState {
                     expected: "select, move, rotate or scale in a 3D scene".into(),
                     got: got.into(),
                     hint: "2D tile tools are unavailable in a 3D scene.",
+                });
+            }
+            use engine_scene::viewport::studio::{Context, Drawer};
+            for (path, chosen, got, expected) in [
+                (
+                    "ops[0].controls.context",
+                    next.context == Context::Tiles,
+                    "tiles",
+                    "place or inspector in a 3D scene",
+                ),
+                (
+                    "ops[0].controls.drawer",
+                    next.drawer == Drawer::TilePalette,
+                    "tile_palette",
+                    "problems, console, history, comments or closed in a 3D scene",
+                ),
+            ] {
+                if chosen {
+                    return Err(ViewError {
+                        code: "space_unsupported",
+                        path,
+                        expected: expected.into(),
+                        got: got.into(),
+                        hint: "A 3D scene has no tiles.",
+                    });
+                }
+            }
+            if request
+                .ops
+                .iter()
+                .any(|op| matches!(op, ViewportOp::SetProjection { .. }))
+            {
+                return Err(ViewError {
+                    code: "space_unsupported",
+                    path: "ops[0].projection",
+                    expected: "a 2D scene".into(),
+                    got: "a 3D scene".into(),
+                    hint: "Turn a 3D scene's view with viewport.set_camera_3d.",
                 });
             }
             if !next.view_3d {
@@ -1215,7 +1257,23 @@ impl StudioState {
         }
     }
 
+    /// One step of the toolbar's zoom: closer or farther in 3D, the next pixel scale in 2D.
     pub(crate) fn step_zoom(&mut self, delta: i32) {
+        if self.view_3d_active() {
+            let mut rig = *self.rig_3d();
+            rig.dolly(if delta > 0 {
+                CAMERA_3D_CLOSER
+            } else {
+                CAMERA_3D_FARTHER
+            });
+            self.apply_workspace(&[ViewportOp::SetCamera3d {
+                camera: engine_scene::viewport::Camera3dPatch {
+                    distance_m: Some(rig.distance_m),
+                    ..Default::default()
+                },
+            }]);
+            return;
+        }
         let mut camera = self.view.camera.clone();
         camera.step_zoom(delta);
         self.set_workspace(engine_scene::viewport::studio::StudioPatch {

@@ -44,7 +44,11 @@ pub enum Authored3dProblem {
         allowed: &'static [i64],
     },
     /// Below what another field requires of it.
-    #[error("must be at least {at_least}, which `{other}` sets")]
+    #[error("{}", if *after_f32 {
+        format!("must stay above `{other}` once both are rounded to f32")
+    } else {
+        format!("must be at least {at_least}, which `{other}` sets")
+    })]
     OrderViolation {
         /// The earlier field of the pair.
         other: &'static str,

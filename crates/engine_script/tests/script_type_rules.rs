@@ -73,6 +73,8 @@ fn schema_hash_separates_field_boundaries() {
 #[test]
 fn behavior_apply_reports_bad_asset_and_dead_entity() {
     let desc = patina_behavior_descriptor();
+    // Scripts run in 2D maps only, so a 3D map offers no behavior.
+    assert_eq!(desc.spaces, engine_scene::registry::Spaces::TwoD);
     let mut world = World::new();
     let e = world.spawn(());
     assert!((desc.apply_to_entity)(&mut world, e, &json!({"asset": 7})).is_err());

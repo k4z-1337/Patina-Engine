@@ -428,3 +428,84 @@ fn a_typed_number_is_stored_as_typed() {
         assert_eq!(studio.last_error_banner, None, "{field} {typed}");
     }
 }
+
+/// The whole window on a 3D map shows no tile, layer or 2D view control, its zoom buttons move the
+/// 3D camera, and the 2D map opened after it has its Tiles tab back.
+#[test]
+fn a_3d_map_shows_no_2d_controls() {
+    let (_project, mut studio) = yard();
+    studio.simple_tab = SimpleTab::Tiles;
+    studio.bottom_tab = BottomTab::TilePalette;
+    let mut window = whole_window();
+    window.wait(&mut studio, 3);
+    for two_d in [
+        "Tiles",
+        "Layers",
+        "Tile palette",
+        "Tile grid (H)",
+        "Top down",
+        "200%",
+    ] {
+        assert!(!shown(&window, two_d), "{two_d}");
+    }
+    assert!(!shown(&window, &studio.active_layer));
+
+    window.click(&mut studio, "Place");
+    window.wait(&mut studio, 2);
+    assert_eq!(studio.simple_tab, SimpleTab::Place);
+    assert!(shown(&window, "Place objects") && !shown(&window, "Layers"));
+    window.click(&mut studio, "Inspect");
+    let id = studio.add_object_3d("Post", None, 0.0).unwrap();
+    window.wait(&mut studio, 2);
+    assert!(shown(&window, &format!("Object · #{}", id.0)));
+
+    studio.execute_command_action(CommandAction::ToggleUiMode);
+    window.wait(&mut studio, 2);
+    assert!(!shown(&window, "Tile palette"));
+    assert_eq!(
+        studio.controls().drawer,
+        engine_scene::viewport::studio::Drawer::Problems
+    );
+
+    window.click(&mut studio, "3D view");
+    window.wait(&mut studio, 2);
+    assert!(shown(&window, "Ground grid") && shown(&window, "Undo view change"));
+    for two_d in [
+        "Collision",
+        "Entity bounds",
+        "Camera frame",
+        "Tile grid",
+        "Isometric",
+    ] {
+        assert!(!shown(&window, two_d), "{two_d}");
+    }
+    window.click(&mut studio, "3D view");
+
+    let (far, zoom) = (studio.rig_3d().distance_m, studio.camera().zoom_index);
+    window.click(&mut studio, "Zoom in");
+    let near = studio.rig_3d().distance_m;
+    assert!(near < far, "{near} {far}");
+    assert_eq!(studio.camera().zoom_index, zoom);
+    window.wait(&mut studio, 2);
+    assert!(shown(&window, &format!("{near:.1} m")));
+    window.click(&mut studio, "Zoom out");
+    assert!(studio.rig_3d().distance_m > near);
+    assert_eq!(studio.last_error_banner, None);
+
+    let view = (studio.view_revision(), studio.active_layer.clone());
+    for entry in crate::state::STUDIO_COMMANDS {
+        if entry.action.needs_2d_map() {
+            studio.last_error_banner = None;
+            studio.execute_command_action(entry.action);
+            assert!(studio.last_error_banner.is_some(), "{}", entry.label);
+        }
+    }
+    assert_eq!((studio.view_revision(), studio.active_layer.clone()), view);
+
+    studio.simple_tab = SimpleTab::Tiles;
+    studio.execute_command_action(CommandAction::ToggleGrid);
+    studio.new_scene(Space::TwoD, "Flat", 32);
+    window.wait(&mut studio, 3);
+    assert_eq!(studio.simple_tab, SimpleTab::Tiles);
+    assert!(shown(&window, "Tiles") && shown(&window, "Layers"));
+}

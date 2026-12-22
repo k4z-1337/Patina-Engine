@@ -227,6 +227,19 @@ fn clip_planes_keep_a_gap_as_authored_and_after_rounding() {
             },
         );
     }
+    let said = |near, far| {
+        let refused = camera(|c| (c.near, c.far) = (near, far)).unwrap_err();
+        refused.to_string()
+    };
+    assert_eq!(
+        said(0.25, 0.25),
+        "`far`: must be at least 0.251, which `near` sets"
+    );
+    // Its authored values are far enough apart, so naming a least value would mislead.
+    assert_eq!(
+        said(65_536.0, 65_536.001_5),
+        "`far`: must stay above `near` once both are rounded to f32"
+    );
     // Too large for the gap to change `near`: still refused as authored, and the least it
     // names is above `near`.
     refused(
