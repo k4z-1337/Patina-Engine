@@ -1442,6 +1442,14 @@ impl Session {
                     .chain(["debug_session", "scene_export", "scene_export_web"])
                     .collect::<Vec<_>>()
             );
+            // Parts of tools that otherwise work on the map.
+            out["calls"] = json!([
+                "debug_pins op create",
+                "scene_validate routes, journey, budget",
+                "viewport ops viewport.studio controls.playing",
+                "viewport pick",
+                "viewport play",
+            ]);
             out
         })
     }
@@ -1454,7 +1462,8 @@ impl Session {
         args: Value,
         lender: Option<&mut dyn crate::embed::Lender>,
     ) -> ToolResult {
-        if FOR_2D_MAPS.contains(&name) {
+        // A lent map is Studio's to check: `self.doc` is a placeholder until it is lent.
+        if FOR_2D_MAPS.contains(&name) || (name == "viewport" && args.get("pick").is_some()) {
             self.doc.require_2d().map_err(scene_error)?;
         }
         if name == "game_frame" {
@@ -1550,6 +1559,10 @@ impl Session {
         }
         if name == "debug_pins" {
             let pin = crate::debugger::PinArgs::parse(args)?;
+            // A pin holds a tile and a 2D position, and Studio makes one only while playing.
+            if pin.op == "create" {
+                self.doc.require_2d().map_err(scene_error)?;
+            }
             let ctx = crate::debugger::DebugContext {
                 project_root: &self.root,
                 scene_relative: &self.relative,
@@ -2459,8 +2472,8 @@ impl Session {
                     } else if let Some(at) = source.field_location() {
                         error["path"] = json!(path);
                         error["got"] = got;
-                        if let Some(spec) = self.registry.get(at.component).and_then(|c| c.field(at.field)) {
-                            error["expected"] = schema::field(spec.kind);
+                        if let Some(spec) = self.registry.get(at.component).and_then(|c| c.effective_field(space, at.field)) {
+                            error["expected"] = schema::field(spec.1);
                         }
                     }
                 } else if let Some(SceneEdit::SetTileset {layer, path}) = a.edits.get(i)
@@ -2498,12 +2511,31 @@ impl Session {
                     if let Some(k) = refusal.index {
                         path.push_str(&format!("[{k}]"));
                     }
-                    let got = at_axis(&args["edits"][i]["value"], refusal.index);
+                    // A rule between fields can refuse another field than the one set.
+                    let got = match a.edits.get(i) {
+                        Some(SceneEdit::Set { field, .. })
+                            if !refusal.field.is_empty() && *field != refusal.field =>
+                        {
+                            refusal.got.clone()
+                        }
+                        _ => at_axis(&args["edits"][i]["value"], refusal.index),
+                    };
                     field_invalid(&mut error, refusal, path, got);
                 } else if let SceneSdkError::ValidationFailed {component, field, ..} = source {
                     error["path"] = json!(format!("edits[{index}].{component}.{field}"));
-                    if let Some(spec) = self.registry.get(&component).and_then(|c| c.field(&field)).or_else(|| (component=="scene.properties").then(||engine_scene::metadata::FIELDS.iter().find(|f|f.name==field)).flatten()) {
-                        error["expected"] = schema::field(spec.kind);
+                    let kind = self
+                        .registry
+                        .get(&component)
+                        .and_then(|c| c.effective_field(space, &field))
+                        .map(|(_, kind)| kind)
+                        .or_else(|| {
+                            let of_map = component == "scene.properties";
+                            let mut fields = engine_scene::metadata::FIELDS.iter();
+                            let spec = fields.find(|f| of_map && f.name == field)?;
+                            Some(spec.kind)
+                        });
+                    if let Some(kind) = kind {
+                        error["expected"] = schema::field(kind);
                     }
                     error["got"] = args["edits"][i]["value"].clone();
                 }

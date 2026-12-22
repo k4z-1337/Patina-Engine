@@ -27,7 +27,7 @@
 //! a prefab's while [`crate::document::draft_recovery_is_current`] holds. A prefab copy that is
 //! offered stays offered: after its prefab file is rewritten it is kept no older than the file.
 //! One that is not offered is never touched and never blocks the rename (`RECOVERY_*` codes).
-use crate::command_bus::SceneEdit;
+use crate::commands::SetPropertyCommand;
 use crate::project_files::{
     BehaviorPlace, DiskRewrite, FileUndoRecord, MapReferences, PrefabReferences,
     ProjectExplorerState, ProjectFileEntry, ProjectItemKind, RecoveryReferences, ScriptReferences,
@@ -1913,13 +1913,9 @@ pub fn point_script_references(
     let mut failed = Vec::new();
     for id in targets {
         let eid = SceneEntityId(id);
-        let edit = SceneEdit::Set {
-            entity: eid,
-            component: "patina.behavior".to_owned(),
-            field: "asset".to_owned(),
-            value: Value::String(new.to_owned()),
-        };
-        match edit.execute(undo, doc, registry, prefabs, Some(gesture)) {
+        let command =
+            SetPropertyCommand::following(eid, "patina.behavior", "asset", new, Some(gesture));
+        match undo.execute_checked(doc, registry, prefabs, Box::new(command), Some(gesture)) {
             Ok(()) => updated.push(eid.0),
             Err(error) => failed.push((eid.0, error)),
         }

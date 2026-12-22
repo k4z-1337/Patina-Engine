@@ -478,6 +478,9 @@ impl StudioState {
         call: engine_mcp::embed::LivePlayStep<'_>,
     ) -> Result<Value, Value> {
         let Some(pie) = self.pie.as_ref() else {
+            if let Some(refused) = self.no_game() {
+                return Err(no_play_in_3d(&refused, "play").wire());
+            }
             return Err(PinError::new(
                 "studio_not_playing",
                 "play",
@@ -716,7 +719,7 @@ impl StudioState {
 
     /// The world point a pin on `target` marks: an object's feet, as the game draws them.
     pub(crate) fn live_pin_point(&self, target: PinTarget) -> Result<Vec2, PinError> {
-        let pie = self.pie.as_ref().ok_or_else(not_playing)?;
+        let pie = self.pie.as_ref().ok_or_else(|| self.not_playing())?;
         let e = match target {
             PinTarget::Entity(id) => *pie.session.map.scene_to_ecs.get(&id).ok_or_else(|| {
                 PinError::new(
@@ -767,7 +770,7 @@ impl StudioState {
     /// Check a pin of the paused Play moment and work out everything it records but the frame.
     /// Reads only: no file, render or clipboard.
     pub(crate) fn plan_live_pin(&self, req: &LivePinRequest) -> Result<LivePinPlan, PinError> {
-        let pie = self.pie.as_ref().ok_or_else(not_playing)?;
+        let pie = self.pie.as_ref().ok_or_else(|| self.not_playing())?;
         if !self.comment_paused() {
             return Err(PinError::new(
                 "play_not_paused",
@@ -919,7 +922,7 @@ impl StudioState {
                 "Capture the game frame again.",
             ));
         }
-        let pie = self.pie.as_ref().ok_or_else(not_playing)?;
+        let pie = self.pie.as_ref().ok_or_else(|| self.not_playing())?;
         let live = pie
             .recorder
             .as_ref()
@@ -993,6 +996,25 @@ fn moved_outside_recorder(from: u64, to: u64) -> String {
         "Play tick moved outside the recorder (from {from} to {to}). This pin contains a \
          screenshot only."
     )
+}
+
+/// A 3D map has no Play to start, so the refusal says that and not to press F5.
+fn no_play_in_3d(refused: &engine_scene::document::SpaceRefusal, path: &'static str) -> PinError {
+    PinError::new(
+        refused.code,
+        path,
+        "A 3D map cannot be played yet.",
+        "a 2D map",
+        "a 3D map",
+        refused.hint,
+    )
+}
+
+impl StudioState {
+    fn not_playing(&self) -> PinError {
+        self.no_game()
+            .map_or_else(not_playing, |refused| no_play_in_3d(&refused, "source"))
+    }
 }
 
 fn not_playing() -> PinError {

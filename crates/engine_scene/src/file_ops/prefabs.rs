@@ -186,6 +186,7 @@ fn plan(
     }
     if let Some(prefabs) = host.prefab_registry()
         && prefabs.get(&id).is_some()
+        && !prefabs.source_is_gone(&id)
     {
         let owner = prefabs
             .project_source(&id)
@@ -232,10 +233,10 @@ pub(super) fn check_undo(
         return Err(edited("unsaved edits in the open prefab"));
     }
     let root = project(host)?.to_owned();
-    match crate::document::read_regular_text(
-        &path(&root, rel, SUFFIX, false)?,
-        super::MAX_REFERENCE_MAP_BYTES,
-    ) {
+    let target = path(&root, rel, SUFFIX, false)?;
+    // Unsaved edits from another program or a crash, which only this prefab can bring back.
+    no_recovery(&target, rel)?;
+    match crate::document::read_regular_text(&target, super::MAX_REFERENCE_MAP_BYTES) {
         Ok(Some(text)) if text != source => return Err(edited("different contents on disk")),
         // One already gone is only taken off the list.
         Ok(_) => {}

@@ -22,11 +22,13 @@ pub struct RuleFault {
     pub component: String,
     /// The field refused, and why.
     pub error: SceneSdkError,
+    /// Broken by a rule between fields, which refuses an edit. Otherwise one field is wrong on
+    /// its own account, which only says the component was already broken.
+    pub between: bool,
 }
 
-/// The rule between fields that `component` of `entity` breaks in `doc`, if any: judged on its
-/// effective value, its prefab's under its own. A component with no rule, or whose fields are
-/// refused on their own account, breaks none.
+/// What is wrong with `component` of `entity` in `doc`, if anything: judged on its effective
+/// value, its prefab's under its own. A component with no rule between fields has no fault.
 pub(crate) fn fault(
     doc: &SceneDocument,
     entity: SceneEntityId,
@@ -41,12 +43,31 @@ pub(crate) fn fault(
         .entity(entity)?
         .resolve_components_in(space, registry, prefabs)
         .ok()?;
-    let error = broken(desc, space, resolved.get(component)?)?;
+    let (error, between) = broken(desc, space, resolved.get(component)?)?;
     Some(RuleFault {
         entity,
         component: component.to_owned(),
         error,
+        between,
     })
+}
+
+/// [`fault`] for every component of `entity`.
+pub(crate) fn faults_of(
+    doc: &SceneDocument,
+    entity: SceneEntityId,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> Vec<RuleFault> {
+    let resolved = doc
+        .entity(entity)
+        .zip(doc.space().ok())
+        .and_then(|(e, space)| e.resolve_components_in(space, registry, prefabs).ok());
+    resolved
+        .iter()
+        .flat_map(|components| components.keys())
+        .filter_map(|component| fault(doc, entity, component, registry, prefabs))
+        .collect()
 }
 
 /// The first rule between fields a new entity `record` would break in a document in `space`.
@@ -59,20 +80,25 @@ pub(crate) fn new_fault(
     let resolved = record
         .resolve_components_in(space, registry, prefabs)
         .ok()?;
-    resolved
-        .iter()
-        .find_map(|(component, value)| broken(registry.get(component)?, space, value))
+    resolved.iter().find_map(|(component, value)| {
+        let (error, between) = broken(registry.get(component)?, space, value)?;
+        between.then_some(error)
+    })
 }
 
-/// The rule between fields `value` breaks, when each of its fields is valid.
+/// Why `value` is refused, and whether a rule between fields refuses it: each field is judged
+/// on its own account first. A component with no such rule is not judged.
 pub(crate) fn broken(
     desc: &ComponentDescriptor,
     space: Space,
     value: &Value,
-) -> Option<SceneSdkError> {
+) -> Option<(SceneSdkError, bool)> {
     desc.validate_resolved?;
-    desc.validate_object_in(space, value).ok()?;
-    desc.validate_resolved_object_in(space, value).err()
+    if let Err(own) = desc.validate_object_in(space, value) {
+        return Some((own, false));
+    }
+    let between = desc.validate_resolved_object_in(space, value).err()?;
+    Some((between, true))
 }
 
 /// What `commands`, all applied, break in `after` that held in `before`: the first such fault,
@@ -91,7 +117,8 @@ pub(crate) fn introduced<D>(
         };
         commands.iter().enumerate().flat_map(of).collect()
     };
-    let broken = faults(after);
+    let mut broken = faults(after);
+    broken.retain(|(_, fault)| fault.between);
     if broken.is_empty() {
         return None;
     }
@@ -117,7 +144,8 @@ pub(crate) fn keep<D>(
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
 ) -> Result<(), SceneSdkError> {
-    let broken = command.rule_faults(doc, registry, prefabs);
+    let mut broken = command.rule_faults(doc, registry, prefabs);
+    broken.retain(|fault| fault.between);
     if broken.is_empty() {
         return Ok(());
     }

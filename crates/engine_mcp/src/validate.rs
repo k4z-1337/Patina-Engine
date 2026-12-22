@@ -209,8 +209,8 @@ pub(crate) fn inspect(
         ));
     }
     let checks: Checks = arguments(args)?;
-    // Routes cross 2D tiles, and a journey plays the map.
-    if checks.routes.is_some() || checks.journey.is_some() {
+    // Routes cross 2D tiles, a journey plays the map, and a budget reads a journey's profile.
+    if checks.routes.is_some() || checks.journey.is_some() || checks.budget.is_some() {
         doc.require_2d().map_err(crate::session::scene_error)?;
     }
     let mut issues = Vec::new();

@@ -961,7 +961,7 @@ fn draw_script_owner(ui: &mut Ui, studio: &mut StudioState, atlas: egui::Texture
         return_to_map(studio);
         if studio.scripts.surface == WorkspaceSurface::Map {
             studio.select_entity(Some(id), false);
-            studio.focus_camera(extract_xy(&components));
+            crate::ui::frame_entity(studio, extract_xy(&components));
         }
     }
     ui.separator();

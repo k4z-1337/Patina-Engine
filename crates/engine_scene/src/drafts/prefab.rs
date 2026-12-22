@@ -1087,7 +1087,9 @@ mod disk {
                         draft.saved.components.get(id).is_some_and(|saved| {
                             crate::rules::broken(desc, space, saved).is_some()
                         });
-                    if !was_broken && let Some(e) = crate::rules::broken(desc, space, fields) {
+                    if !was_broken
+                        && let Some((e, true)) = crate::rules::broken(desc, space, fields)
+                    {
                         return Err(PrefabDraftError::new(
                             "prefab_field_invalid",
                             e.to_string(),

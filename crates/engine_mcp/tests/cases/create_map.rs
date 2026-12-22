@@ -803,6 +803,15 @@ fn a_new_prefab_is_placed_at_once_and_undone_only_while_nothing_would_be_lost() 
     fs::write(root.join(LAMP), format!("{text}\n")).unwrap();
     undo(&mut c, "file_changed");
     fs::write(root.join(LAMP), &text).unwrap();
+    // Unsaved work left beside it by a crash, which goes with the prefab it belongs to.
+    let copy = root.join(format!("{LAMP}.autosave.json"));
+    fs::write(&copy, text.replace("Old lamp", "Tall lamp")).unwrap();
+    for dry in [true, false] {
+        let error = edit(&mut c, json!({"op":"undo"}), dry, false);
+        assert_eq!(error["code"], "recovery_present", "{error}");
+        assert!(root.join(LAMP).exists() && copy.exists());
+    }
+    fs::remove_file(&copy).unwrap();
 
     let undone = edit(&mut c, json!({"op":"undo"}), true, true);
     assert_eq!(undone["summary"], format!("Undo create `{LAMP}`"));
@@ -844,4 +853,28 @@ fn a_dry_run_of_undoing_a_script_refuses_what_the_undo_refuses() {
     fs::write(&bell, &text).unwrap();
     edit(&mut c, json!({"op":"undo"}), false, true);
     assert!(!bell.exists());
+}
+
+/// A prefab in the Trash leaves its ID to a new file, in the same session as in a new one.
+#[test]
+fn a_trashed_prefabs_name_can_be_used_again() {
+    const LAMP: &str = "prefabs/lamp.prefab.json";
+    let dir = project();
+    let root = dir.path();
+    let mut c = meadowbrook::open(root, true);
+    let make = json!({"op":"create","path":"lamp.prefab.json"});
+    edit(&mut c, make.clone(), false, true);
+    edit(&mut c, json!({"op":"trash","path":LAMP}), false, true);
+    assert!(!root.join(LAMP).exists());
+    edit(&mut c, make.clone(), true, true);
+    edit(&mut c, make.clone(), false, true);
+    assert!(root.join(LAMP).exists());
+    // While it is there, the ID is its own.
+    let other = json!({"op":"create","path":"prefabs/more/lamp.prefab.json"});
+    let error = edit(&mut c, other, true, false);
+    assert_eq!(error["code"], "prefab_id_duplicate", "{error}");
+    // A built-in one's stays taken.
+    let built_in = json!({"op":"create","path":"prop.cottage.prefab.json"});
+    let error = edit(&mut c, built_in, true, false);
+    assert_eq!(error["code"], "prefab_id_duplicate", "{error}");
 }

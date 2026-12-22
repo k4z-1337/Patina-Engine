@@ -44,6 +44,13 @@ impl PrefabRegistry {
         }
     }
 
+    /// Whether `id` is kept only for the entities still made from it: the project file that
+    /// defined it is gone, so a new one may take the ID.
+    #[cfg(feature = "project-files")]
+    pub(crate) fn source_is_gone(&self, id: &str) -> bool {
+        self.gone_sources.contains(id)
+    }
+
     /// Drops the prefab project file `path` defined, once that file's creation is undone.
     pub fn forget_project_prefab(&mut self, path: &str) {
         let prefabs = &mut self.prefabs;
@@ -92,7 +99,8 @@ impl PrefabRegistry {
             }
         }
         files.sort();
-        self.project_sources.clear();
+        self.gone_sources
+            .extend(std::mem::take(&mut self.project_sources).into_keys());
         // Every file defining each ID, in path order: the last one wins.
         let mut defined: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for path in files {
@@ -120,6 +128,8 @@ impl PrefabRegistry {
                 Err(error) => errors.push(format!("{}: {error}", path.display())),
             }
         }
+        self.gone_sources
+            .retain(|id| !self.project_sources.contains_key(id));
         for (id, paths) in &defined {
             if let Some((winner, shadowed)) = paths.split_last() {
                 for path in shadowed {
