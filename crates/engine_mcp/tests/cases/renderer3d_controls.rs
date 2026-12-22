@@ -240,7 +240,8 @@ fn m7_renderer_3d_controls_discover_read_preview_validate_commit_reset_and_undo_
     );
 }
 
-fn minimal_test_glb() -> Vec<u8> {
+/// A one-triangle model, with its glTF changed by `edit`.
+fn test_glb(edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
     let positions: [[f32; 3]; 3] = [[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 1.0, 0.0]];
     let indices: [u16; 3] = [0, 1, 2];
     let mut bin = Vec::new();
@@ -256,7 +257,7 @@ fn minimal_test_glb() -> Vec<u8> {
     while !bin.len().is_multiple_of(4) {
         bin.push(0);
     }
-    let root = json!({
+    let mut root = json!({
         "asset": { "version": "2.0" },
         "scene": 0,
         "scenes": [{ "nodes": [0] }],
@@ -289,6 +290,7 @@ fn minimal_test_glb() -> Vec<u8> {
             }
         ]
     });
+    edit(&mut root);
     let mut json_bytes = serde_json::to_vec(&root).unwrap();
     while !json_bytes.len().is_multiple_of(4) {
         json_bytes.push(b' ');
@@ -358,7 +360,7 @@ fn m7_capture_3d_validates_bounds_survives_headless_without_gpu_and_captures_png
         .save_to_path(&root.join("map.scene.json"))
         .unwrap();
     std::fs::create_dir_all(root.join("models")).unwrap();
-    std::fs::write(root.join("models/tri.glb"), minimal_test_glb()).unwrap();
+    std::fs::write(root.join("models/tri.glb"), test_glb(|_| {})).unwrap();
 
     // 1. Condition 4 (#5533): A `patina-mcp` process with NO usable graphics adapter
     //    (`WGPU_BACKEND=browser-webgpu`) still starts cleanly, serves `session_info`, `viewport {}`,
@@ -612,4 +614,82 @@ fn m7_capture_3d_validates_bounds_survives_headless_without_gpu_and_captures_png
         "same-size [240, 160] glb_inspector and viewport_3d captures produce distinct PNGs"
     );
     drop(ro);
+}
+
+/// A model `capture_3d` cannot read is refused with the loader's own code, before a GPU is needed.
+#[test]
+fn capture_3d_says_what_is_wrong_with_a_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    initial()
+        .save_to_path(&root.join("map.scene.json"))
+        .unwrap();
+    std::fs::create_dir_all(root.join("models")).unwrap();
+
+    /// `glb` with `tail` after it, and its header saying so.
+    fn longer(mut glb: Vec<u8>, tail: &[u8]) -> Vec<u8> {
+        glb.extend_from_slice(tail);
+        let length = u32::try_from(glb.len()).unwrap();
+        glb[8..12].copy_from_slice(&length.to_le_bytes());
+        glb
+    }
+    let cut_off = {
+        let mut glb = test_glb(|_| {});
+        glb.pop();
+        glb
+    };
+    let padded = {
+        let mut glb = test_glb(|_| {});
+        // The BIN chunk is last: an 8-byte header, then 44 bytes that the buffer uses in full.
+        let bin = glb.len() - 52;
+        glb[bin..bin + 4].copy_from_slice(&48_u32.to_le_bytes());
+        longer(glb, &[0; 4])
+    };
+    let cases = [
+        (b"no model here".to_vec(), "glb_invalid_header", "header"),
+        (cut_off, "glb_length_mismatch", "header.length"),
+        (padded, "glb_bin_padding", "chunks[1].padding"),
+        (
+            longer(test_glb(|_| {}), &[4, 0, 0, 0]),
+            "glb_chunk_layout",
+            "chunks[2]",
+        ),
+        (
+            test_glb(|gltf| gltf["skins"] = json!([{ "joints": [0] }])),
+            "unsupported_gltf_feature",
+            "skins",
+        ),
+        (
+            test_glb(|gltf| {
+                gltf["materials"] = json!([{ "emissiveTexture": { "index": 0, "texCoord": 1 } }]);
+            }),
+            "unsupported_gltf_texcoord",
+            "materials[0].emissiveTexture.texCoord",
+        ),
+    ];
+
+    let mut cmd = command(root, "map.scene.json", false);
+    cmd.env("WGPU_BACKEND", "browser-webgpu");
+    let mut reader = Client::with_capabilities(cmd, "broken-models", json!({}));
+    for (glb, code, path) in cases {
+        std::fs::write(root.join("models/broken.glb"), glb).unwrap();
+        let capture = json!({"capture_3d": {"glb": "models/broken.glb"}});
+        let refused = reader.call("viewport", capture, false);
+        assert_eq!(refused["code"], code, "{refused}");
+        assert_eq!(refused["path"], path, "{refused}");
+        assert_eq!(refused["mutated"], false, "{refused}");
+        let inspected = reader.call("glb_inspect", json!({"path": "models/broken.glb"}), false);
+        assert_eq!(inspected["code"], code, "{inspected}");
+        let found = reader.call("docs_search", json!({"query": code}), true);
+        for tool in ["viewport", "glb_inspect"] {
+            assert!(
+                found["matches"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|hit| hit["tool"] == tool),
+                "docs_search({code}) finds {tool}: {found}"
+            );
+        }
+    }
 }
