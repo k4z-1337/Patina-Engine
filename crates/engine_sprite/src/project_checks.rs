@@ -12,6 +12,7 @@
 //! MCP placement uses ([`crate::project::binding_sources`]), and its result is kept
 //! until one of the files it read changes, so validating again is cheap.
 use crate::project::export;
+use engine_scene::document::Space;
 use engine_scene::preview::{
     ASSET_MISSING, ASSET_TOO_LARGE, ASSET_UNREADABLE, MATERIAL_FILE_MISSING, MATERIAL_INVALID,
     ProblemDiagnostic, ProblemFinding, ProblemSeverity, ProblemSize, SOUND_SIDECAR_UNUSABLE,
@@ -354,6 +355,15 @@ pub fn scene_problems<'a>(
     checks: &mut ImportChecks,
 ) -> Vec<ValidationProblem> {
     let mut problems = validate_scene(doc, registry, prefabs, validators);
+    // The rest judges what only a 2D scene has (tiles, sprites, scripts, 2D physics), and what
+    // export makes of it. A 3D scene is neither played nor exported yet: that is no fault of the
+    // scene, so it is not reported as one.
+    if doc.space().is_ok_and(|space| space == Space::ThreeD) {
+        if let Some(root) = place.root.filter(|r| r.exists()) {
+            model_problems(root, doc, registry, prefabs, &mut problems);
+        }
+        return problems;
+    }
     if let Err(issue) = export::check_projection(doc, registry, prefabs) {
         problems.push(projection_problem(*issue, None));
     }
@@ -379,6 +389,51 @@ pub fn scene_problems<'a>(
     };
     tile_filter_problems_with_tilesets(doc, registry, prefabs, &tilesets, &mut problems);
     problems
+}
+
+/// The component of a 3D scene that draws a model file.
+const MESH: &str = "engine.mesh3d";
+
+/// One [`ASSET_MISSING`] problem for each entity of the 3D scene `doc` drawn from a model file
+/// that the project at `root` does not have. Only looks for the file: `glb_inspect` reads it.
+fn model_problems(
+    root: &Path,
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+    out: &mut Vec<ValidationProblem>,
+) {
+    for (&id, rec) in &doc.entities {
+        let Ok(resolved) = rec.resolve_components_in(Space::ThreeD, registry, prefabs) else {
+            continue; // Reported by the built-in validator.
+        };
+        let text = |field: &str| resolved.get(MESH)?.get(field)?.as_str();
+        // A built-in shape may keep the path of the model it replaced.
+        let (Some("glb"), Some(path)) = (text("source"), text("glb")) else {
+            continue;
+        };
+        if engine_scene::project_path::validate_rel(path).is_err()
+            || export::asset_is_file(root, path)
+        {
+            continue;
+        }
+        out.push(ValidationProblem {
+            severity: ProblemSeverity::Error,
+            message: format!(
+                "Entity #{}'s model `{path}` is missing. Restore the file, or choose another in the Inspector.",
+                id.0
+            ),
+            entity: Some(id),
+            asset_ref: Some(path.to_owned()),
+            code: Some(ASSET_MISSING),
+            diagnostic: None,
+            asset_kind: Some("glb"),
+            parameter: None,
+            material: None,
+            size: None,
+            finding: None,
+        });
+    }
 }
 
 /// Check bindings without opening any project assets. To also check image cell

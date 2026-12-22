@@ -6,6 +6,7 @@ use engine_scene::{
     command_bus::{SceneEdit, SceneTransaction, TransactionError},
     document::Space,
 };
+use engine_scene::{starter::StarterSceneValidator, validate_scene};
 use serde_json::{Value, json};
 
 const TRANSFORM: &str = "engine.transform";
@@ -582,4 +583,55 @@ fn a_3d_scene_takes_only_the_properties_its_space_uses() {
     ] {
         assert_eq!(map.refused(edit).0, "scene_space_immutable");
     }
+}
+
+#[test]
+fn validation_judges_a_3d_scene_as_3d() {
+    let mut map = Map::new(Space::ThreeD);
+    map.spawn(json!([1.0, 2.0, 3.0]), None);
+    map.spawn(json!([-9_000.0, 0.0, 9_000.0]), Some(Space::ThreeD));
+    let problems = |map: &Map| -> Vec<(Option<u64>, Option<&'static str>)> {
+        validate_scene(
+            &map.doc,
+            &map.registry,
+            &map.prefabs,
+            &[&StarterSceneValidator],
+        )
+        .into_iter()
+        .map(|p| (p.entity.map(|id| id.0), p.code))
+        .collect()
+    };
+    assert_eq!(problems(&map), []);
+
+    // One fault to an entity, each as a file could hold it, and each with its own code.
+    for (id, prefab, components) in [
+        (11, None, json!({"engine.collider2d": {}})),
+        (12, None, json!({TRANSFORM: {"rotation_deg": 5.0}})),
+        (13, None, json!({TRANSFORM: {"xy": [0.0, 10_001.0]}})),
+        (14, Some("2d"), json!({})),
+        (15, Some("missing"), json!({})),
+        (16, None, json!({"game.unknown": {}})),
+    ] {
+        let id = SceneEntityId(id);
+        map.doc.entities.insert(
+            id,
+            EntityRecord {
+                id,
+                prefab: prefab.map(str::to_owned),
+                components: serde_json::from_value(components).unwrap(),
+                extra: Default::default(),
+            },
+        );
+    }
+    assert_eq!(
+        problems(&map),
+        [
+            (Some(11), Some("space_unsupported")),
+            (Some(12), Some("space_unsupported")),
+            (Some(13), Some("out_of_range")),
+            (Some(14), Some("prefab_space_mismatch")),
+            (Some(15), None),
+            (Some(16), None),
+        ]
+    );
 }

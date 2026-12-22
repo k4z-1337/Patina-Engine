@@ -4,7 +4,7 @@ use engine_core::{App, AppConfig, JobCancelToken, World};
 use std::collections::{BTreeMap, BTreeSet};
 use web_time::Instant;
 
-use crate::document::{InstantiatedScene, PrefabRegistry, SceneDocument, SceneEntityId};
+use crate::document::{InstantiatedScene, PrefabRegistry, SceneDocument, SceneEntityId, Space};
 use crate::registry::{ComponentRegistry, SceneSdkError};
 
 /// Isolated Play-In-Editor (PIE) runtime forked from an authoring `SceneDocument` (`S4`).
@@ -457,6 +457,8 @@ impl SceneValidator for BuiltInSceneValidator {
         out: &mut Vec<ValidationProblem>,
     ) {
         let mut scratch = World::new();
+        // A document whose space cannot be read does not open.
+        let space = doc.space().unwrap_or_default();
         // Every own asset path "Use / in asset paths" fixes, from the planner the command uses,
         // so each one carries the code whatever else is wrong with its entity or component.
         let mut slash_fixes: std::collections::BTreeMap<SceneEntityId, Vec<_>> =
@@ -508,12 +510,12 @@ impl SceneValidator for BuiltInSceneValidator {
                 continue;
             }
 
-            match rec.resolve_components(registry, prefabs) {
+            match rec.resolve_components_in(space, registry, prefabs) {
                 Ok(resolved) => {
                     // Each component is judged as the scene loads it in Play and in an exported
                     // game (`ComponentDescriptor::attach`): its fields, then whether it applies.
                     // Attached to a scratch world dropped here, so nothing else is touched.
-                    let entity = scratch.spawn(());
+                    let entity = crate::spawn::spawn_marked(&mut scratch, space);
                     for (comp_id, val) in &resolved {
                         match registry.get(comp_id) {
                             Some(desc) => {
@@ -598,9 +600,16 @@ impl SceneValidator for BuiltInSceneValidator {
                 }
             }
         }
-        // Bodies and hinges judged together, as the solver stands them.
+        // Bodies and hinges judged together, as the solver stands them. They are 2D: one in a 3D
+        // scene is refused above.
         #[cfg(feature = "dynamic-physics")]
-        for f in crate::dynamics::findings(doc, registry, prefabs) {
+        let dynamics = if space == Space::TwoD {
+            crate::dynamics::findings(doc, registry, prefabs)
+        } else {
+            Vec::new()
+        };
+        #[cfg(feature = "dynamic-physics")]
+        for f in dynamics {
             out.push(ValidationProblem {
                 code: Some(DYNAMICS_DROPPED),
                 diagnostic: None,

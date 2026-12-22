@@ -556,3 +556,62 @@ fn preflight_counts_the_player_in_the_total_without_reading_the_module() {
     check(&plan().unwrap_err(), "export_too_large");
     assert!(!root.path().join("exports").exists());
 }
+
+/// A 3D scene is judged as one: a model file it draws must exist, and nothing 2D, nor that it
+/// cannot be exported yet, is reported as a fault of the scene.
+#[test]
+fn a_3d_scene_reports_a_missing_model_and_no_2d_problem() {
+    use engine_sprite::project_checks::{ImportChecks, ScenePlace, scene_problems};
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("models")).unwrap();
+    fs::write(dir.path().join("models/here.glb"), b"glTF").unwrap();
+    let mut doc = SceneDocument::new_3d("Yard");
+    let mut missing = Vec::new();
+    for (mesh, faulty) in [
+        (json!({"source": "glb", "glb": "models/here.glb"}), false),
+        (json!({"source": "glb", "glb": "models/gone.glb"}), true),
+        // The path of the model a built-in shape replaced.
+        (json!({"source": "box", "glb": "models/gone.glb"}), false),
+    ] {
+        let id = doc.allocate_entity_id();
+        doc.entities.insert(
+            id,
+            EntityRecord {
+                id,
+                prefab: None,
+                components: [("engine.mesh3d".to_owned(), mesh)].into(),
+                extra: Default::default(),
+            },
+        );
+        if faulty {
+            missing.push((Some(id), Some("models/gone.glb".to_owned()), Some("glb")));
+        }
+    }
+    let problems = scene_problems(
+        ScenePlace {
+            root: Some(dir.path()),
+            folder: Some(""),
+        },
+        &doc,
+        &ComponentRegistry::with_engine_defaults(),
+        &PrefabRegistry::new(),
+        &[&engine_scene::starter::StarterSceneValidator],
+        &|_| None,
+        &mut ImportChecks::default(),
+    );
+    let (models, others): (Vec<_>, Vec<_>) = problems
+        .into_iter()
+        .partition(|p| p.code == Some(engine_scene::preview::ASSET_MISSING));
+    assert_eq!(
+        models
+            .into_iter()
+            .map(|p| (p.entity, p.asset_ref, p.asset_kind))
+            .collect::<Vec<_>>(),
+        missing
+    );
+    // A build without the 3D components calls them unregistered, and has nothing else to say.
+    assert!(
+        others.iter().all(|p| p.message.contains("engine.mesh3d")),
+        "{others:?}"
+    );
+}
