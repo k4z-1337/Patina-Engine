@@ -4,6 +4,29 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- Prefabs can be created: in Studio with Files > **+ New** > **New prefab…**, and over
+  MCP with `project_file_edit` `create` and a path ending in `.prefab.json`. A new
+  prefab holds a name and a transform, and its ID is its file name.
+  - Undo File Action removes one again. It is refused with `file_changed` once the
+    prefab was edited, and with `file_in_use` while a map or a map's recovery copy
+    uses it. A prefab ID already in use is refused with `prefab_id_duplicate`.
+  - The dry run of an undo now refuses whatever the undo itself would refuse, for
+    scripts too.
+  - Creating a prefab or a map takes a `space`, `2d` unless given. `3d` is refused for
+    now with `prefab_space_unsupported` or `scene_space_unsupported`.
+- An edit that newly breaks a rule between two fields of a component, such as a value
+  that must stay below another, is refused with that rule's reason. A batch is judged
+  by what it leaves. A component already broken in the file can still be repaired one
+  field at a time.
+- **Rust API compatibility.**
+  - `ProjectFileHost` gains the required methods `prefab_registry` and
+    `held_prefab_users`.
+  - `MapCreation::NewScene` gains `space`, and its `tile_size` is now optional.
+  - `SceneEdit::SpawnEntity::position` and the group move's `delta` are
+    `engine_scene::Coords`, made from `[f32; 2]` or `[f32; 3]` with `into()`. In a 2D map
+    three numbers are refused with `position_arity`.
+  - `load_map_recovery`, `map_recovery_offer` and `recover_map_with_digest` take the open
+    map's `Space`.
 - The components of a 3D scene exist: `engine.camera3d`, `engine.mesh3d`,
   `engine.light3d` and `engine.linear_motion3d`. `engine.transform` gains a rotation
   (`rotation_xyzw`) and a Z scale (`scale_z`) for 3D. You cannot use them yet: no 3D
