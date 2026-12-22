@@ -46,6 +46,10 @@ All notable changes to the engine repository are documented in this file.
     `Surface::Legacy` and `Surface::Workflow` `tools/list`) in both
     Studio-hosted (active and parked shared maps) and standalone headless
     `patina-mcp` sessions.
+  - The picture fits the exact shape of its panel or capture, so it lines up with
+    the gizmos on very wide or thin panels too. In a 2D map's 3D view the ground
+    and grid lie under the objects near the origin and cut none of them.
+  - A capture that fails half way gives its GPU memory back.
   - **Rust API compatibility.** `engine_render::mesh3d::ExtractedScene3d` adds
     `tonemap: Tonemap3d` (read from optional `Tonemap3d` in `Resources`,
     defaulting to `Tonemap3d::PbrNeutral`); `engine_scene::viewport` adds
