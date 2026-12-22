@@ -1163,7 +1163,7 @@ fn renderer_3d_controls_preview_validate_coalesce_reset_and_undo() {
     let preview = run(
         &mut view,
         &[SetRenderer3d {
-            renderer: rich_patch.clone(),
+            renderer: rich_patch,
         }],
         Vec2::ZERO,
         0,
