@@ -189,6 +189,12 @@ class Gate:
                  "--target", "wasm32-wasip1", "--test", "scene3d", "--test", "component_policy",
                  RUSTFLAGS="-D warnings",
                  CARGO_TARGET_WASM32_WASIP1_RUNNER=runner or str(TARGET / "wasmtime/v51.0.1/wasmtime"))
+        # The hosted gpu-tests job. Without these variables the test skips when it finds no GPU.
+        for backend in ("vulkan", "gl"):
+            self.run("cargo", "test", "--locked", "-p", "engine_editor", "--test", "m7_renderer_controls",
+                     "--", "--test-threads=1", "--show-output", RUSTFLAGS="-D warnings", ENGINE_GPU_TESTS="1",
+                     WGPU_BACKEND=backend, PATINA_EXPECT_GPU_BACKEND=backend,
+                     EGL_PLATFORM="surfaceless", LIBGL_ALWAYS_SOFTWARE="1")
 
     def frames(self, work):
         # Run measurements serially, after all builds for the scene have stopped.
