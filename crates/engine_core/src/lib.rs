@@ -27,6 +27,8 @@ pub mod particles;
 #[cfg(feature = "profiling")]
 pub mod profiling;
 pub mod projection;
+#[cfg(feature = "mesh3d")]
+pub mod render_order3d;
 pub mod render_types;
 pub mod resources;
 pub mod rig2d;
@@ -67,6 +69,10 @@ pub use particles::{
     ParticleBlendMode, ParticleEmitterConfig2d, PreviewParticle2d,
 };
 pub use projection::GridProjection;
+#[cfg(feature = "mesh3d")]
+pub use render_order3d::{
+    RenderOrderAudit3d, RenderOrderContract3d, RenderOrderError3d, RenderOrderKey3d,
+};
 pub use render_types::{
     ComputedViewport, EffectPreferences, InheritedVisibility, MAX_MASK_CHANNEL, MaskInteraction,
     RenderLayer, ScalingMode, SortingGroup, SpriteMask, SpriteMaskInteraction, ViewportConfig,

@@ -12,7 +12,7 @@ workspace = true
 [features]
 animator = ["engine_core/animator"]
 # The 3D camera, mesh, light and motion components.
-mesh3d = ["dep:engine_mesh"]
+mesh3d = ["dep:engine_mesh", "engine_core/mesh3d", "engine_ecs/mesh3d"]
 dynamic-physics = ["dep:engine_physics_rapier2d"]
 sprite-source = []
 accessibility = ["engine_core/accessibility"]

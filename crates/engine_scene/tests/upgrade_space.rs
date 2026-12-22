@@ -853,15 +853,29 @@ fn a_3d_document_opens_for_editing_but_is_not_instantiated() {
         &got,
     );
     let mut world = engine_ecs::World::new();
-    let error = scene
-        .instantiate(
-            &mut world,
-            &ComponentRegistry::with_engine_defaults(),
-            &PrefabRegistry::new(),
-        )
-        .map(|_| ())
-        .unwrap_err();
-    refused(error, unsupported, "/properties/space", &got);
+    let reg = ComponentRegistry::with_engine_defaults();
+    let prefabs = PrefabRegistry::new();
+    if cfg!(feature = "mesh3d") {
+        scene.instantiate(&mut world, &reg, &prefabs).unwrap();
+        let mut tiled = scene.clone();
+        tiled.tile_layers = SceneDocument::new_template("Flat", 32).tile_layers;
+        let error = tiled
+            .instantiate(&mut engine_ecs::World::new(), &reg, &prefabs)
+            .map(|_| ())
+            .unwrap_err();
+        refused(
+            error,
+            "space_unsupported",
+            "/tile_layers",
+            &json!(tiled.tile_layers.len()),
+        );
+    } else {
+        let error = scene
+            .instantiate(&mut world, &reg, &prefabs)
+            .map(|_| ())
+            .unwrap_err();
+        refused(error, unsupported, "/properties/space", &got);
+    }
 
     let mut flat = SceneDocument::new_template("Flat", 32);
     check_map_opens(&flat).unwrap();

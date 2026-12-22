@@ -6,7 +6,7 @@ use crate::authored::{
     Authored3dError, Authored3dProblem, UNIT_VEC3_TOLERANCE, not_unit, refused, scalar,
 };
 use crate::srgb_channel_to_linear;
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 /// What a light illuminates.
@@ -190,6 +190,53 @@ impl Light3d {
     #[must_use]
     pub fn casts_shadows(&self) -> bool {
         self.kind() == LightKind3d::Directional && self.authored.shadows
+    }
+
+    /// Apply the accepted entity rotation without translation or scale. The
+    /// derived world direction is normalized, leaving the local input intact.
+    ///
+    /// # Errors
+    /// Refuses a non-finite or non-unit quaternion.
+    pub fn world_direction(&self, rotation: Quat) -> Result<Vec3, Authored3dError> {
+        let values = rotation.to_array();
+        for (index, value) in (0_u32..).zip(values) {
+            if !value.is_finite() {
+                return Err(refused(
+                    "rotation_xyzw",
+                    Some(index),
+                    Authored3dProblem::NonFinite,
+                ));
+            }
+        }
+        let [x, y, z, w] = values.map(f64::from);
+        let squared = (x * x + y * y) + (z * z + w * w);
+        if (squared - 1.0).abs() > UNIT_VEC3_TOLERANCE {
+            return Err(refused(
+                "rotation_xyzw",
+                None,
+                Authored3dProblem::NotUnit {
+                    squared_norm: squared,
+                    tolerance: UNIT_VEC3_TOLERANCE,
+                    after_f32: false,
+                },
+            ));
+        }
+        Ok((rotation.normalize() * self.local_direction).normalize())
+    }
+
+    /// Unbanded local-light radial term before spot or intensity factors.
+    /// Absent for directional lights and non-physical distances.
+    #[must_use]
+    pub fn radial_attenuation(&self, distance_m: f32) -> Option<f32> {
+        if self.kind() == LightKind3d::Directional || !distance_m.is_finite() || distance_m < 0.0 {
+            return None;
+        }
+        let radius = self.radius_m.max(0.0001);
+        Some(if distance_m >= radius {
+            0.0
+        } else {
+            (1.0 - distance_m / radius).clamp(0.0, 1.0)
+        })
     }
 }
 

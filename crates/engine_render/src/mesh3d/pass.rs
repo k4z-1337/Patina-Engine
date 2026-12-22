@@ -3,6 +3,8 @@
 //! WebGL2-safe instanced batching (`ADR-0010` §§4.1–4.3).
 
 mod limits;
+mod order;
+pub use order::Mesh3dInputError;
 mod native;
 mod screen;
 
@@ -10,7 +12,7 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use engine_assets::AssetServer;
-use engine_core::{Color, Resources};
+use engine_core::{Color, RenderOrderKey3d, Resources};
 use engine_mesh::{
     AlphaMode3d, BoundingSphere3d, Camera3d, Frustum3d, HeightFogSettings3d,
     MAX_DIRECTIONAL_SHADOW_CASCADES, MeshInstanceGpu, SkyDomeSettings3d, SkyMode3d, Vertex3d,
@@ -28,6 +30,26 @@ use crate::scene_target::SceneTarget;
 
 pub use limits::Mesh3dLimitError;
 pub use native::NativeTargetError;
+
+// Orthographic volume determines the magnitude of the determinant. Even
+// a well-conditioned 20 km view can be below 1e-12. Retain the usual f32
+// path for ordinary lenses and handle small or overflowing products in f64.
+fn inverse_view_projection(matrix: Mat4) -> Option<Mat4> {
+    let det = matrix.determinant();
+    if det.is_finite() && det.abs() > 1e-12 {
+        let inverse = matrix.inverse();
+        if inverse.is_finite() {
+            return Some(inverse);
+        }
+    }
+    let wide = matrix.as_dmat4();
+    let det = wide.determinant();
+    if det == 0.0 || !det.is_finite() {
+        return None;
+    }
+    let inverse = wide.inverse().as_mat4();
+    inverse.is_finite().then_some(inverse)
+}
 
 /// Uniform layouts are fixed Pod records, all below the WebGL2 uniform limit.
 /// The alignment and exact byte sizes are asserted by the shader ABI tests.
@@ -102,6 +124,18 @@ pub enum Tonemap3d {
 pub struct Mesh3dFrameStats {
     /// Failed instance or draw preflight. No part of this frame was drawn.
     pub limit_error: Option<Mesh3dLimitError>,
+    /// Missing authored mesh, material, texture or other unreproducible input.
+    pub input_error: Option<Mesh3dInputError>,
+    /// Authored/eligible counts with the camera identity before view culling.
+    pub report: super::extract::ExtractionReport3d,
+    /// Number of render entities rejected by the authored ordering audit.
+    pub render_order_rejected: u32,
+    /// Eligible directionals beyond the stable four-light limit.
+    pub capped_directional_lights: u32,
+    /// Authored scene ID of an actual shadow caster, never an ECS handle.
+    pub shadow_caster_id: Option<u64>,
+    /// A selected caster's cascades could not be planned for this view.
+    pub shadow_unplannable: bool,
     /// Whether a pixel-art or native 3D camera owns the frame.
     pub active: bool,
     /// Physical 3D colour/depth dimensions before any resampling. Zero outside Route B.
@@ -411,6 +445,7 @@ impl ShadowPipelineKey3d {
 
 #[derive(Debug, Clone)]
 struct PreparedDraw3d {
+    key: order::DrawKey,
     pipeline: PipelineKey3d,
     mesh_id: u64,
     first_index: u32,
@@ -432,6 +467,7 @@ struct InstancedBatch3d {
 
 #[derive(Debug, Clone)]
 struct PreparedShadowDraw3d {
+    key: order::DrawKey,
     pipeline: ShadowPipelineKey3d,
     mesh_id: u64,
     first_index: u32,
@@ -774,7 +810,8 @@ pub struct Mesh3dState {
     shadow_batches: [Vec<ShadowBatch3d>; MAX_DIRECTIONAL_SHADOW_CASCADES],
     instance_buffer: wgpu::Buffer,
     instances: Vec<MeshInstanceGpu>,
-    scratch_local_lights: Vec<(f32, u64, usize)>,
+    order: order::Order,
+    scratch_local_lights: Vec<(f32, RenderOrderKey3d, usize)>,
     scratch_opaque: Vec<PreparedDraw3d>,
     scratch_blend: Vec<PreparedDraw3d>,
     batches: Vec<InstancedBatch3d>,
@@ -1074,6 +1111,7 @@ impl Mesh3dState {
             shadow_batches: [Vec::new(), Vec::new()],
             instance_buffer,
             instances: Vec::new(),
+            order: order::Order::default(),
             scratch_local_lights: Vec::new(),
             scratch_opaque: Vec::new(),
             scratch_blend: Vec::new(),
@@ -1092,6 +1130,10 @@ impl Mesh3dState {
     /// Evicts a modified/unloaded [`engine_assets::ImageAsset`] from 3D texture caches.
     pub fn invalidate_image(&mut self, image_id: u64) {
         self.cache.invalidate_image(image_id);
+    }
+
+    pub(crate) fn discard_stats(&mut self) {
+        self.stats = Mesh3dFrameStats::default();
     }
 
     /// Last frame's 3D draw/cull/shadow statistics.
@@ -1188,11 +1230,24 @@ impl Mesh3dState {
         ) {
             Ok(frame) => self.stats = frame,
             Err(error) => {
-                let previous = self.stats.limit_error;
+                let prev_limit = self.stats.limit_error;
+                let prev_input = self.stats.input_error;
                 self.reset_inactive_frame(&gpu.device);
                 self.batches.clear();
-                if self.stats.record_limit_error(previous, error) {
-                    log::error!("{error}");
+                self.stats.report = extracted.report;
+                self.stats.render_order_rejected = extracted.report.render_order_rejected;
+                match error {
+                    order::PrepareError::Input(e) => {
+                        self.stats.input_error = Some(e);
+                        if prev_input != Some(e) {
+                            log::error!("{e}");
+                        }
+                    }
+                    order::PrepareError::Limit(e) => {
+                        if self.stats.record_limit_error(prev_limit, e) {
+                            log::error!("{e}");
+                        }
+                    }
                 }
             }
         }
@@ -1207,7 +1262,7 @@ impl Mesh3dState {
         viewport_clear: Color,
         assets: &AssetServer,
         native_plan: Option<NativePlan>,
-    ) -> Result<Mesh3dFrameStats, Mesh3dLimitError> {
+    ) -> Result<Mesh3dFrameStats, order::PrepareError> {
         self.instances.clear();
         self.scratch_opaque.clear();
         self.scratch_blend.clear();
@@ -1228,10 +1283,18 @@ impl Mesh3dState {
         let view = Camera3d::view_matrix(cam_tr);
         let proj = cam.projection_matrix(aspect);
         let view_proj = proj * view;
-        let inv_view_proj = if view_proj.determinant().abs() > 1e-12 {
-            view_proj.inverse()
-        } else {
-            Mat4::IDENTITY
+        let inv_view_proj = match inverse_view_projection(view_proj) {
+            Some(inverse) => inverse,
+            None if extracted.report.authored => {
+                return Err(order::Mesh3dInputError {
+                    key: RenderOrderKey3d::root(extracted.camera.entity_bits),
+                    code: "invalid_view_projection",
+                    expected: "a finite, invertible camera projection at the output aspect",
+                    fix: "Reduce the clip range, vertical size or camera offset and retry.",
+                }
+                .into());
+            }
+            None => Mat4::IDENTITY,
         };
         let (near, far) = cam.projection.near_far();
 
@@ -1277,7 +1340,7 @@ impl Mesh3dState {
         // Frustum-sphere cull local point/spot lights (`BoundingSphere3d { center, radius }`)
         // against `Camera3d`'s `Frustum3d`, then deterministically select up to
         // `MAX_LOCAL_LIGHTS_3D = 32` by ascending squared distance to camera tie-broken by
-        // ascending `Entity::to_bits()` (`ADR-0010` Milestone `M5`).
+        // ascending source key (entity bits only for unmarked worlds).
         self.scratch_local_lights.clear();
         let mut culled_local_lights = 0u32;
         for (idx, loc) in rig.locals.iter().enumerate() {
@@ -1289,8 +1352,11 @@ impl Mesh3dState {
                 continue;
             }
             let dist_sq = (loc.position_yup - cam_pos).length_squared();
+            if extracted.report.authored && !dist_sq.is_finite() {
+                return Err(Mesh3dInputError::nonfinite(loc.order_key).into());
+            }
             self.scratch_local_lights
-                .push((dist_sq, loc.stable_id, idx));
+                .push((dist_sq, loc.order_key, idx));
         }
         self.scratch_local_lights.sort_by(|a, b| {
             a.0.total_cmp(&b.0)
@@ -1302,6 +1368,10 @@ impl Mesh3dState {
         let capped_local_lights =
             limits::count(in_frustum_locals - local_count, "capped_local_lights")?;
         let directional_lights = limits::count(dir_count, "directional_lights")?;
+        let capped_directional_lights = limits::count(
+            rig.directionals.len() - dir_count,
+            "capped_directional_lights",
+        )?;
         let packed_local_count = limits::count(local_count, "local_lights")?;
         let mut local_lights = [LocalLight3dUniform::zeroed(); MAX_LOCAL_LIGHTS_3D];
         for (slot, &(_, _, src_idx)) in self
@@ -1330,7 +1400,7 @@ impl Mesh3dState {
                     loc.color_times_intensity.x,
                     loc.color_times_intensity.y,
                     loc.color_times_intensity.z,
-                    loc.bands.max(1) as f32,
+                    loc.bands as f32,
                 ],
                 direction_kind: [dir_yup.x, dir_yup.y, dir_yup.z, is_spot],
                 cone_cosines: [cos_inner, cos_outer, 0.0, 0.0],
@@ -1428,24 +1498,27 @@ impl Mesh3dState {
             }
         };
 
-        // Pre-upload any uncached mesh / material assets once so both the main pass and per-cascade
-        // shadow loops borrow `&[GpuSubMesh3d]` in-place with zero per-frame `Vec` cloning.
-        for item in &extracted.meshes {
-            let _ = self.cache.ensure_mesh(gpu, &item.mesh, assets);
-            for mh in &item.materials {
-                let _ = self.cache.ensure_material(gpu, mh, assets);
-            }
-        }
-
+        let shadow_caster_id = shadow_selection.as_ref().and_then(|(index, _)| {
+            extracted
+                .report
+                .authored
+                .then_some(rig.directionals[*index].order_key.scene_entity)
+        });
+        // Allocate dense IDs on first use in extraction order, before culling.
+        self.order
+            .prepare(extracted, gpu, &mut self.cache, assets)?;
         let mut culled_submeshes = 0u32;
 
         for item in &extracted.meshes {
+            if !extracted.report.authored && !assets.owns_handle(&item.mesh) {
+                continue;
+            }
             let mesh_id = item.mesh.id().raw();
             let Some(gpu_mesh) = self.cache.get_mesh(mesh_id) else {
                 continue;
             };
 
-            for sm in &gpu_mesh.submeshes {
+            for (ordinal, sm) in gpu_mesh.submeshes.iter().enumerate() {
                 let world_aabb = sm.local_aabb.transformed(item.world_matrix);
                 if !frustum.intersects_aabb(&world_aabb) {
                     culled_submeshes = limits::add(culled_submeshes, 1, "culled_submeshes")?;
@@ -1455,6 +1528,7 @@ impl Mesh3dState {
                     .materials
                     .get(sm.material_slot)
                     .or_else(|| item.materials.first())
+                    .filter(|handle| extracted.report.authored || assets.owns_handle(handle))
                     .and_then(|mh| self.cache.lookup_material_id(mh));
                 let gpu_mat = self.cache.get_material(mat_id);
                 let alpha_blend = matches!(gpu_mat.alpha_mode, AlphaMode3d::Blend);
@@ -1466,6 +1540,14 @@ impl Mesh3dState {
                 let center_ws = world_aabb.center();
                 let sort_depth_sq = (center_ws - cam_pos).length_squared();
                 let draw = PreparedDraw3d {
+                    key: self.order.key(
+                        item.order_key,
+                        ordinal,
+                        mat_id,
+                        mesh_id,
+                        sm.first_index,
+                        sm.index_count,
+                    )?,
                     pipeline,
                     mesh_id,
                     first_index: sm.first_index,
@@ -1482,30 +1564,19 @@ impl Mesh3dState {
             }
         }
 
-        // Sort opaque/alpha-mask draws by `(pipeline, material_id, mesh_id, first_index, index_count)`
-        // so identical `(mesh, submesh, material)` items coalesce into single instanced draw calls.
-        self.scratch_opaque.sort_by(|a, b| {
-            (
-                a.pipeline,
-                a.material_id,
-                a.mesh_id,
-                a.first_index,
-                a.index_count,
-            )
-                .cmp(&(
-                    b.pipeline,
-                    b.material_id,
-                    b.mesh_id,
-                    b.first_index,
-                    b.index_count,
-                ))
-        });
-
-        // Sort blended draws back-to-front by squared distance to camera.
+        // Coalesce equivalent batches; the source key breaks ties within batches.
+        self.scratch_opaque
+            .sort_by_key(|draw| (draw.pipeline, draw.key));
         self.scratch_blend.sort_by(|a, b| {
-            b.sort_depth_sq
-                .partial_cmp(&a.sort_depth_sq)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            if extracted.report.authored {
+                b.sort_depth_sq
+                    .total_cmp(&a.sort_depth_sq)
+                    .then_with(|| a.key.source.cmp(&b.key.source))
+            } else {
+                b.sort_depth_sq
+                    .partial_cmp(&a.sort_depth_sq)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }
         });
 
         let max_buffer = gpu.device.limits().max_buffer_size;
@@ -1589,10 +1660,15 @@ impl Mesh3dState {
             );
             // Select highest-intensity directional light (`directionals` is sorted by `stable_id`)
             // as primary sun/moon for Mie forward fog inscattering & diurnal starfield glare:
-            let primary_dir = rig.directionals.iter().max_by(|a, b| {
+            let sky_dirs = if extracted.report.authored {
+                &rig.directionals[..dir_count]
+            } else {
+                &rig.directionals[..]
+            };
+            let primary_dir = sky_dirs.iter().max_by(|a, b| {
                 a.intensity
                     .total_cmp(&b.intensity)
-                    .then_with(|| b.stable_id.cmp(&a.stable_id))
+                    .then_with(|| b.order_key.cmp(&a.order_key))
             });
             let (has_primary_sun, sun_dir_yup, sun_col_lin) = match primary_dir {
                 Some(d) => (1u32, d.direction_yup, d.color_times_intensity),
@@ -1771,12 +1847,15 @@ impl Mesh3dState {
                     if !item.cast_shadows {
                         continue;
                     }
+                    if !extracted.report.authored && !assets.owns_handle(&item.mesh) {
+                        continue;
+                    }
                     let mesh_id = item.mesh.id().raw();
                     let Some(gpu_mesh) = self.cache.get_mesh(mesh_id) else {
                         continue;
                     };
 
-                    for sm in &gpu_mesh.submeshes {
+                    for (ordinal, sm) in gpu_mesh.submeshes.iter().enumerate() {
                         let world_aabb = sm.local_aabb.transformed(item.world_matrix);
                         if !cascade.intersects_aabb_shadow_caster(&world_aabb) {
                             continue;
@@ -1785,6 +1864,9 @@ impl Mesh3dState {
                             .materials
                             .get(sm.material_slot)
                             .or_else(|| item.materials.first())
+                            .filter(|handle| {
+                                extracted.report.authored || assets.owns_handle(handle)
+                            })
                             .and_then(|mh| self.cache.lookup_material_id(mh));
                         let gpu_mat = self.cache.get_material(mat_id);
                         if matches!(gpu_mat.alpha_mode, AlphaMode3d::Blend)
@@ -1798,37 +1880,30 @@ impl Mesh3dState {
                             double_sided: gpu_mat.double_sided,
                             alpha_mask,
                         };
+                        let material_id = if alpha_mask { mat_id } else { None };
                         self.scratch_shadow.push(PreparedShadowDraw3d {
+                            key: self.order.key(
+                                item.order_key,
+                                ordinal,
+                                material_id,
+                                mesh_id,
+                                sm.first_index,
+                                sm.index_count,
+                            )?,
                             pipeline: spipeline,
                             mesh_id,
                             first_index: sm.first_index,
                             index_count: sm.index_count,
                             // Opaque shadow draws do not bind `@group(1)`, so clear `material_id`
                             // to coalesce identical mesh submeshes across different materials!
-                            material_id: if alpha_mask { mat_id } else { None },
+                            material_id,
                             instance: item.instance,
                         });
                     }
                 }
 
-                self.scratch_shadow.sort_by(|a, b| {
-                    (
-                        a.pipeline.alpha_mask,
-                        a.pipeline,
-                        a.material_id,
-                        a.mesh_id,
-                        a.first_index,
-                        a.index_count,
-                    )
-                        .cmp(&(
-                            b.pipeline.alpha_mask,
-                            b.pipeline,
-                            b.material_id,
-                            b.mesh_id,
-                            b.first_index,
-                            b.index_count,
-                        ))
-                });
+                self.scratch_shadow
+                    .sort_by_key(|draw| (draw.pipeline.alpha_mask, draw.pipeline, draw.key));
 
                 let indices = limits::instance_range(
                     self.instances.len(),
@@ -1966,6 +2041,11 @@ impl Mesh3dState {
 
         Ok(Mesh3dFrameStats {
             active: true,
+            report: extracted.report,
+            render_order_rejected: extracted.report.render_order_rejected,
+            shadow_caster_id,
+            shadow_unplannable: self.warned_unplannable_shadows,
+            capped_directional_lights,
             drawn_submeshes: drawn_main_submeshes,
             culled_submeshes,
             draw_calls,

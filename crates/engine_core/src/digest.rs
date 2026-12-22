@@ -144,6 +144,16 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     state[7] = state[7].wrapping_add(hh);
 }
 
+#[cfg(feature = "mesh3d")]
+mod content3d;
+#[cfg(feature = "mesh3d")]
+pub use content3d::{
+    CONTENT_IDENTITY_PATH, CONTENT_STARTER_ATLAS, ContentBuilder3d, ContentIdentity3d,
+    ContentIdentityError, MAX_CONTENT_BYTES, MAX_CONTENT_FILE_BYTES, MAX_CONTENT_GLB_BYTES,
+    MAX_CONTENT_IDENTITY_BYTES, MAX_CONTENT_PATH_BYTES, MAX_CONTENT_SCENE_BYTES,
+    MAX_CONTENT_SOURCE_FILES, content_file_limit, identity_bytes, play_identity,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

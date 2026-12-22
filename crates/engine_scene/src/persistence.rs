@@ -49,7 +49,15 @@ impl PersistentScene {
             if let Some(delta) = delta {
                 // Instantiate *all* replacements before removing any source entities. SceneDocument
                 // rolls back its own partial work on errors (invalid component, missing plugin).
+                #[cfg(not(feature = "mesh3d"))]
                 let mut replacement = SceneDocument::new_template(&doc.name, doc.tile_size);
+                #[cfg(feature = "mesh3d")]
+                let mut replacement = match doc.space().map_err(|e| e.to_string())? {
+                    crate::document::Space::TwoD => {
+                        SceneDocument::new_template(&doc.name, doc.tile_size)
+                    }
+                    crate::document::Space::ThreeD => SceneDocument::new_3d(&doc.name),
+                };
                 for (&id, change) in &delta.entities {
                     let id = SceneEntityId(id);
                     match change {

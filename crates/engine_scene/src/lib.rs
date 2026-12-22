@@ -13,6 +13,8 @@ pub mod audio_emitter;
 #[cfg(feature = "ai")]
 pub mod brain;
 pub mod camera_shakes;
+#[cfg(feature = "mesh3d")]
+pub mod clock3d;
 mod collider;
 pub mod command_bus;
 pub mod commands;
@@ -58,6 +60,8 @@ pub mod project_path;
 mod project_prefabs;
 mod proxy;
 pub mod registry;
+#[cfg(feature = "mesh3d")]
+mod render3d;
 pub mod review;
 pub mod rig2d;
 pub mod rotation;
@@ -82,7 +86,23 @@ pub mod timeline;
 pub mod tween;
 pub mod upgrade;
 pub mod viewport;
+#[cfg(feature = "mesh3d")]
+mod world_digest_3d;
 pub use proxy::SceneProxySource;
+
+#[cfg(feature = "mesh3d")]
+pub use clock3d::{
+    LinearMotion3d, PaceReport3d, SCENE_HZ_3D, SceneClock, ScenePacer3d, bind_authored_motions_3d,
+    freeze_scene_3d, step_scene_3d,
+};
+#[cfg(feature = "mesh3d")]
+pub use render3d::{authored_3d_render_resources, editor_camera_3d};
+#[cfg(feature = "mesh3d")]
+pub use world_digest_3d::{
+    DigestEntity3d, MAX_WORLD_DIGEST_BYTES, WORLD_DIGEST_3D, WorldDigestError3d,
+    collect_digest_entities_3d, scene_content_identity_3d, world_bytes_3d, world_digest_3d,
+    world_digest_3d_hex,
+};
 
 pub use commands::{
     Change, ChangeKind, ConflictPath, DeleteEntityCommand, EditorCommand, EntryRef,

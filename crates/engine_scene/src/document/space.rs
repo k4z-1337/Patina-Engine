@@ -353,6 +353,9 @@ impl Owner {
             path: self.path().into(),
             expected: "an absent key or \"2d\"",
             got: Value::from("3d"),
+            #[cfg(feature = "mesh3d")]
+            hint: "Patina edits and plays 3D maps and prefabs, but does not export, pin or stream them yet. The file is unchanged. Use a 2D one here.",
+            #[cfg(not(feature = "mesh3d"))]
             hint: "Patina edits 3D maps and prefabs, but does not play, export or stream them yet. The file is unchanged. Use a 2D one here.",
         })))
     }

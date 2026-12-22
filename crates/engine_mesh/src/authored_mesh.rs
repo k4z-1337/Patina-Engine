@@ -91,4 +91,18 @@ impl AuthoredMesh3d {
         }
         Ok(())
     }
+
+    /// Validated `tint` narrowed to `f32` [`engine_core::Color`] for [`crate::MeshRequest3d`].
+    ///
+    /// # Errors
+    /// The first setting refused by [`Self::validate`].
+    pub fn tint_color(&self) -> Result<engine_core::Color, Authored3dError> {
+        self.validate()?;
+        let mut rgba = [0.0_f32; 4];
+        for (index, &channel) in self.tint.iter().enumerate() {
+            let i = u32::try_from(index).expect("4 RGBA channels fit in u32");
+            rgba[index] = scalar("tint", Some(i), channel, Some(0.0), Some(1.0))?;
+        }
+        Ok(engine_core::Color::rgba(rgba[0], rgba[1], rgba[2], rgba[3]))
+    }
 }

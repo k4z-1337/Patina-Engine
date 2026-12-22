@@ -354,6 +354,8 @@ fn adr0007_band(x: f32, s: f32) -> f32 {
 fn adr0007_light_band(dist: f32, radius: f32, bands: f32) -> f32 {
     let r = max(radius, 1e-4);
     let t = clamp(1.0 - dist / r, 0.0, 1.0);
+    // Zero marks continuous authored light. Legacy lights pack at least one band.
+    if (bands < 0.5) { return t; }
     let b = max(bands, 1.0);
     return ceil(t * b) / b;
 }

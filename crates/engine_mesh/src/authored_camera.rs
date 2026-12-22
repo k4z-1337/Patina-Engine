@@ -13,6 +13,22 @@ pub const MSAA_SAMPLES_3D: &[i64] = &[1, 4];
 /// The least distance between a camera's `near` and `far` planes, in metres.
 pub const MIN_CLIP_GAP_M: f64 = 0.001;
 
+impl Camera3d {
+    /// The editor view is independent of game lens edits and always starts at
+    /// the native aperture with one sample. Keep its other defaults in lockstep
+    /// with the v1 authored camera.
+    #[must_use]
+    pub fn editor() -> Self {
+        Self {
+            resolution: RenderResolution3d::Native {
+                scale_factor: 1.0,
+                msaa_samples: 1,
+            },
+            ..Self::default()
+        }
+    }
+}
+
 /// Projection a camera uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

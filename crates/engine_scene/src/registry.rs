@@ -1971,6 +1971,16 @@ fn builtin_transform_descriptor() -> ComponentDescriptor {
                 if !tf.rotation.is_normalized() {
                     return Err("rotation_xyzw is not a rotation: its length is not 1".to_owned());
                 }
+                #[cfg(feature = "mesh3d")]
+                let _ = world.insert(
+                    entity,
+                    (
+                        tf,
+                        engine_core::PreviousTransform(tf),
+                        GlobalTransform::from(tf),
+                    ),
+                );
+                #[cfg(not(feature = "mesh3d"))]
                 let _ = world.insert(entity, (tf, GlobalTransform::from(tf)));
                 return Ok(());
             }

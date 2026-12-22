@@ -13,7 +13,7 @@ workspace = true
 profiling = []
 glyph-atlas = ["engine_assets/glyph-atlas"]
 materials = ["dep:engine_material", "engine_material/compiler", "dep:serde_json"]
-mesh3d = ["dep:engine_mesh"]
+mesh3d = ["dep:engine_mesh", "engine_core/mesh3d", "engine_assets/mesh3d"]
 
 [dependencies]
 engine_material = { workspace = true, optional = true }

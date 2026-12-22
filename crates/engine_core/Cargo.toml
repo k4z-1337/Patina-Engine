@@ -11,6 +11,7 @@ workspace = true
 
 [features]
 animator = []
+mesh3d = []
 profiling = []
 accessibility = []
 

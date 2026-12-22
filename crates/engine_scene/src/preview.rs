@@ -46,6 +46,10 @@ impl PreviewSession {
         });
         let cancel_token = app.cancel_token().child_token();
         let map = authoring_doc.instantiate(&mut app.world, registry, prefabs)?;
+        #[cfg(feature = "mesh3d")]
+        if authoring_doc.space()? == crate::document::Space::ThreeD {
+            app.resources.insert(engine_core::RenderOrderContract3d);
+        }
         let fork_duration_us = t0.elapsed().as_micros() as u64;
 
         Ok(Self {

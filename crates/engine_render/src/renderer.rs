@@ -27,6 +27,20 @@ use crate::shadow::ShadowPass;
 use crate::sprite_batch::{SpriteBatcher, SpritePrepareStats};
 use crate::ui_pass::{ExtractedUi, UiCompositeUniform, UiLayer};
 
+#[cfg(feature = "mesh3d")]
+macro_rules! skip_frame {
+    ($self:ident) => {
+        $self.skipped_frame()
+    };
+}
+
+#[cfg(not(feature = "mesh3d"))]
+macro_rules! skip_frame {
+    ($self:ident) => {
+        RenderFrameStats::default()
+    };
+}
+
 /// Where `CompositeUpscale` writes. Insert into `RenderResources` to switch (default `Surface`).
 #[derive(Debug, Clone, Default)]
 pub enum RenderTarget {
@@ -226,7 +240,7 @@ pub struct Renderer {
     ui_layer: Option<UiLayer>,
     overlay_pass: Option<Box<dyn OverlayPass>>,
     #[cfg(feature = "mesh3d")]
-    mesh3d: Option<crate::mesh3d::Mesh3dState>,
+    mesh3d: Frame3d,
     #[cfg(feature = "mesh3d")]
     native_camera: NativeCameraState,
     lifecycle_reader: EventReader<WindowLifecycleEvent>,
@@ -283,7 +297,7 @@ impl Renderer {
             ui_layer: None,
             overlay_pass: None,
             #[cfg(feature = "mesh3d")]
-            mesh3d: None,
+            mesh3d: Frame3d::default(),
             lifecycle_reader: EventReader::default(),
             image_reader: EventReader::default(),
             palette_reader: EventReader::default(),
@@ -408,7 +422,7 @@ impl Renderer {
     /// Consumes window resize / scale-factor events and image / palette / 3D change events.
     pub fn handle_events(&mut self, res: &Resources) {
         #[cfg(feature = "mesh3d")]
-        if let Some(mesh3d) = self.mesh3d.as_mut() {
+        if let Some(mesh3d) = self.mesh3d.state.as_mut() {
             mesh3d.handle_events(res);
         }
         if let Some(events) = res.events::<WindowLifecycleEvent>() {
@@ -434,7 +448,7 @@ impl Renderer {
                             handle.id().raw(),
                         );
                         #[cfg(feature = "mesh3d")]
-                        if let Some(mesh3d) = self.mesh3d.as_mut() {
+                        if let Some(mesh3d) = self.mesh3d.state.as_mut() {
                             mesh3d.invalidate_image(handle.id().raw());
                         }
                     }
@@ -446,7 +460,7 @@ impl Renderer {
                             id.raw(),
                         );
                         #[cfg(feature = "mesh3d")]
-                        if let Some(mesh3d) = self.mesh3d.as_mut() {
+                        if let Some(mesh3d) = self.mesh3d.state.as_mut() {
                             mesh3d.invalidate_image(id.raw());
                         }
                     }
@@ -479,7 +493,7 @@ impl Renderer {
         target: &RenderTarget,
     ) -> RenderFrameStats {
         if self.is_device_lost() {
-            return RenderFrameStats::default();
+            return skip_frame!(self);
         }
         self.handle_events(res);
         match target {
@@ -504,7 +518,7 @@ impl Renderer {
         target: &ExternalTarget,
     ) -> RenderFrameStats {
         if self.is_device_lost() {
-            return RenderFrameStats::default();
+            return skip_frame!(self);
         }
         self.handle_events(res);
         self.draw(
@@ -526,7 +540,7 @@ impl Renderer {
         target: &ExternalTarget,
     ) -> RenderFrameStats {
         if self.is_device_lost() {
-            return RenderFrameStats::default();
+            return skip_frame!(self);
         }
         self.handle_events(res);
         self.draw(
@@ -542,10 +556,10 @@ impl Renderer {
     fn render_to_surface(&mut self, render_world: &Resources, res: &Resources) -> RenderFrameStats {
         let window = res.get::<WindowResource>();
         if window.is_some_and(|w| !w.visible) {
-            return RenderFrameStats::default();
+            return skip_frame!(self);
         }
         let Some(surface) = self.surface.as_mut() else {
-            return RenderFrameStats::default();
+            return skip_frame!(self);
         };
         match (self.pending_size.take(), window) {
             (Some(size), _) => {
@@ -558,7 +572,7 @@ impl Renderer {
         }
         let (size, format) = (surface.size(), surface.format());
         let Some(frame) = surface.acquire(&self.gpu) else {
-            return RenderFrameStats::default();
+            return skip_frame!(self);
         };
         let view = frame
             .texture
@@ -899,14 +913,14 @@ impl Renderer {
                 &mut self.mesh3d,
                 &self.gpu,
                 self.scene.current(),
-                scene3d,
+                render_world,
                 native_plan,
                 viewport.clear_color,
                 assets,
             );
         }
         #[cfg(feature = "mesh3d")]
-        if self.mesh3d_stats().limit_error.is_some() {
+        if self.mesh3d_stats().preparation_failed() {
             self.look.stats = Default::default();
             return RenderFrameStats {
                 backend: Some(self.gpu.backend()),
@@ -1009,7 +1023,7 @@ impl Renderer {
             match phase {
                 #[cfg(feature = "mesh3d")]
                 RenderPhase::Opaque3d if scene3d.is_some() => {
-                    if let Some(state) = self.mesh3d.as_ref() {
+                    if let Some(state) = self.mesh3d.state.as_ref() {
                         draw_calls += match self.look.post.target().filter(|_| native_3d) {
                             Some(post) => state.encode_native(&mut encoder, post),
                             None => state.encode_route_a2(&mut encoder, self.scene.current()),
@@ -1247,11 +1261,11 @@ impl Renderer {
             t.end(&mut encoder);
         }
         if self.is_device_lost() {
-            return RenderFrameStats::default();
+            return skip_frame!(self);
         }
         self.gpu.queue.submit(std::iter::once(encoder.finish()));
         if self.is_device_lost() {
-            return RenderFrameStats::default();
+            return skip_frame!(self);
         }
         #[cfg(feature = "profiling")]
         if measure && let Some(t) = &mut self.timer {
@@ -1394,6 +1408,14 @@ fn poll_renderer_init(
 /// the extracted frame to the current [`RenderTarget`] and stores [`RenderFrameStats`].
 pub fn render_system(render_world: &Resources, res: &Resources, render_res: &mut Resources) {
     if !poll_renderer_init(render_world, res, render_res) {
+        #[cfg(feature = "mesh3d")]
+        {
+            if let Some(renderer) = render_res.get_mut::<Renderer>() {
+                renderer.skipped_frame();
+            }
+            render_res.insert(LookFrameStats::default());
+            render_res.insert(crate::mesh3d::Mesh3dFrameStats::default());
+        }
         render_res.insert(RenderFrameStats::default());
         return;
     }
@@ -1540,7 +1562,8 @@ impl Renderer {
         error: crate::mesh3d::NativeTargetError,
         format: wgpu::TextureFormat,
     ) -> RenderFrameStats {
-        if let Some(state) = &mut self.mesh3d {
+        self.mesh3d.unselected = Default::default();
+        if let Some(state) = &mut self.mesh3d.state {
             state.reset_inactive_frame(&self.gpu.device);
         }
         self.look.stats = Default::default();
@@ -1559,23 +1582,32 @@ impl Renderer {
     }
 
     fn prepare_scene3d(
-        mesh3d: &mut Option<crate::mesh3d::Mesh3dState>,
+        mesh3d: &mut Frame3d,
         gpu: &GpuContext,
         scene_target: &SceneTarget,
-        scene3d: Option<&crate::mesh3d::ExtractedScene3d>,
+        render_world: &Resources,
         native_plan: Option<crate::mesh3d::NativePlan>,
         clear_color: Color,
         assets: &AssetServer,
     ) {
-        if let Some(scene) = scene3d {
-            let state = mesh3d.get_or_insert_with(|| crate::mesh3d::Mesh3dState::new(gpu));
+        mesh3d.unselected = Default::default();
+        if let Some(scene) = render_world.get::<crate::mesh3d::ExtractedScene3d>() {
+            let state = mesh3d
+                .state
+                .get_or_insert_with(|| crate::mesh3d::Mesh3dState::new(gpu));
             if let Some(plan) = native_plan {
                 state.prepare_native(gpu, scene, plan, clear_color, assets);
             } else {
                 state.prepare(gpu, scene, scene_target, clear_color, assets);
             }
-        } else if let Some(state) = mesh3d.as_mut() {
-            state.reset_inactive_frame(&gpu.device);
+        } else {
+            if let Some(state) = mesh3d.state.as_mut() {
+                state.reset_inactive_frame(&gpu.device);
+            }
+            mesh3d.unselected = render_world
+                .get::<crate::mesh3d::ExtractionReport3d>()
+                .copied()
+                .unwrap_or_default();
         }
     }
 
@@ -1585,6 +1617,7 @@ impl Renderer {
     #[doc(hidden)]
     pub fn frame_target_bytes_3d(&self) -> u64 {
         self.mesh3d
+            .state
             .as_ref()
             .map_or(0, crate::mesh3d::Mesh3dState::target_bytes)
             + self.look.target_bytes()
@@ -1594,13 +1627,14 @@ impl Renderer {
     /// frame panicked half way. Nothing is drawn or created here. The next frame builds both again.
     #[doc(hidden)]
     pub fn drop_frame_passes(&mut self) {
-        self.mesh3d = None;
+        self.mesh3d = Frame3d::default();
         self.look = LookPasses::default();
     }
 
     #[doc(hidden)]
     pub fn has_resident_shadow_atlas_3d(&self) -> bool {
         self.mesh3d
+            .state
             .as_ref()
             .is_some_and(crate::mesh3d::Mesh3dState::has_resident_shadow_atlas)
     }
@@ -1608,13 +1642,14 @@ impl Renderer {
     #[doc(hidden)]
     pub fn shadow_bind_group_uses_fallback_3d(&self) -> bool {
         self.mesh3d
+            .state
             .as_ref()
             .is_none_or(crate::mesh3d::Mesh3dState::shadow_bind_group_uses_fallback)
     }
 
     #[doc(hidden)]
     pub fn unplannable_shadow_warning_count_3d(&self) -> u32 {
-        self.mesh3d.as_ref().map_or(
+        self.mesh3d.state.as_ref().map_or(
             0,
             crate::mesh3d::Mesh3dState::unplannable_shadow_warning_count,
         )
@@ -1622,15 +1657,37 @@ impl Renderer {
 
     #[doc(hidden)]
     pub fn shadow_frame_bind_group_generation_3d(&self) -> u64 {
-        self.mesh3d.as_ref().map_or(
+        self.mesh3d.state.as_ref().map_or(
             0,
             crate::mesh3d::Mesh3dState::shadow_frame_bind_group_generation,
         )
     }
 }
 
+// Keep the key audit available even on the first frame of a world with no
+// eligible camera. Such a world must not allocate a GPU pipeline.
+#[cfg(feature = "mesh3d")]
+#[derive(Default)]
+struct Frame3d {
+    state: Option<crate::mesh3d::Mesh3dState>,
+    unselected: crate::mesh3d::ExtractionReport3d,
+}
+
 // Frame diagnostics and readback accessors live outside the draw sequence.
 impl Renderer {
+    /// Surface acquisition and device loss can bypass preparation altogether.
+    /// Clear the last report without touching a lost device or evicting targets.
+    #[cfg(feature = "mesh3d")]
+    #[inline]
+    fn skipped_frame(&mut self) -> RenderFrameStats {
+        self.look.stats = Default::default();
+        self.mesh3d.unselected = Default::default();
+        if let Some(state) = self.mesh3d.state.as_mut() {
+            state.discard_stats();
+        }
+        RenderFrameStats::default()
+    }
+
     /// The low-resolution scene target of the last frame (the zoom step's cached target while
     /// a zoom step is drawn).
     pub fn scene_target(&self) -> &SceneTarget {
@@ -1711,10 +1768,18 @@ impl Renderer {
         self.native_camera.msaa4
     }
 
-    /// Per-frame 3D counters of the last frame (`default` when 3D was inactive).
+    /// Per-frame counters, including the ordering audit if no authored camera was eligible.
     #[cfg(feature = "mesh3d")]
     pub fn mesh3d_stats(&self) -> crate::mesh3d::Mesh3dFrameStats {
+        if self.mesh3d.unselected.authored {
+            return crate::mesh3d::Mesh3dFrameStats {
+                report: self.mesh3d.unselected,
+                render_order_rejected: self.mesh3d.unselected.render_order_rejected,
+                ..Default::default()
+            };
+        }
         self.mesh3d
+            .state
             .as_ref()
             .map_or_else(Default::default, crate::mesh3d::Mesh3dState::stats)
     }
@@ -1725,6 +1790,39 @@ mod tests {
     use engine_core::ScalingMode;
 
     use super::*;
+
+    #[cfg(feature = "mesh3d")]
+    #[test]
+    fn pending_or_failed_init_does_not_republish_the_last_3d_frame() {
+        use crate::mesh3d::Mesh3dFrameStats;
+        for init in [RendererInit::Pending(Arc::default()), RendererInit::Failed] {
+            let mut output = Resources::default();
+            output.insert(init);
+            output.insert(RenderFrameStats {
+                rendered: true,
+                ..Default::default()
+            });
+            output.insert(LookFrameStats {
+                graded: true,
+                ..Default::default()
+            });
+            output.insert(Mesh3dFrameStats {
+                active: true,
+                shadow_caster_id: Some(8),
+                ..Default::default()
+            });
+            render_system(&Resources::default(), &Resources::default(), &mut output);
+            assert!(!output.get::<RenderFrameStats>().unwrap().rendered);
+            assert_eq!(
+                output.get::<Mesh3dFrameStats>(),
+                Some(&Mesh3dFrameStats::default())
+            );
+            assert_eq!(
+                output.get::<LookFrameStats>(),
+                Some(&LookFrameStats::default())
+            );
+        }
+    }
 
     fn expand(density: u32) -> ViewportConfig {
         ViewportConfig {

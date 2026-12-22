@@ -1568,6 +1568,7 @@ dependencies = [
  "bytemuck",
  "engine_assets",
  "engine_core",
+ "engine_ecs",
  "glam 0.34.3",
  "libm",
  "png",

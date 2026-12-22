@@ -11,8 +11,9 @@ workspace = true
 
 [dependencies]
 bytemuck.workspace = true
-engine_assets.workspace = true
-engine_core.workspace = true
+engine_assets = { workspace = true, features = ["mesh3d"] }
+engine_core = { workspace = true, features = ["mesh3d"] }
+engine_ecs = { workspace = true, features = ["mesh3d"] }
 glam.workspace = true
 libm.workspace = true
 png.workspace = true
